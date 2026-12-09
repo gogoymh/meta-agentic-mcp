@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { ConfigStore, getDefaultHomeDir, normalizeSubMcpConfig } from '../config/store.js';
 import { SecretStore } from '../config/secrets.js';
 import { AuditLogger } from '../logging/audit.js';
@@ -10,6 +11,8 @@ import { AgenticDaemon, isProcessAlive } from '../daemon/daemon.js';
 import { sendSingleDaemonRpc, StdioBridge } from '../daemon/bridge.js';
 import { ClientMigrator } from '../migration/migrator.js';
 import { formatDoctorReport, runDoctor } from './doctor.js';
+
+const CLI_ENTRY_PATH = fileURLToPath(import.meta.url);
 
 export async function runCli(argv: string[]): Promise<number> {
   const args = [...argv];
@@ -22,7 +25,7 @@ export async function runCli(argv: string[]): Promise<number> {
 
   switch (cmd) {
     case 'serve': {
-      const bridge = new StdioBridge({ homeDir });
+      const bridge = new StdioBridge({ homeDir, daemonEntryScript: CLI_ENTRY_PATH });
       await bridge.start();
       await new Promise<void>((resolve) => {
         process.stdin.on('end', resolve);
@@ -55,7 +58,7 @@ export async function runCli(argv: string[]): Promise<number> {
         return 0;
       }
       if (sub === 'start') {
-        const child = spawn(process.execPath, [process.argv[1], 'daemon', 'run', '--home', homeDir], {
+        const child = spawn(process.execPath, [CLI_ENTRY_PATH, 'daemon', 'run', '--home', homeDir], {
           detached: true,
           stdio: 'ignore',
           env: { ...process.env, AGENTIC_MCP_HOME: homeDir },
@@ -396,7 +399,7 @@ export async function runCli(argv: string[]): Promise<number> {
           // ignore
         }
       }
-      const child = spawn(process.execPath, [process.argv[1], 'daemon', 'run', '--home', homeDir], {
+      const child = spawn(process.execPath, [CLI_ENTRY_PATH, 'daemon', 'run', '--home', homeDir], {
         detached: true,
         stdio: 'ignore',
         env: { ...process.env, AGENTIC_MCP_HOME: homeDir },
@@ -493,11 +496,16 @@ function parseFlags(argv: string[]): ParsedFlags {
   return out;
 }
 
-const isDirectExecution =
-  process.argv[1] &&
-  (process.argv[1].endsWith('/main.js') || process.argv[1].endsWith('\\main.js'));
+function isDirectExecution(): boolean {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(CLI_ENTRY_PATH);
+  } catch {
+    return false;
+  }
+}
 
-if (isDirectExecution) {
+if (isDirectExecution()) {
   runCli(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code;
