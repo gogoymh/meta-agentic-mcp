@@ -1,31 +1,32 @@
 <div align="center">
 
-<img src="./assets/banner.gif" alt="agentic-mcp — Single MCP Hub with Intelligent Routing and Zero-Downtime Hot-Swap" width="100%" />
+<img src="./assets/banner.gif" alt="agentic-mcp — Universal Single MCP Hub with Intelligent Routing and Zero-Downtime Hot-Swap" width="100%" />
 
 <br />
 
 # agentic-mcp
 
-**One MCP hub to rule them all.**  
-Connect **Claude Code, Codex, Antigravity, and Grok** to a single shared daemon with intelligent internal routing, **4 context-saving meta-tools**, and **zero-downtime auto-updates**.
+**One intelligent MCP hub for every AI client — zero restarts, zero context bloat.**  
+Connect **any standard MCP client** to a single shared local daemon that exposes just **4 meta-tools**, routes requests through a pluggable lightweight AI, and keeps your entire sub-MCP fleet updated, isolated, and secure in the background.
 
 <p>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D20.0.0-339933?style=for-the-badge&logo=node.js&logoColor=white" alt="Node.js >= 20" /></a>
   <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.8-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript" /></a>
-  <a href="https://modelcontextprotocol.io/"><img src="https://img.shields.io/badge/MCP-Protocol-00D4FF?style=for-the-badge" alt="MCP Protocol" /></a>
-  <a href="#the-4-meta-tools"><img src="https://img.shields.io/badge/Meta--Tools-Only%204-FF3EB2?style=for-the-badge" alt="4 Meta-Tools" /></a>
-  <a href="#license"><img src="https://img.shields.io/badge/License-MIT-F5B800?style=for-the-badge" alt="MIT License" /></a>
+  <a href="https://modelcontextprotocol.io/"><img src="https://img.shields.io/badge/MCP-Any%20Client-00D4FF?style=for-the-badge" alt="Any MCP Client" /></a>
+  <a href="#-the-4-meta-tools"><img src="https://img.shields.io/badge/Meta--Tools-Only%204-FF3EB2?style=for-the-badge" alt="Only 4 Meta-Tools" /></a>
+  <a href="#-contributing--license"><img src="https://img.shields.io/badge/License-MIT-F5B800?style=for-the-badge" alt="MIT License" /></a>
 </p>
 
 <p>
   <a href="#-why-agentic-mcp">Why</a> •
+  <a href="#-what-it-feels-like-in-practice">In Practice</a> •
+  <a href="#-key-capabilities">Capabilities</a> •
   <a href="#-quick-start">Quick Start</a> •
   <a href="#-architecture">Architecture</a> •
   <a href="#-the-4-meta-tools">Meta-Tools</a> •
-  <a href="#-cli-reference">CLI</a> •
   <a href="#-security-model">Security</a> •
-  <a href="#-configuration">Configuration</a> •
-  <a href="#-roadmap">Roadmap</a>
+  <a href="#-cli-reference">CLI</a> •
+  <a href="#-configuration">Config</a>
 </p>
 
 </div>
@@ -34,62 +35,118 @@ Connect **Claude Code, Codex, Antigravity, and Grok** to a single shared daemon 
 
 ## ⚡ Why agentic-mcp?
 
-Connecting dozens of Model Context Protocol (MCP) servers directly to every AI client breaks down fast: tool schemas flood your context window, every update forces a session restart, and running multiple AI tools spawns duplicate server processes.
+Wiring dozens of Model Context Protocol (MCP) servers directly into every AI client breaks down quickly:
 
-`agentic-mcp` replaces that sprawl with **one shared local daemon** and **four meta-tools**.
+- **Context window bloat** — 10+ MCPs dump 100+ tool schemas into every prompt, degrading tool accuracy and burning tokens.
+- **Constant session restarts** — Installing a new MCP or upgrading an existing one forces you to close and reopen active AI sessions.
+- **Duplicate processes & config drift** — Switching between CLI agents, AI IDEs, and desktop apps means maintaining the same MCP configs and running duplicate server processes everywhere.
+- **Fragile security** — Plaintext API keys sit in config JSON files, and every sub-MCP inherits your full shell environment.
+
+`agentic-mcp` replaces all of that with **one universal MCP entrypoint**, **one shared local daemon**, and **four meta-tools** — working with **any standard MCP client** today and tomorrow.
 
 | Pain Point | Direct MCP Connections | With `agentic-mcp` |
 | :--- | :--- | :--- |
-| **Context Window Bloat** | 10+ MCPs inject 100+ tool schemas into every prompt | Exposes **only 4 meta-tools** (`agentic_ask`, `agentic_call`, `agentic_manage`, `agentic_status`) |
-| **Updating MCP Servers** | Close and restart every active AI session | **Zero-downtime hot-swap** when idle, with automatic healthcheck & rollback |
-| **Multiple AI Clients** | Duplicate configs & processes across Claude, Codex, Antigravity, Grok | **Single shared daemon** across all clients with 1-command migration |
-| **Installing New MCPs** | Hand-edit JSON/TOML files and reboot your session | Chat or CLI **hot-attach** with explicit approval — usable immediately |
-| **Secrets & Safety** | Plaintext API keys in config files; full env inherited by every server | Out-of-band secret store, **per-MCP minimal env**, risk labels & read-only mode |
+| **Context Window Bloat** | 10+ MCPs inject 100+ tool schemas into every turn | Always exposes **only 4 meta-tools** (`agentic_ask`, `agentic_call`, `agentic_manage`, `agentic_status`) |
+| **Updating MCP Servers** | Manually check versions and restart every session | **Zero-downtime hot-swap** when idle, with healthchecks & automatic rollback |
+| **Installing New MCPs** | Hand-edit JSON/TOML files and reboot your AI session | Approval-gated **hot-attach** from chat or CLI — usable immediately |
+| **Multiple AI Clients** | Duplicate configs & processes across every tool | **Single shared daemon** for any MCP client, plus 1-command auto-migration |
+| **Latency & Token Cost** | Frontier model sifts through huge schemas & raw JSON dumps | **Lightweight internal router** filters noise, caches routes, or bypasses LLM via pass-through |
+| **Secrets & Safety** | Plaintext keys in configs; full parent env leaked to servers | **Out-of-band secrets**, per-MCP minimal env, AI risk labels, read-only mode & rug-pull guard |
 
 ---
 
-## ✨ Highlights
+## 💬 What It Feels Like in Practice
 
-- **Single Entrypoint, 4 Meta-Tools** — Keep your primary coding agent's context clean while scaling to dozens of local (`stdio`) and remote (`Streamable HTTP / SSE`) sub-MCP servers.
-- **Pluggable Internal Router** — Delegate natural-language discovery, multi-tool orchestration, and noisy payload refinement to a fast, lightweight internal model (Anthropic, OpenAI, xAI, Claude CLI, Codex CLI, custom CLI, or heuristic fallback). Use `agentic_call` for zero-LLM pass-through whenever you already know the exact tool.
-- **Zero-Downtime Auto-Updates & Rollback** — Background worker checks versioned packages every 6 hours by default, defers swaps while requests are in-flight, verifies health before switching traffic, and rolls back automatically on failure. Major updates and suspicious schema changes (rug-pull detection) pause for explicit approval.
-- **Lazy Start, Idle Sleep & Session Isolation** — Sub-MCPs launch on first use and sleep when idle. Stateful servers (browsers, terminals, canvases) can run in `per-session` mode with automatic orphan cleanup, while project-scoped `.agentic-mcp.json` configs isolate `cwd` per workspace.
-- **Preserves Rich Payloads & Output Rules** — Images, audio, resource blocks, `structuredContent`, and formatting instructions pass through intact. Set `preserveRawOutput: true` per MCP to bypass summarization completely.
-- **Self-Healing Retries (Read-Only Safe)** — Automatically fixes parameter or transient errors for `read`-labeled tools, while never auto-retrying `write`, `destructive`, or `external` actions to prevent duplicate side effects.
-- **Full MCP Protocol Relay** — Propagates cancellation signals, streams real-time `notifications/progress` updates, emits `notifications/tools/list_changed`, and transparently relays reverse `Roots` and `Elicitation` requests.
-- **1-Command Onboarding & Full Restore** — `npx agentic-mcp init` scans Claude Code, Codex, Antigravity, and Grok (JSONC & TOML), backs up configs, extracts plaintext secrets, normalizes paths, and consolidates everything. `agentic-mcp uninstall --restore` cleanly reverts every client.
+Once connected, you manage and use your entire MCP ecosystem naturally — without touching config files or restarting your session:
+
+- **Multi-MCP orchestration with live progress**  
+  > *"Check the latest failing PR on GitHub and post a concise summary to Slack."*  
+  Routed via `agentic_ask` with real-time `notifications/progress` updates (`Selecting GitHub MCP → Fetching PR → Sending to Slack`) and refined output so noisy JSON never pollutes your main session.
+
+- **Zero-restart MCP installation & safe auth**  
+  > *"Install the Notion MCP and connect it."*  
+  Routed via `agentic_manage` → asks for explicit approval → guides secrets out-of-band via local OAuth or `agentic-mcp auth notion` (never typed in chat) → runs healthcheck & risk labeling → **hot-attaches live** so you can use it in the very next message.
+
+- **Ambiguity protection for similar MCPs**  
+  > *"Post this release note to Slack."* (when both `work-slack` and `personal-slack` are registered)  
+  Instead of guessing on a write/external action, `agentic-mcp` uses your MCP aliases & purpose labels and **asks you which workspace to target**.
+
+- **One-command production safety**  
+  > *"Turn off auto-updates for Postgres MCP and switch to read-only mode."*  
+  Immediately blocks all `write`, `destructive`, and `external` tools across every sub-MCP so you can inspect production safely.
+
+- **Full transparency**  
+  > *"Which MCP tools did you just call?"*  
+  Queries structured, secret-masked audit logs (tool selections, latency, retries, token usage, updates, and rollbacks) via `agentic_status` or `agentic-mcp logs`.
+
+---
+
+## ✨ Key Capabilities
+
+### 🧠 Intelligent Routing & Context Preservation
+- **Role-Based Model Separation** — Keep your primary frontier model focused on deep reasoning while a fast, inexpensive lightweight model handles sub-MCP discovery, multi-step execution, and payload filtering inside `agentic-mcp`.
+- **Route Caching & Zero-LLM Pass-Through** — Frequently used routing paths are cached, and when the exact sub-MCP tool is already known, `agentic_call` executes directly with **zero internal LLM overhead**.
+- **No "Telephone Game" (Rich Payload & Format Preservation)** — Structured context handoff prevents information loss between outer and inner agents. Images, audio, resource blocks, `structuredContent`, and MCP-defined **output formatting rules** (Markdown templates, tables, JSON schemas, citation rules) pass through intact. Enable `preserveRawOutput: true` on any MCP to bypass summarization completely.
+- **Read-Only-Safe Self-Healing Retries** — Automatically diagnoses and corrects parameter errors or transient failures on `read`-labeled tools (with bounded retries), while **never** auto-retrying `write`, `destructive`, or `external` actions to prevent duplicate sends or writes.
+- **Pluggable Router Backends + Fallbacks** — Swap freely between API providers (`anthropic`, `openai`, `xai`), locally authenticated CLIs (`cli-claude`, `cli-codex`, `cli-custom`), and a zero-dependency `heuristic` fallback. If the primary backend hits a rate limit or auth expiry, fallback routing and direct pass-through keep working seamlessly.
+
+### 🔄 Zero-Downtime Updates & Smart Lifecycle
+- **Automatic Updates with In-Flight Protection** — Versioned packages (`npx`, `uvx`, etc.) default to `autoUpdate: true` on a 6-hour background schedule (configurable, or opt-out/pin per MCP). Swaps only happen when `in-flight === 0`, after passing a full startup healthcheck; failures trigger **instant automatic rollback** with bad-version cooldown.
+- **Supply-Chain & Rug-Pull Protection** — Major version jumps (`1.x → 2.x`) and sudden tool-schema/permission changes pause for explicit user approval. Optional **stability grace period** (e.g., 24 hours after publish) shields against fresh malicious releases.
+- **Daemon Self-Update (`agentic-mcp self-update`)** — Lightweight client bridges stay connected to your active AI sessions while the shared background daemon upgrades and reconnects transparently.
+- **Remote MCP Schema Refresh** — Periodically detects tool list and schema changes on remote Streamable HTTP / SSE servers and refreshes them without restarting clients.
+- **Lazy Start & Idle Sleep** — Booting the daemon loads cached tool metadata only; sub-MCP processes spawn on first use and automatically sleep after idle timeout (e.g., 15–30m) to save RAM and battery.
+- **Stateful `per-session` Isolation & Project Scoping** — Run stateful servers (browsers, terminals, canvases) as isolated per-session instances protected from idle sleep/updates while active, with automatic orphan cleanup on disconnect. Respects caller `cwd` and repository-level `.agentic-mcp.json` overlays so different projects never collide.
+
+### 🌐 Universal MCP Compatibility & Protocol Fidelity
+- **Works with Any Standard MCP Client** — Any client speaking standard MCP (CLI agents, AI IDEs, desktop apps, custom SDK bots, or future tools) connects to the exact same `agentic-mcp serve` entrypoint. Initial built-in auto-migration covers **Claude Code, Codex, Antigravity, and Grok**, with extensible client adapters.
+- **Graceful Degradation** — If a client does not support optional MCP capabilities (`notifications/progress`, `notifications/tools/list_changed`, `cancellation`, `Roots`, `Elicitation`), `agentic-mcp` automatically falls back without breaking core routing or hot-swap.
+- **Full Protocol Relay** — Propagates cancellation signals immediately to both the internal router and active sub-MCPs, streams real-time progress notifications, and relays reverse `Roots` and `Elicitation` requests between sub-MCPs and your external session.
+
+### 🛡️ Battle-Tested Reliability
+- **Offline-First Resilience** — Update checks and remote MCPs run asynchronously with tight timeouts so local stdio MCPs work instantaneously even with no internet connection.
+- **Laptop Sleep/Wake Recovery** — Detects stale half-open remote HTTP/SSE connections after system sleep and reconnects automatically before executing your request.
+- **Noisy `stdout` Tolerance** — Third-party stdio MCPs that print startup banners or plain logs to `stdout` are safely filtered into debug logs without crashing JSON-RPC framing.
+- **GUI `PATH` Capture** — Captures your login shell `PATH` during `init` so macOS/desktop AI apps can reliably launch `npx`, `uvx`, `node`, and `python` sub-MCPs.
+- **Loop, Cost & Disk Guardrails** — Enforces per-request max tool-call steps, retry caps, timeouts, automatic log rotation, and old cache/backup cleanup.
 
 ---
 
 ## 🚀 Quick Start
 
-> **Requires Node.js >= 20.0.0**
+> **Requires Node.js >= 20.0.0** (preflight-checked automatically, with `HTTP_PROXY` / `HTTPS_PROXY` support)
 
-### 1. Auto-Migrate Your Existing MCP Setup
+### 1. One-Command Auto-Migration (Safe & Idempotent)
 
-Preview what will be migrated without touching any files:
+Preview everything `agentic-mcp` will discover and migrate — without modifying a single file:
 
 ```bash
 npx agentic-mcp init --dry-run
 ```
 
-Run the migration (creates timestamped backups, extracts secrets, and wires your Tier-1 AI clients to `agentic-mcp`):
+Run the interactive setup wizard:
 
 ```bash
 npx agentic-mcp init
 ```
 
-### 2. Verify Everything with `doctor`
+What `init` handles automatically:
+- Scans existing global & project MCP configs (preserving comments in JSONC and formatting in TOML — starting with Claude Code, Codex, Antigravity, and Grok).
+- Creates **timestamped backups** with atomic writes before touching any file (safe to re-run idempotently).
+- Normalizes relative paths, `~`, and client-specific env syntax (`${env:VAR}`), extracts plaintext secrets into the secret store, resolves duplicate/conflicting MCP names, marks custom local scripts/Docker MCPs as `autoUpdate: false`, and prevents self-referential loops.
+- Consolidates your clients onto `agentic-mcp` and runs a connection test immediately.
+
+### 2. Run Health Diagnostics (`doctor`)
 
 ```bash
 npx agentic-mcp doctor
 ```
 
-Get an instant traffic-light health report (`green` / `yellow` / `red`) for the daemon, internal router, and every connected sub-MCP — complete with actionable fix commands.
+Get an instant traffic-light health check (`green` / `yellow` / `red`) across the daemon, internal router, and every sub-MCP — complete with **actionable fix commands** (e.g., `agentic-mcp auth notion`) whenever something needs attention.
 
-### 3. Or Connect Manually to Any MCP Client
+### 3. Connect Any MCP Client Manually
 
-Point Claude Code, Codex, Antigravity, Grok, or any standard MCP client to a single stdio entrypoint:
+Add this single stdio entry to **any** MCP-compatible client (Cursor, Windsurf, Cline, Claude Code, Codex, Antigravity, Grok, custom agents, etc.):
 
 ```json
 {
@@ -102,14 +159,20 @@ Point Claude Code, Codex, Antigravity, Grok, or any standard MCP client to a sin
 }
 ```
 
-### 4. Use It Naturally in Chat
+### 4. Portable Backup & Clean Exit
 
-Once connected, just talk to your agent as usual:
+Move your setup to another machine (secrets excluded for safety):
 
-- *"Check the latest failing PR on GitHub and post a concise summary to Slack."* → routed via `agentic_ask`
-- *"Install the Notion MCP and connect it."* → approval-gated hot-attach via `agentic_manage` (no session restart!)
-- *"Turn off auto-updates for Postgres MCP and switch to read-only mode."* → enforced immediately via `agentic_manage`
-- *"Which MCP tools did you just call?"* → inspect structured audit logs via `agentic_status`
+```bash
+npx agentic-mcp export my-mcps.json
+npx agentic-mcp import my-mcps.json
+```
+
+Want to revert? Stop the daemon and restore every original client config atomically in one command:
+
+```bash
+npx agentic-mcp uninstall --restore
+```
 
 ---
 
@@ -117,32 +180,32 @@ Once connected, just talk to your agent as usual:
 
 ```mermaid
 flowchart LR
-    subgraph Clients["External AI Clients (Tier 1)"]
-        C1["Claude Code"]
-        C2["Codex"]
-        C3["Antigravity"]
-        C4["Grok"]
+    subgraph Clients["Any Standard MCP Client (Extensible)"]
+        C1["AI CLI Agents"]
+        C2["AI IDEs & Desktop Apps"]
+        C3["Custom Agents / SDKs"]
+        C4["+ Any Future MCP Client"]
     end
 
-    subgraph Bridge["Lightweight Bridges"]
-        B1["Stdio / Unix Socket (0600)<br/>or Loopback HTTP + Token"]
+    subgraph Bridge["Lightweight Client Bridges"]
+        B1["stdio ↔ Unix Socket (0600)<br/>or 127.0.0.1 HTTP + Token"]
     end
 
     subgraph Daemon["Single Shared agentic-mcp Daemon"]
         MT["4 Meta-Tools<br/>ask · call · manage · status"]
-        RT["Internal Router<br/>API / Local CLI / Pass-through"]
-        SG["Security & Risk Guard<br/>Labels · Read-Only · Approvals"]
-        UP["Zero-Downtime Auto-Updater<br/>Hot-Swap · Healthcheck · Rollback"]
+        RT["Internal AI Router<br/>API / Local CLI / Cache / Pass-Through"]
+        SG["Security & Risk Guard<br/>Auto Risk Labels · Read-Only · Approvals"]
+        UP["Zero-Downtime Auto-Updater<br/>In-Flight Guard · Hot-Swap · Rollback"]
         MT --> RT
         MT --> SG
         RT --> SG
         UP -.-> RT
     end
 
-    subgraph Fleet["Sub-MCP Fleet (Lazy Start & Idle Sleep)"]
-        M1["Local stdio MCPs<br/>(Git, FS, DB, ...)"]
-        M2["Remote HTTP / SSE MCPs<br/>(Slack, Linear, ...)"]
-        M3["Stateful per-session MCPs<br/>(Browser, Terminal, ...)"]
+    subgraph Fleet["Extensible Sub-MCP Fleet (Lazy Start & Idle Sleep)"]
+        M1["Local stdio MCPs<br/>(Git, FS, DB, Scripts...)"]
+        M2["Remote HTTP / SSE MCPs<br/>(Slack, Linear, Notion...)"]
+        M3["Stateful per-session MCPs<br/>(Browser, Terminal, Canvas...)"]
     end
 
     C1 --> B1
@@ -155,24 +218,40 @@ flowchart LR
     SG --> M3
 ```
 
-1. **Lightweight Bridges** keep external sessions alive even when the daemon self-updates (`agentic-mcp self-update`), automatically starting the shared daemon on demand.
-2. **Single Shared Daemon** eliminates duplicate sub-MCP processes across concurrent AI clients via lockfile + `0600` Unix domain socket (with optional authenticated `127.0.0.1` HTTP bridge).
-3. **Sub-MCP Pool** manages lazy startup, idle sleep, crash isolation, per-session stateful instances, and project-scoped `.agentic-mcp.json` overlays.
+1. **Lightweight Bridges** auto-start the shared daemon on demand and keep external sessions alive even during `agentic-mcp self-update`.
+2. **Single Shared Daemon** uses file locking + owner-only IPC (`0600` Unix socket) so concurrent AI clients share one pool without duplicate processes or update races.
+3. **Extensible Sub-MCP Fleet** manages local stdio, remote HTTP/SSE, stateful `per-session` instances, lazy startup, idle sleep, crash isolation, and project-scoped `.agentic-mcp.json` overlays.
 
 ---
 
 ## 🧰 The 4 Meta-Tools
 
-`agentic-mcp` exposes only four tools to your external agent session, regardless of how many sub-MCPs are registered:
+No matter how many sub-MCPs you register (5 or 50), your external AI session only ever sees these four tools:
 
 | Meta-Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
-| **`agentic_ask`** | Delegates a natural-language task to the internal routing agent to discover, orchestrate, and refine sub-MCP calls. | `query`, `context?`, `returnRaw?`, `cwd?` |
+| **`agentic_ask`** | Delegates a natural-language task (with optional context & format preference) to the internal router to discover, orchestrate, and refine sub-MCP calls. | `query`, `context?`, `returnRaw?`, `cwd?` |
 | **`agentic_call`** | Direct pass-through execution of a known sub-MCP tool with **zero internal LLM overhead**. | `mcp`, `tool`, `arguments?`, `cwd?` |
-| **`agentic_manage`** | Installs/hot-attaches or removes MCPs, toggles `autoUpdate`, pins/unpins versions, enables read-only mode, overrides tool risk labels, or approves/rejects pending actions. | `action`, `mcp?`, `approvalId?`, `transport?`, `command?`, `url?`, `autoUpdate?`, `version?`, `readOnly?`, `preserveRawOutput?`, `riskLevel?` |
-| **`agentic_status`** | Inspects registered sub-MCPs, versions, runtime states (`idle`/`running`/`error`), tool risk labels, pending approvals, and masked audit logs. | `mcp?`, `includeLogs?`, `logLimit?`, `cwd?` |
+| **`agentic_manage`** | Installs/hot-attaches or removes MCPs, toggles `autoUpdate`, pins/unpins versions, switches read-only mode, overrides risk labels, or approves/rejects pending actions. | `action`, `mcp?`, `approvalId?`, `transport?`, `command?`, `url?`, `autoUpdate?`, `version?`, `readOnly?`, `preserveRawOutput?`, `riskLevel?` |
+| **`agentic_status`** | Inspects registered sub-MCPs, versions, runtime states (`idle`/`running`/`error`), risk labels, pending approvals, and secret-masked audit logs. | `mcp?`, `includeLogs?`, `logLimit?`, `cwd?` |
 
-> **Tip:** External agents are explicitly instructed via tool descriptions to route all MCP install/config requests through `agentic_manage` instead of mutating client config files directly.
+> **Tip:** Tool descriptions instruct external agents to route all MCP installation and management requests through `agentic_manage` instead of editing client config files directly.
+
+---
+
+## 🔐 Security Model
+
+Defense-in-depth is enforced at every layer of the hub:
+
+| Control | How It Protects You |
+| :--- | :--- |
+| **Out-of-Band Secrets** | API keys & OAuth tokens are stored outside `config.json` (`.env` / OS Keychain) via `agentic-mcp auth <mcp>` — never typed in chat, never exposed in logs, and preserved across MCP updates. |
+| **Minimal Env Isolation** | Each sub-MCP receives **only** its explicitly mapped environment variables; sibling MCP secrets and parent shell tokens are hidden. |
+| **AI Automatic Risk Labeling** | On registration or schema change, the internal agent classifies every tool as `read`, `write`, `destructive`, or `external` (honoring official MCP hints + manual user overrides). |
+| **Read-Only Safety Mode** | One toggle blocks all non-`read` tools across every sub-MCP so you can inspect production databases or live services safely. |
+| **Explicit Approval & Supply-Chain Gates** | Installing/removing MCPs, changing security/update policies, major version upgrades (`1.x → 2.x`), and suspicious schema changes (rug-pull detection) require explicit user approval. |
+| **Prompt-Injection Isolation** | Sub-MCP tool descriptions and outputs are isolated as untrusted data — preserving legitimate display/formatting rules while blocking unauthorized tool calls or config edits. |
+| **Locked-Down Local IPC** | Owner-only `0600` Unix domain socket by default; optional HTTP bridge binds strictly to `127.0.0.1` with random bearer token auth and `Origin` / DNS-rebinding protection. |
 
 ---
 
@@ -180,43 +259,27 @@ flowchart LR
 
 | Command | Description |
 | :--- | :--- |
-| `agentic-mcp init [--dry-run] [--cwd <dir>]` | Scan Tier-1 clients & project configs, back up originals, extract secrets, and migrate to `agentic-mcp`. |
+| `agentic-mcp init [--dry-run] [--cwd <dir>]` | Scan existing AI client & project configs, back up originals, extract secrets, and migrate to `agentic-mcp`. |
 | `agentic-mcp serve` | Start the lightweight stdio MCP bridge (auto-starts the shared daemon if needed). |
 | `agentic-mcp daemon <start\|stop\|status\|run>` | Control or inspect the background shared daemon process. |
-| `agentic-mcp status` | Show live daemon state, read-only flag, and connected sub-MCP summary (works offline too). |
-| `agentic-mcp add <name> --command <cmd> [--args "a,b"]` | Register and hot-reload a local stdio sub-MCP (supports `--alias`, `--purpose`). |
-| `agentic-mcp add <name> --url <url>` | Register and hot-reload a remote Streamable HTTP / SSE sub-MCP. |
+| `agentic-mcp status` | Show live daemon state, read-only mode, and sub-MCP summary (works offline too). |
+| `agentic-mcp add <name> --command <cmd> [--args "a,b"]` | Register and hot-attach a local stdio sub-MCP (supports `--alias`, `--purpose`). |
+| `agentic-mcp add <name> --url <url>` | Register and hot-attach a remote Streamable HTTP / SSE sub-MCP. |
 | `agentic-mcp remove <name>` | Remove a sub-MCP and detach it from the running daemon. |
 | `agentic-mcp pin <name> <version>` | Pin a sub-MCP to a specific version (exempt from auto-updates). |
-| `agentic-mcp auth <mcp> [--key K --value V]` | Store API keys or tokens **out-of-band** (never in chat logs or plaintext config files). |
-| `agentic-mcp doctor [--json]` | Run traffic-light diagnostics across daemon, router backend, and all sub-MCPs. |
+| `agentic-mcp auth <mcp> [--key K --value V]` | Store API keys or tokens **out-of-band** (never in chat logs or plaintext config). |
+| `agentic-mcp doctor [--json]` | Run traffic-light health diagnostics with actionable fix commands. |
 | `agentic-mcp logs [--mcp <name>] [--limit N]` | Query structured, secret-masked routing, update, and rollback audit logs. |
-| `agentic-mcp export [file]` | Export a portable, secret-free configuration snapshot for backup or another machine. |
-| `agentic-mcp import <file>` | Restore a portable configuration snapshot. |
-| `agentic-mcp self-update` | Restart the shared daemon in place while active client bridges reconnect transparently. |
-| `agentic-mcp uninstall [--restore]` | Stop the daemon and optionally restore all original AI client config backups. |
-
----
-
-## 🔐 Security Model
-
-Security is built into every layer of the hub:
-
-| Control | How It Works |
-| :--- | :--- |
-| **Out-of-Band Secrets** | Secrets are stored outside `config.json` (`.env` / OS keychain) via `agentic-mcp auth <mcp>` — never entered in chat or logged in plaintext. |
-| **Minimal Env Isolation** | Each sub-MCP receives **only** its explicitly mapped environment variables; sibling MCP secrets are never exposed. |
-| **Local Access Control** | Unix domain socket locked to `0600` (owner-only). Optional HTTP bridge binds strictly to `127.0.0.1` with random bearer token and `Origin` header validation. |
-| **Automatic Risk Labeling** | Every discovered tool is classified as `read`, `write`, `destructive`, or `external` (respecting official MCP annotations + manual overrides). |
-| **Read-Only Safety Mode** | One switch blocks all non-`read` tools across every sub-MCP so you can safely inspect production databases or live environments. |
-| **Approval & Supply-Chain Gates** | Installing/removing MCPs, major version jumps (`1.x -> 2.x`), and sudden schema changes (rug-pull detection) require explicit approval. Supports stability grace periods before auto-updating newly published packages. |
-| **Prompt-Injection Isolation** | Sub-MCP tool descriptions and outputs are isolated as untrusted data so malicious payloads cannot trigger unauthorized tool calls or config changes. |
+| `agentic-mcp export [file]` | Export a portable, secret-free configuration snapshot. |
+| `agentic-mcp import <file>` | Restore a portable configuration snapshot on any machine. |
+| `agentic-mcp self-update` | Upgrade/restart the shared daemon in place while active client bridges stay connected. |
+| `agentic-mcp uninstall [--restore]` | Stop the daemon and optionally restore all backed-up original client configs. |
 
 ---
 
 ## ⚙️ Configuration
 
-Global configuration lives at `~/.agentic-mcp/config.json` (override with `--home` or `AGENTIC_MCP_HOME`). Project-specific overrides can be placed in `.agentic-mcp.json` at any repository root.
+Global config lives at `~/.agentic-mcp/config.json` (override via `--home` or `AGENTIC_MCP_HOME`). Add `.agentic-mcp.json` to any repository root for project-scoped MCPs and overrides.
 
 ### Example `config.json`
 
@@ -254,6 +317,12 @@ Global configuration lives at `~/.agentic-mcp/config.json` (override with `--hom
       "stabilityGraceHours": 24,
       "sessionMode": "shared"
     },
+    "work-slack": {
+      "transport": "http",
+      "url": "https://mcp.example.com/slack",
+      "alias": "work",
+      "purpose": "Company engineering Slack workspace"
+    },
     "browser": {
       "transport": "stdio",
       "command": "npx",
@@ -282,29 +351,22 @@ Global configuration lives at `~/.agentic-mcp/config.json` (override with `--hom
 ## 🛠️ Development & Testing
 
 ```bash
-# Clone the repository
 git clone https://github.com/gogoymh/agentic-mcp.git
 cd agentic-mcp
-
-# Install dev dependencies
 npm install
-
-# Build TypeScript
 npm run build
-
-# Run the full end-to-end test suite
 npm test
 ```
 
-The test suite verifies the shared daemon, 4 meta-tools, socket/HTTP security, lazy start & idle sleep, per-session isolation, cancellation & progress notifications, client migration (`JSONC`/`TOML`) & restore, pluggable routers, self-healing retries, and zero-downtime hot-swap with automatic rollback.
+The end-to-end test suite verifies the shared daemon, 4 meta-tools, socket/HTTP security, lazy start & idle sleep, per-session isolation, cancellation & progress notifications, client migration (`JSONC`/`TOML`) & restore, pluggable routers, self-healing retries, and zero-downtime hot-swap with automatic rollback.
 
 ---
 
 ## 🗺️ Roadmap
 
 - [x] **Phase 1** — Shared daemon, 4 meta-tools, local stdio & remote HTTP sub-MCPs, pluggable internal router, pass-through, zero-downtime auto-updates & rollback
-- [x] **Phase 2** — `init` auto-migration (Claude Code, Codex, Antigravity, Grok), local CLI adapters, lazy start & idle sleep, `doctor`, masked audit logs, progress & cancellation propagation
-- [x] **Phase 3** — Automatic tool risk labeling, read-only safety mode, project-scoped `.agentic-mcp.json`, supply-chain grace period & rug-pull detection, `export` / `import`, `uninstall --restore`
+- [x] **Phase 2** — `init` auto-migration (starting with Claude Code, Codex, Antigravity, Grok), local CLI adapters, lazy start & idle sleep, `doctor`, masked audit logs, progress & cancellation propagation
+- [x] **Phase 3** — AI automatic tool risk labeling, read-only safety mode, project-scoped `.agentic-mcp.json`, supply-chain grace period & rug-pull detection, `export` / `import`, `uninstall --restore`
 - [ ] **v2.0** — Natural-language MCP registry discovery & recommended installs
 - [ ] **v2.1** — Unified MCP `Resources` and `Prompts` routing
 - [ ] **v2.2** — Optional local web dashboard for visual status, logs, and update history
@@ -313,6 +375,6 @@ The test suite verifies the shared daemon, 4 meta-tools, socket/HTTP security, l
 
 ## 🤝 Contributing & License
 
-Contributions, bug reports, and feature ideas are welcome! Feel free to open an issue or submit a pull request on [GitHub](https://github.com/gogoymh/agentic-mcp).
+Contributions, bug reports, and new client adapters are welcome! Open an issue or pull request on [GitHub](https://github.com/gogoymh/agentic-mcp).
 
 Released under the **MIT License**.
