@@ -240,7 +240,7 @@ No matter how many sub-MCPs you register (5 or 50), your external AI session onl
 | **`agentic_ask`** | Delegates a natural-language task (with optional context & format preference) to the internal router to discover, orchestrate, and refine sub-MCP calls. | `query`, `context?`, `returnRaw?`, `cwd?` |
 | **`agentic_call`** | Direct pass-through execution of a known sub-MCP tool with **zero internal LLM overhead**. | `mcp`, `tool`, `arguments?`, `cwd?` |
 | **`agentic_manage`** | Installs/hot-attaches or removes MCPs, toggles `autoUpdate`, pins/unpins versions, switches read-only mode, overrides risk labels, or approves/rejects pending actions. | `action`, `mcp?`, `approvalId?`, `transport?`, `command?`, `url?`, `autoUpdate?`, `version?`, `readOnly?`, `preserveRawOutput?`, `riskLevel?` |
-| **`agentic_status`** | Inspects registered sub-MCPs, versions, runtime states (`idle`/`running`/`error`), risk labels, pending approvals, and secret-masked audit logs. | `mcp?`, `includeLogs?`, `logLimit?`, `cwd?` |
+| **`agentic_status`** | Lists every sub-MCP by `name` with its tools (idle MCPs show their last known tools with `toolsSource: "cache"`, without being started), plus versions, runtime states (`idle`/`running`/`error`), risk labels, pending approvals, and secret-masked audit logs. Headers and env values are never included. | `mcp?`, `includeLogs?`, `logLimit?`, `cwd?` |
 
 > **Tip:** Tool descriptions instruct external agents to route all MCP installation and management requests through `agentic_manage` instead of editing client config files directly.
 

@@ -684,13 +684,16 @@ export class AgenticDaemon {
     const snapshots = this.pool.getStatusSnapshots();
     const cache = this.pool.getAllCachedMetadata();
 
-    const mcpList = Object.values(effectiveMcps)
-      .filter((m) => !filterMcp || m.name === filterMcp)
-      .map((m) => {
-        const running = snapshots.filter((s) => s.mcpName === m.name);
-        const meta = cache[m.name];
+    const mcpList = Object.entries(effectiveMcps)
+      .filter(([name]) => !filterMcp || name === filterMcp)
+      .map(([name, m]) => {
+        const running = snapshots.filter((s) => s.mcpName === name);
+        const meta = cache[name];
+        // Never spawn idle MCPs here: live when an instance runs, else last persisted tool list.
+        const toolsSource: 'live' | 'cache' | 'none' = !meta ? 'none' : running.length > 0 ? 'live' : 'cache';
+        // Whitelisted fields only: headers, env, url credentials and args are never exposed.
         return {
-          name: m.name,
+          name,
           alias: m.alias,
           purpose: m.purpose,
           transport: m.transport,
@@ -704,12 +707,22 @@ export class AgenticDaemon {
           state: running.length > 0 ? running[0].state : 'idle',
           activeInstances: running.length,
           inFlight: this.pool.getInFlightCount(m.name),
+          toolsSource,
+          toolsUpdatedAt: meta?.updatedAt ?? null,
           tools: meta?.tools.map((t) => ({
             name: t.name,
+            description: t.description,
             risk: m.toolRiskOverrides?.[t.name] ?? meta.riskLabels[t.name] ?? 'write',
           })) ?? [],
         };
       });
+    this.auditLogger.log({
+      event: 'daemon',
+      status: 'ok',
+      message: `agentic_status listed ${mcpList.length} sub-MCP(s): ${mcpList
+        .map((m) => `${m.name}[${m.state}, ${m.tools.length} tools from ${m.toolsSource}]`)
+        .join(', ')}`,
+    });
 
     const payload = {
       daemon: {
