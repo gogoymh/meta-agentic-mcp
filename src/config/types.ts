@@ -1,0 +1,229 @@
+export type TransportType = 'stdio' | 'http';
+export type SessionMode = 'shared' | 'per-session';
+export type RiskLevel = 'read' | 'write' | 'destructive' | 'external';
+export type RouterBackendType =
+  | 'anthropic'
+  | 'openai'
+  | 'xai'
+  | 'cli-claude'
+  | 'cli-codex'
+  | 'cli-custom'
+  | 'heuristic';
+
+export interface PackageSpec {
+  manager: 'npm' | 'pypi' | 'custom';
+  name: string;
+  version?: string;
+}
+
+export interface SubMcpConfig {
+  name: string;
+  alias?: string;
+  purpose?: string;
+  transport: TransportType;
+  // stdio fields
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  // http fields
+  url?: string;
+  headers?: Record<string, string>;
+  authType?: 'none' | 'bearer' | 'oauth';
+  // lifecycle & update policy
+  enabled: boolean;
+  autoUpdate: boolean;
+  updateIntervalHours?: number;
+  pinnedVersion?: string | null;
+  currentVersion?: string;
+  stabilityGraceHours?: number;
+  packageSpec?: PackageSpec;
+  sessionMode: SessionMode;
+  idleTimeoutMs?: number;
+  callTimeoutMs?: number;
+  preserveRawOutput?: boolean;
+  toolRiskOverrides?: Record<string, RiskLevel>;
+  // metadata
+  source?: string;
+  scope?: 'global' | 'project';
+  projectRoot?: string;
+}
+
+export interface RouterBackendConfig {
+  type: RouterBackendType;
+  model?: string;
+  apiKeySecret?: string;
+  baseUrl?: string;
+  cliCommand?: string;
+  cliArgs?: string[];
+}
+
+export interface RouterConfig {
+  primary: RouterBackendConfig;
+  fallbacks: RouterBackendConfig[];
+  maxSteps: number;
+  maxRetries: number;
+  maxTokens: number;
+  timeoutMs: number;
+  summaryCharThreshold: number;
+}
+
+export interface SecurityConfig {
+  readOnlyMode: boolean;
+  requireApprovalForManage: boolean;
+  requireApprovalForMajorUpdate: boolean;
+  requireApprovalForDestructive: boolean;
+  maskSecretsInLogs: boolean;
+  logRetentionDays: number;
+  maxLogSizeBytes: number;
+}
+
+export interface HttpBridgeConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  tokenPath?: string;
+}
+
+export interface DaemonConfig {
+  homeDir: string;
+  socketPath: string;
+  pidPath: string;
+  lockPath: string;
+  logDir: string;
+  cacheDir: string;
+  backupDir: string;
+  updateCheckIntervalHours: number;
+  defaultIdleTimeoutMs: number;
+  defaultCallTimeoutMs: number;
+  capturedPath?: string;
+  httpBridge: HttpBridgeConfig;
+}
+
+export interface AgenticConfig {
+  version: number;
+  daemon: DaemonConfig;
+  router: RouterConfig;
+  security: SecurityConfig;
+  mcps: Record<string, SubMcpConfig>;
+}
+
+export interface ProjectMcpFile {
+  mcps?: Record<string, Partial<SubMcpConfig>>;
+  mcpServers?: Record<string, Record<string, unknown>>;
+  security?: Partial<SecurityConfig>;
+}
+
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+export interface McpToolDefinition {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
+}
+
+export interface CachedToolMetadata {
+  mcpName: string;
+  version?: string;
+  schemaHash: string;
+  updatedAt: string;
+  tools: McpToolDefinition[];
+  riskLabels: Record<string, RiskLevel>;
+}
+
+export interface McpContentBlock {
+  type: 'text' | 'image' | 'audio' | 'resource' | string;
+  text?: string;
+  data?: string;
+  mimeType?: string;
+  resource?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface McpToolCallResult {
+  content: McpContentBlock[];
+  structuredContent?: unknown;
+  isError?: boolean;
+  _meta?: Record<string, unknown>;
+}
+
+export interface JsonRpcRequest {
+  jsonrpc: '2.0';
+  id?: string | number;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result?: unknown;
+  error?: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+export interface JsonRpcNotification {
+  jsonrpc: '2.0';
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface ProgressEvent {
+  progressToken?: string | number;
+  progress: number;
+  total?: number;
+  message: string;
+}
+
+export interface ReverseRequestHandler {
+  listRoots?: () => Promise<Array<{ uri: string; name?: string }>>;
+  elicit?: (params: {
+    message: string;
+    requestedSchema?: Record<string, unknown>;
+  }) => Promise<{ action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }>;
+}
+
+export interface PendingApproval {
+  id: string;
+  kind: 'install' | 'remove' | 'policy' | 'major_update' | 'rug_pull' | 'destructive';
+  mcpName: string;
+  summary: string;
+  details: Record<string, unknown>;
+  createdAt: string;
+  status: 'pending' | 'approved' | 'rejected';
+}
+
+export interface AuditLogEntry {
+  timestamp: string;
+  event:
+    | 'routing'
+    | 'tool_call'
+    | 'update'
+    | 'rollback'
+    | 'healthcheck'
+    | 'approval'
+    | 'manage'
+    | 'security'
+    | 'daemon';
+  sessionId?: string;
+  cwd?: string;
+  mcpName?: string;
+  toolName?: string;
+  riskLevel?: RiskLevel;
+  status: 'ok' | 'error' | 'blocked' | 'pending' | 'rolled_back' | 'cancelled';
+  durationMs?: number;
+  retries?: number;
+  tokensUsed?: number;
+  message?: string;
+  details?: Record<string, unknown>;
+}

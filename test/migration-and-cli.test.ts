@@ -1,0 +1,261 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  AgenticDaemon,
+  ClientMigrator,
+  ConfigStore,
+  McpToolCallResult,
+  runCli,
+  runDoctor,
+  SecretStore,
+} from '../src/index.js';
+import { connectTestClient, createTempDir, getMockStdioScriptPath } from './helpers/test-utils.js';
+
+test('Init migration (JSONC + TOML, relative/~ paths, secret extraction, custom autoUpdate:false, self-ref exclusion, conflict detection, dry-run, idempotency), uninstall --restore, doctor, export/import, out-of-band auth, and approval-gated hot-attach install', async () => {
+  const userHome = createTempDir('agentic-c5-userhome-');
+  const agenticHome = createTempDir('agentic-c5-home-');
+  const mockScript = getMockStdioScriptPath();
+
+  // Prepare Tier 1 client configs:
+  // 1) Claude Code JSONC (~/.claude.json) with comments, relative path, ~ path, plaintext secret, custom script, and self-reference!
+  const claudePath = path.join(userHome, '.claude.json');
+  const originalClaude = `// Claude Code MCP config with comments
+{
+  "theme": "dark",
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github@1.0.0"],
+      "env": {
+        "GITHUB_TOKEN": "ghp_1234567890abcdefghijklmno"
+      }
+    },
+    "custom_local": {
+      "command": "node",
+      "args": ["./scripts/my-mcp.js", "~/data"],
+      "env": {
+        "LEGACY_KEY": "\${env:MY_ENV_KEY}"
+      }
+    },
+    "agentic-mcp": {
+      "command": "npx",
+      "args": ["-y", "agentic-mcp"]
+    }
+  }
+}
+`;
+  fs.writeFileSync(claudePath, originalClaude, 'utf8');
+
+  // 2) Codex TOML (~/.codex/config.toml) with comments, another MCP, and a conflicting github config!
+  const codexDir = path.join(userHome, '.codex');
+  fs.mkdirSync(codexDir, { recursive: true });
+  const codexPath = path.join(codexDir, 'config.toml');
+  const originalCodex = `# Codex user settings
+model = "o4-mini"
+
+[mcp_servers.notion]
+command = "npx"
+args = ["-y", "@notionhq/notion-mcp-server@1.2.0"]
+
+[mcp_servers.notion.env]
+NOTION_API_KEY = "sk-notion-secret-999999999999"
+
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "@different/github-mcp"]
+`;
+  fs.writeFileSync(codexPath, originalCodex, 'utf8');
+
+  // 3) Antigravity (~/.gemini/antigravity/mcp_config.json)
+  const agyDir = path.join(userHome, '.gemini', 'antigravity');
+  fs.mkdirSync(agyDir, { recursive: true });
+  const agyPath = path.join(agyDir, 'mcp_config.json');
+  const originalAgy = JSON.stringify(
+    {
+      mcpServers: {
+        docker_mcp: {
+          command: 'docker',
+          args: ['run', '-i', 'my-mcp-image'],
+        },
+      },
+    },
+    null,
+    2,
+  );
+  fs.writeFileSync(agyPath, originalAgy, 'utf8');
+
+  try {
+    const configStore = new ConfigStore(agenticHome);
+    const secretStore = new SecretStore({ homeDir: agenticHome, useKeychain: false });
+    const migrator = new ClientMigrator(configStore, secretStore, { userHome });
+
+    // 1. Dry-run preview must NOT modify any client files or save secrets
+    const dryRes = migrator.migrate({ dryRun: true });
+    assert.equal(dryRes.dryRun, true);
+    assert.ok(dryRes.migratedMcps.includes('github'));
+    assert.ok(dryRes.migratedMcps.includes('notion'));
+    assert.ok(dryRes.migratedMcps.includes('custom_local'));
+    assert.ok(dryRes.migratedMcps.includes('docker_mcp'));
+    assert.ok(dryRes.skippedSelfReferences.includes('agentic-mcp'));
+    assert.equal(dryRes.conflicts.length, 1);
+    assert.equal(dryRes.conflicts[0].mcpName, 'github');
+    assert.equal(fs.readFileSync(claudePath, 'utf8'), originalClaude, 'Dry-run must not modify files');
+    assert.equal(fs.readFileSync(codexPath, 'utf8'), originalCodex, 'Dry-run must not modify files');
+
+    // 2. Real migration
+    const migRes = migrator.migrate({ dryRun: false });
+    assert.equal(migRes.backupsCreated.length, 3);
+    assert.equal(migRes.updatedClientFiles.length, 3);
+
+    // Verify migrated agentic-mcp config details
+    const cfg = configStore.load();
+    assert.equal(cfg.mcps['agentic-mcp'], undefined, 'Self-reference must be excluded');
+    assert.equal(cfg.mcps.github.autoUpdate, true, 'npx package must default to autoUpdate: true');
+    assert.equal(cfg.mcps.custom_local.autoUpdate, false, 'Custom local script must be autoUpdate: false');
+    assert.equal(cfg.mcps.docker_mcp.autoUpdate, false, 'Docker MCP must be autoUpdate: false');
+    assert.equal(
+      cfg.mcps.custom_local.args?.[0],
+      path.resolve(userHome, './scripts/my-mcp.js'),
+      'Relative path must be normalized to absolute',
+    );
+    assert.equal(
+      cfg.mcps.custom_local.args?.[1],
+      path.join(userHome, 'data'),
+      'Tilde path must be expanded',
+    );
+    assert.equal(cfg.mcps.custom_local.env?.LEGACY_KEY, '${secret:MY_ENV_KEY}');
+
+    // Verify plaintext secrets were extracted out of config.json into SecretStore
+    const rawConfigText = fs.readFileSync(configStore.configPath, 'utf8');
+    assert.ok(!rawConfigText.includes('ghp_1234567890abcdefghijklmno'), 'Plaintext GitHub token must not be in config.json');
+    assert.ok(!rawConfigText.includes('sk-notion-secret-999999999999'), 'Plaintext Notion key must not be in config.json');
+    assert.equal(secretStore.get('GITHUB_GITHUB_TOKEN'), 'ghp_1234567890abcdefghijklmno');
+    assert.equal(secretStore.get('NOTION_NOTION_API_KEY'), 'sk-notion-secret-999999999999');
+
+    // Verify client files were replaced with single agentic-mcp entrypoint while preserving header comments & non-MCP settings
+    const newClaude = fs.readFileSync(claudePath, 'utf8');
+    assert.match(newClaude, /^\/\/ Claude Code MCP config with comments/);
+    assert.match(newClaude, /"agentic-mcp"/);
+    assert.ok(!newClaude.includes('server-github'));
+
+    const newCodex = fs.readFileSync(codexPath, 'utf8');
+    assert.match(newCodex, /model = "o4-mini"/);
+    assert.match(newCodex, /\[mcp_servers\.agentic-mcp\]/);
+    assert.ok(!newCodex.includes('notion-mcp-server'));
+
+    // 3. Idempotent re-run must skip already-migrated clients and not corrupt config
+    const secondRun = migrator.migrate({ dryRun: false });
+    assert.equal(secondRun.idempotentSkipped.length, 3);
+    assert.equal(secondRun.backupsCreated.length, 0);
+
+    // 4. Export / Import portable config strips secrets and restores cleanly into a fresh home
+    const exportFile = path.join(agenticHome, 'portable-export.json');
+    assert.equal(await runCli(['export', exportFile, '--home', agenticHome]), 0);
+    const exportedText = fs.readFileSync(exportFile, 'utf8');
+    assert.ok(!exportedText.includes('ghp_1234567890abcdefghijklmno'));
+    assert.ok(!exportedText.includes('sk-notion-secret-999999999999'));
+
+    const secondHome = createTempDir('agentic-c5-import-');
+    try {
+      assert.equal(await runCli(['import', exportFile, '--home', secondHome]), 0);
+      const importedCfg = new ConfigStore(secondHome).load();
+      assert.ok(importedCfg.mcps.github);
+      assert.ok(importedCfg.mcps.notion);
+    } finally {
+      fs.rmSync(secondHome, { recursive: true, force: true });
+    }
+
+    // 5. Doctor diagnostics detects missing secrets with actionable fix command & clears after `auth`
+    const docBefore = runDoctor(agenticHome);
+    const customCheck = docBefore.checks.find((c) => c.component === 'mcp:custom_local');
+    assert.equal(customCheck?.status, 'red');
+    assert.equal(customCheck?.fixCommand, 'agentic-mcp auth custom_local');
+
+    // Out-of-band CLI auth stores secret safely
+    assert.equal(
+      await runCli([
+        'auth',
+        'custom_local',
+        '--home',
+        agenticHome,
+        '--key',
+        'MY_ENV_KEY',
+        '--value',
+        'super-safe-oob-value',
+      ]),
+      0,
+    );
+    const docAfter = runDoctor(agenticHome);
+    const customCheckAfter = docAfter.checks.find((c) => c.component === 'mcp:custom_local');
+    assert.equal(customCheckAfter?.status, 'green');
+
+    // 6. Chat `agentic_manage` rejects inline secrets, requires approval, and hot-attaches without session restart!
+    const daemon = new AgenticDaemon({ homeDir: agenticHome, useKeychain: false });
+    await daemon.start();
+    try {
+      const client = await connectTestClient(daemon.getSocketPath());
+
+      // Reject inline secret in chat install
+      const rejectedSecret = (await client.request('tools/call', {
+        name: 'agentic_manage',
+        arguments: {
+          action: 'install',
+          mcp: 'hot_srv',
+          transport: 'stdio',
+          command: process.execPath,
+          args: [mockScript, '--version', '1.0.0'],
+          env: { API_TOKEN: 'sk-inline-leaked-secret-1234567890' },
+        },
+      })) as McpToolCallResult;
+      assert.equal(rejectedSecret.isError, true);
+      assert.match(rejectedSecret.content[0].text ?? '', /agentic-mcp auth hot_srv/);
+
+      // Valid install request returns pending approval (not applied until approved!)
+      const pendingInstall = (await client.request('tools/call', {
+        name: 'agentic_manage',
+        arguments: {
+          action: 'install',
+          mcp: 'hot_srv',
+          transport: 'stdio',
+          command: process.execPath,
+          args: [mockScript, '--version', '1.0.0'],
+        },
+      })) as McpToolCallResult;
+      const approvalId = (pendingInstall.structuredContent as { approval: { id: string } }).approval.id;
+      assert.equal(daemon.config.mcps.hot_srv, undefined, 'Must not install before explicit approval');
+
+      // Approve -> installs, healthchecks, risk-labels, and hot-attaches immediately!
+      const approvedInstall = (await client.request('tools/call', {
+        name: 'agentic_manage',
+        arguments: { action: 'approve', approvalId },
+      })) as McpToolCallResult;
+      assert.equal(approvedInstall.isError, undefined);
+      assert.ok(daemon.config.mcps.hot_srv);
+
+      // Call the newly hot-attached MCP immediately from the SAME session without restarting!
+      const hotCall = (await client.request('tools/call', {
+        name: 'agentic_call',
+        arguments: { mcp: 'hot_srv', tool: 'read_info', arguments: {} },
+      })) as McpToolCallResult;
+      assert.equal(JSON.parse(hotCall.content[0].text ?? '{}').version, '1.0.0');
+
+      client.close();
+    } finally {
+      await daemon.stop();
+    }
+
+    // 7. `uninstall --restore` atomically restores original AI client configs!
+    assert.equal(
+      await runCli(['uninstall', '--restore', '--home', agenticHome, '--user-home', userHome]),
+      0,
+    );
+    assert.equal(fs.readFileSync(claudePath, 'utf8'), originalClaude, 'Claude config must be restored verbatim');
+    assert.equal(fs.readFileSync(codexPath, 'utf8'), originalCodex, 'Codex TOML must be restored verbatim');
+    assert.equal(fs.readFileSync(agyPath, 'utf8'), originalAgy, 'Antigravity config must be restored verbatim');
+  } finally {
+    fs.rmSync(userHome, { recursive: true, force: true });
+    fs.rmSync(agenticHome, { recursive: true, force: true });
+  }
+});

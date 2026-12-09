@@ -1,0 +1,399 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+import { spawn } from 'node:child_process';
+import { ConfigStore, getDefaultHomeDir, normalizeSubMcpConfig } from '../config/store.js';
+import { SecretStore } from '../config/secrets.js';
+import { AuditLogger } from '../logging/audit.js';
+import { AgenticDaemon, isProcessAlive } from '../daemon/daemon.js';
+import { sendSingleDaemonRpc, StdioBridge } from '../daemon/bridge.js';
+import { ClientMigrator } from '../migration/migrator.js';
+import { formatDoctorReport, runDoctor } from './doctor.js';
+
+export async function runCli(argv: string[]): Promise<number> {
+  const args = [...argv];
+  const flags = parseFlags(args);
+  const homeDir = flags.home ?? getDefaultHomeDir();
+  const cmd = flags.positional[0] ?? 'serve';
+
+  const configStore = new ConfigStore(homeDir);
+  const secretStore = new SecretStore({ homeDir, useKeychain: false });
+
+  switch (cmd) {
+    case 'serve': {
+      const bridge = new StdioBridge({ homeDir });
+      await bridge.start();
+      await new Promise<void>((resolve) => {
+        process.stdin.on('end', resolve);
+        process.on('SIGINT', () => {
+          bridge.close();
+          resolve();
+        });
+        process.on('SIGTERM', () => {
+          bridge.close();
+          resolve();
+        });
+      });
+      return 0;
+    }
+
+    case 'daemon': {
+      const sub = flags.positional[1] ?? 'status';
+      const cfg = configStore.load();
+      if (sub === 'run') {
+        const daemon = new AgenticDaemon({ homeDir });
+        await daemon.start();
+        await new Promise<void>((resolve) => {
+          const shutdown = async () => {
+            await daemon.stop();
+            resolve();
+          };
+          process.once('SIGINT', () => void shutdown());
+          process.once('SIGTERM', () => void shutdown());
+        });
+        return 0;
+      }
+      if (sub === 'start') {
+        const child = spawn(process.execPath, [process.argv[1], 'daemon', 'run', '--home', homeDir], {
+          detached: true,
+          stdio: 'ignore',
+          env: { ...process.env, AGENTIC_MCP_HOME: homeDir },
+        });
+        child.unref();
+        console.log(`Started agentic-mcp daemon (pid=${child.pid})`);
+        return 0;
+      }
+      if (sub === 'stop') {
+        if (fs.existsSync(cfg.daemon.socketPath)) {
+          try {
+            await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/shutdown');
+            console.log('Daemon stopped cleanly.');
+            return 0;
+          } catch {
+            // fallback to pid kill
+          }
+        }
+        if (fs.existsSync(cfg.daemon.pidPath)) {
+          const pid = Number(fs.readFileSync(cfg.daemon.pidPath, 'utf8').trim());
+          if (pid && isProcessAlive(pid)) {
+            process.kill(pid, 'SIGTERM');
+            console.log(`Stopped daemon pid=${pid}`);
+            return 0;
+          }
+        }
+        console.log('Daemon is not running.');
+        return 0;
+      }
+      if (sub === 'status') {
+        if (fs.existsSync(cfg.daemon.socketPath)) {
+          try {
+            const health = await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/health');
+            console.log(JSON.stringify(health, null, 2));
+            return 0;
+          } catch {
+            // fall through
+          }
+        }
+        console.log('Daemon is not running.');
+        return 1;
+      }
+      return 1;
+    }
+
+    case 'init': {
+      const nodeMajor = Number(process.versions.node.split('.')[0]);
+      if (nodeMajor < 20) {
+        console.error(`Node.js >= 20 is required (current: ${process.versions.node}).`);
+        return 1;
+      }
+      const migrator = new ClientMigrator(configStore, secretStore, {
+        userHome: flags.userHome,
+        projectCwd: flags.cwd ?? process.cwd(),
+      });
+      const result = migrator.migrate({ dryRun: flags.dryRun });
+      console.log(JSON.stringify(result, null, 2));
+      return 0;
+    }
+
+    case 'status': {
+      const cfg = configStore.load();
+      if (fs.existsSync(cfg.daemon.socketPath)) {
+        try {
+          const res = await sendSingleDaemonRpc(cfg.daemon.socketPath, 'tools/call', {
+            name: 'agentic_status',
+            arguments: { includeLogs: false },
+          });
+          console.log(JSON.stringify(res, null, 2));
+          return 0;
+        } catch {
+          // offline fallback
+        }
+      }
+      console.log(
+        JSON.stringify(
+          {
+            daemonRunning: false,
+            readOnlyMode: cfg.security.readOnlyMode,
+            mcps: Object.values(cfg.mcps).map((m) => ({
+              name: m.name,
+              transport: m.transport,
+              autoUpdate: m.autoUpdate,
+              pinnedVersion: m.pinnedVersion ?? null,
+              enabled: m.enabled,
+            })),
+          },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    }
+
+    case 'add': {
+      const name = flags.positional[1];
+      if (!name) {
+        console.error('Usage: agentic-mcp add <name> --command <cmd> [--args "a,b"] | --url <url>');
+        return 1;
+      }
+      const cfg = configStore.load();
+      const mcp = normalizeSubMcpConfig(name, {
+        command: flags.command,
+        args: flags.args ? flags.args.split(',') : undefined,
+        url: flags.url,
+        alias: flags.alias,
+        purpose: flags.purpose,
+      });
+      cfg.mcps[name] = mcp;
+      configStore.save(cfg);
+      if (fs.existsSync(cfg.daemon.socketPath)) {
+        try {
+          await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/manage', { action: 'reload' });
+        } catch {
+          // daemon not running
+        }
+      }
+      console.log(`Added MCP "${name}"`);
+      return 0;
+    }
+
+    case 'remove': {
+      const name = flags.positional[1];
+      if (!name) {
+        console.error('Usage: agentic-mcp remove <name>');
+        return 1;
+      }
+      const cfg = configStore.load();
+      delete cfg.mcps[name];
+      configStore.save(cfg);
+      if (fs.existsSync(cfg.daemon.socketPath)) {
+        try {
+          await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/manage', {
+            action: 'remove',
+            mcp: name,
+          });
+        } catch {
+          // ignore
+        }
+      }
+      console.log(`Removed MCP "${name}"`);
+      return 0;
+    }
+
+    case 'pin': {
+      const name = flags.positional[1];
+      const version = flags.positional[2];
+      if (!name || !version) {
+        console.error('Usage: agentic-mcp pin <name> <version>');
+        return 1;
+      }
+      const cfg = configStore.load();
+      if (!cfg.mcps[name]) {
+        console.error(`Unknown MCP: ${name}`);
+        return 1;
+      }
+      cfg.mcps[name].pinnedVersion = version;
+      configStore.save(cfg);
+      console.log(`Pinned "${name}" to ${version}`);
+      return 0;
+    }
+
+    case 'auth': {
+      const mcpName = flags.positional[1];
+      if (!mcpName) {
+        console.error('Usage: agentic-mcp auth <mcp> [--key <SECRET_NAME> --value <SECRET_VALUE>]');
+        return 1;
+      }
+      let key = flags.key;
+      let value = flags.value;
+      if (!key || !value) {
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        const ask = (q: string) => new Promise<string>((resolve) => rl.question(q, resolve));
+        key = key || (await ask(`Secret key name for "${mcpName}" (e.g. ${mcpName.toUpperCase()}_TOKEN): `)).trim();
+        value = value || (await ask(`Secret value for ${key}: `)).trim();
+        rl.close();
+      }
+      const res = secretStore.set(key, value);
+      console.log(`Stored secret "${key}" securely in ${res.storedIn} store (out-of-band).`);
+      return 0;
+    }
+
+    case 'doctor': {
+      const report = runDoctor(homeDir);
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatDoctorReport(report));
+      }
+      return report.overall === 'red' ? 1 : 0;
+    }
+
+    case 'logs': {
+      const cfg = configStore.load();
+      const logger = new AuditLogger({
+        logDir: cfg.daemon.logDir,
+        secretStore,
+      });
+      const entries = logger.query({
+        mcpName: flags.mcp,
+        limit: flags.limit ? Number(flags.limit) : 30,
+      });
+      console.log(JSON.stringify(entries, null, 2));
+      return 0;
+    }
+
+    case 'export': {
+      const outPath = flags.positional[1];
+      const cfg = configStore.load();
+      const portable = configStore.exportPortable(cfg);
+      const json = JSON.stringify(portable, null, 2) + '\n';
+      if (outPath) {
+        fs.writeFileSync(outPath, json, 'utf8');
+        console.log(`Exported portable config (without secrets) to ${outPath}`);
+      } else {
+        console.log(json);
+      }
+      return 0;
+    }
+
+    case 'import': {
+      const inPath = flags.positional[1];
+      if (!inPath || !fs.existsSync(inPath)) {
+        console.error('Usage: agentic-mcp import <file>');
+        return 1;
+      }
+      const payload = JSON.parse(fs.readFileSync(inPath, 'utf8')) as Record<string, unknown>;
+      configStore.importPortable(payload);
+      console.log(`Imported portable config from ${inPath}`);
+      return 0;
+    }
+
+    case 'self-update': {
+      const cfg = configStore.load();
+      if (fs.existsSync(cfg.daemon.socketPath)) {
+        try {
+          await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/shutdown');
+        } catch {
+          // ignore
+        }
+      }
+      const child = spawn(process.execPath, [process.argv[1], 'daemon', 'run', '--home', homeDir], {
+        detached: true,
+        stdio: 'ignore',
+        env: { ...process.env, AGENTIC_MCP_HOME: homeDir },
+      });
+      child.unref();
+      console.log(`Self-updated daemon restarted (pid=${child.pid}); active bridges will reconnect transparently.`);
+      return 0;
+    }
+
+    case 'uninstall': {
+      const cfg = configStore.load();
+      if (fs.existsSync(cfg.daemon.socketPath)) {
+        try {
+          await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/shutdown');
+        } catch {
+          // ignore
+        }
+      }
+      if (flags.restore) {
+        const migrator = new ClientMigrator(configStore, secretStore, {
+          userHome: flags.userHome,
+          projectCwd: flags.cwd ?? process.cwd(),
+        });
+        const res = migrator.restoreAllBackups();
+        console.log(JSON.stringify({ uninstalled: true, ...res }, null, 2));
+      } else {
+        console.log('Daemon stopped. Pass --restore to restore original AI client configs.');
+      }
+      return 0;
+    }
+
+    default:
+      console.error(`Unknown command: ${cmd}`);
+      return 1;
+  }
+}
+
+interface ParsedFlags {
+  positional: string[];
+  home?: string;
+  userHome?: string;
+  cwd?: string;
+  dryRun: boolean;
+  restore: boolean;
+  json: boolean;
+  command?: string;
+  args?: string;
+  url?: string;
+  alias?: string;
+  purpose?: string;
+  key?: string;
+  value?: string;
+  mcp?: string;
+  limit?: string;
+}
+
+function parseFlags(argv: string[]): ParsedFlags {
+  const out: ParsedFlags = {
+    positional: [],
+    dryRun: false,
+    restore: false,
+    json: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--dry-run') out.dryRun = true;
+    else if (a === '--restore') out.restore = true;
+    else if (a === '--json') out.json = true;
+    else if (a === '--home') out.home = argv[++i];
+    else if (a === '--user-home') out.userHome = argv[++i];
+    else if (a === '--cwd') out.cwd = argv[++i];
+    else if (a === '--command') out.command = argv[++i];
+    else if (a === '--args') out.args = argv[++i];
+    else if (a === '--url') out.url = argv[++i];
+    else if (a === '--alias') out.alias = argv[++i];
+    else if (a === '--purpose') out.purpose = argv[++i];
+    else if (a === '--key') out.key = argv[++i];
+    else if (a === '--value') out.value = argv[++i];
+    else if (a === '--mcp') out.mcp = argv[++i];
+    else if (a === '--limit') out.limit = argv[++i];
+    else if (!a.startsWith('--')) out.positional.push(a);
+  }
+  return out;
+}
+
+const isDirectExecution =
+  process.argv[1] &&
+  (process.argv[1].endsWith('/main.js') || process.argv[1].endsWith('\\main.js'));
+
+if (isDirectExecution) {
+  runCli(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err) => {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exitCode = 1;
+    },
+  );
+}
