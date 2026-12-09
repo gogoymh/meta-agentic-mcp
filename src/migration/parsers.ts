@@ -156,7 +156,7 @@ export function parseCodexTomlMcps(raw: string): Record<string, ParsedTomlMcpSer
  * Replaces all `[mcp_servers.*]` sections in Codex TOML with a single `agentic-mcp` entry,
  * preserving all other user settings and comments.
  */
-export function replaceCodexTomlWithAgentic(raw: string, agenticCommand = 'npx', agenticArgs = ['-y', 'agentic-mcp']): string {
+export function replaceCodexTomlWithAgentic(raw: string, agenticCommand = 'npx', agenticArgs = ['-y', 'meta-agentic-mcp']): string {
   const keptLines: string[] = [];
   let skippingMcpSection = false;
 
@@ -180,7 +180,7 @@ export function replaceCodexTomlWithAgentic(raw: string, agenticCommand = 'npx',
   const argsToml = `[${agenticArgs.map((a) => JSON.stringify(a)).join(', ')}]`;
   const agenticBlock = [
     '',
-    '[mcp_servers.agentic-mcp]',
+    '[mcp_servers.meta-agentic-mcp]',
     `command = ${JSON.stringify(agenticCommand)}`,
     `args = ${argsToml}`,
     '',
@@ -348,8 +348,13 @@ export function normalizeMigratedServer(
 
 export function isSelfReferenceMcp(name: string, raw: Record<string, unknown>): boolean {
   const n = name.toLowerCase();
-  if (n === 'agentic-mcp' || n === 'agentic_mcp') return true;
+  if (n === 'meta-agentic-mcp' || n === 'meta_agentic_mcp' || n === 'agentic-mcp' || n === 'agentic_mcp') return true;
   const cmd = typeof raw.command === 'string' ? raw.command.toLowerCase() : '';
   const args = Array.isArray(raw.args) ? raw.args.map((a) => String(a).toLowerCase()).join(' ') : '';
-  return cmd.includes('agentic-mcp') || args.includes('agentic-mcp');
+  return (
+    cmd.includes('meta-agentic-mcp') ||
+    args.includes('meta-agentic-mcp') ||
+    cmd.includes('agentic-mcp') ||
+    args.includes('agentic-mcp')
+  );
 }

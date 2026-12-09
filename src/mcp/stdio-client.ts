@@ -109,7 +109,7 @@ export class StdioMcpClient implements SubMcpClient {
               roots: { listChanged: false },
               elicitation: {},
             },
-            clientInfo: { name: 'agentic-mcp', version: '0.1.0' },
+            clientInfo: { name: 'meta-agentic-mcp', version: '0.1.0' },
           },
           timeoutMs,
         ),

@@ -62,7 +62,7 @@ export const META_TOOLS: McpToolDefinition[] = [
   {
     name: 'agentic_manage',
     description:
-      'Manage sub-MCP servers inside agentic-mcp: install/attach new local or remote MCPs, remove MCPs, toggle autoUpdate, pin/unpin versions, toggle read-only safety mode, set preserveRawOutput or tool risk overrides, trigger updates, or approve/reject pending changes. IMPORTANT: External agents MUST use this tool for all MCP installation/configuration requests instead of editing client MCP config files directly. Sensitive changes require explicit user approval, and secrets (API keys/tokens) must never be passed in chat—use `agentic-mcp auth <mcp>` instead.',
+      'Manage sub-MCP servers inside meta-agentic-mcp: install/attach new local or remote MCPs, remove MCPs, toggle autoUpdate, pin/unpin versions, toggle read-only safety mode, set preserveRawOutput or tool risk overrides, trigger updates, or approve/reject pending changes. IMPORTANT: External agents MUST use this tool for all MCP installation/configuration requests instead of editing client MCP config files directly. Sensitive changes require explicit user approval, and secrets (API keys/tokens) must never be passed in chat—use `meta-agentic-mcp auth <mcp>` instead.',
     inputSchema: {
       type: 'object',
       properties: {

@@ -88,7 +88,7 @@ export function detectInlineSecretsInManageArgs(
     offendingKeys,
     guidance:
       `보안을 위해 API 키·토큰(${offendingKeys.join(', ')})은 채팅창으로 직접 입력할 수 없습니다. ` +
-      `터미널에서 \`agentic-mcp auth ${mcpName}\` 명령을 실행하거나 로컬 OAuth 브라우저 로그인을 완료한 뒤, ` +
+      `터미널에서 \`meta-agentic-mcp auth ${mcpName}\` 명령을 실행하거나 로컬 OAuth 브라우저 로그인을 완료한 뒤, ` +
       `설정에는 \`\${secret:KEY_NAME}\` 참조만 사용해 주세요.`,
   };
 }

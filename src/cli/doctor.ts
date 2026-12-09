@@ -76,7 +76,7 @@ export function runDoctor(homeDir?: string): DoctorReport {
       component: 'daemon',
       status: 'yellow',
       message: 'Shared daemon is not currently running (will auto-start on client connect)',
-      fixCommand: 'agentic-mcp daemon start',
+      fixCommand: 'meta-agentic-mcp daemon start',
     });
   }
 
@@ -102,7 +102,7 @@ export function runDoctor(homeDir?: string): DoctorReport {
             component: 'internal-router',
             status: 'red',
             message: `Primary router ${primary.type} missing secret ${keyName}`,
-            fixCommand: `agentic-mcp auth router`,
+            fixCommand: `meta-agentic-mcp auth router`,
           },
     );
   } else {
@@ -120,7 +120,7 @@ export function runDoctor(homeDir?: string): DoctorReport {
       component: 'sub-mcps',
       status: 'yellow',
       message: 'No sub-MCPs registered yet',
-      fixCommand: 'npx agentic-mcp init',
+      fixCommand: 'npx meta-agentic-mcp init',
     });
   } else {
     for (const mcp of mcpEntries) {
@@ -136,7 +136,7 @@ export function runDoctor(homeDir?: string): DoctorReport {
           component: `mcp:${mcp.name}`,
           status: 'red',
           message: `Missing required secrets: ${missingSecrets.join(', ')}`,
-          fixCommand: `agentic-mcp auth ${mcp.name}`,
+          fixCommand: `meta-agentic-mcp auth ${mcp.name}`,
         });
       } else {
         checks.push({
@@ -182,7 +182,7 @@ function findMissingSecretRefs(
 
 export function formatDoctorReport(report: DoctorReport): string {
   const icon = (s: HealthLight) => (s === 'green' ? '🟢 [OK]' : s === 'yellow' ? '🟡 [WARN]' : '🔴 [ERR]');
-  const lines = [`agentic-mcp doctor — overall: ${icon(report.overall)}`];
+  const lines = [`meta-agentic-mcp doctor — overall: ${icon(report.overall)}`];
   for (const c of report.checks) {
     lines.push(`  ${icon(c.status)} ${c.component}: ${c.message}`);
     if (c.fixCommand) {
