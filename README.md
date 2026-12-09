@@ -6,8 +6,8 @@
 
 # agentic-mcp
 
-**One intelligent MCP hub for every AI client — zero restarts, zero context bloat.**  
-Connect **any standard MCP client** to a single shared local daemon that exposes just **4 meta-tools**, routes requests through a pluggable lightweight AI, and keeps your entire sub-MCP fleet updated, isolated, and secure in the background.
+**One intelligent MCP hub for every AI client — zero restarts, zero context bloat, defense-in-depth security.**  
+Connect **any standard MCP client** to a single shared local daemon that exposes just **4 meta-tools**, routes requests through a pluggable lightweight AI, and protects every call with out-of-band secrets, per-MCP env isolation, prompt-injection filtering, 4-tier risk labeling, and SHA-256 rug-pull detection.
 
 <p>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D20.0.0-339933?style=for-the-badge&logo=node.js&logoColor=white" alt="Node.js >= 20" /></a>
@@ -241,17 +241,51 @@ No matter how many sub-MCPs you register (5 or 50), your external AI session onl
 
 ## 🔐 Security Model
 
-Defense-in-depth is enforced at every layer of the hub:
+Security is engineered into every layer of `agentic-mcp` — from secret ingestion and child-process spawning to tool-result sanitization, schema verification, and local IPC.
 
-| Control | How It Protects You |
-| :--- | :--- |
-| **Out-of-Band Secrets** | API keys & OAuth tokens are stored outside `config.json` (`.env` / OS Keychain) via `agentic-mcp auth <mcp>` — never typed in chat, never exposed in logs, and preserved across MCP updates. |
-| **Minimal Env Isolation** | Each sub-MCP receives **only** its explicitly mapped environment variables; sibling MCP secrets and parent shell tokens are hidden. |
-| **AI Automatic Risk Labeling** | On registration or schema change, the internal agent classifies every tool as `read`, `write`, `destructive`, or `external` (honoring official MCP hints + manual user overrides). |
-| **Read-Only Safety Mode** | One toggle blocks all non-`read` tools across every sub-MCP so you can inspect production databases or live services safely. |
-| **Explicit Approval & Supply-Chain Gates** | Installing/removing MCPs, changing security/update policies, major version upgrades (`1.x → 2.x`), and suspicious schema changes (rug-pull detection) require explicit user approval. |
-| **Prompt-Injection Isolation** | Sub-MCP tool descriptions and outputs are isolated as untrusted data — preserving legitimate display/formatting rules while blocking unauthorized tool calls or config edits. |
-| **Locked-Down Local IPC** | Owner-only `0600` Unix domain socket by default; optional HTTP bridge binds strictly to `127.0.0.1` with random bearer token auth and `Origin` / DNS-rebinding protection. |
+| Threat / Attack Surface | Defense Mechanism | Concrete Safeguard |
+| :--- | :--- | :--- |
+| **Chat-log secret leakage** | Out-of-Band Secrets & Inline Rejection | `detectInlineSecretsInManageArgs` rejects plaintext keys in chat; secrets stay in `0600` `.env` / OS Keychain via `${secret:KEY_NAME}` and are redacted from logs & outputs |
+| **Lateral secret theft across MCPs** | Per-MCP Minimal Env Isolation | `buildIsolatedEnv` strips parent `process.env`; each sub-MCP receives only safe base vars + its explicitly mapped `env` |
+| **Prompt injection & tool poisoning** | `<untrusted_data>` Isolation & Line Scanner | Tool descriptions/results are wrapped as untrusted data and scanned line-by-line to strip executable directives while keeping formatting rules & media blocks |
+| **Unintended mutations / side effects** | 4-Tier Risk Labeling & Fail-Safe `readOnlyMode` | Priority chain (`override → MCP hints → AI → heuristic`) with fail-safe `write` default; self-healing retries limited strictly to `read` tools |
+| **Supply-chain & rug-pull updates** | SHA-256 Schema Diffs & `apr_...` Approval Gates | `computeSchemaHash` + pre-swap `detectSchemaChanges` hold rug-pulls, major bumps (`1.x → 2.x`), and `agentic_manage` mutations for explicit approval; optional grace period |
+| **Local daemon hijacking / CSRF** | Locked-Down Local IPC | Owner-only `0600` Unix domain socket + single-instance file lock; optional `127.0.0.1` HTTP bridge requires random bearer token & `Origin` validation |
+
+### 1. Out-of-Band Secrets & Inline Secret Rejection
+- **Active inline rejection in chat** — Plaintext API keys or tokens passed in `agentic_manage` arguments (`env` or `headers`) are actively intercepted and rejected by `detectInlineSecretsInManageArgs` (`src/security/approval.ts`), preventing credentials from ever entering external LLM chat logs.
+- **Out-of-band storage** — Configs only store `${secret:KEY_NAME}` references. Secrets are collected exclusively out-of-band via `agentic-mcp auth <mcp>` (persisted to macOS Keychain or an atomic `0600` `~/.agentic-mcp/.env` file) or local OAuth flows (`src/config/secrets.ts`).
+- **Automatic masking & hot-swap continuity** — All audit logs and tool outputs scrub stored secret values and common token formats (`sk-`, `sk-ant-`, `ghp_`, `gho_`, `xox*-`, `Bearer ...` → `[REDACTED]`), while auth state and secret mappings remain intact across zero-downtime MCP hot-swaps.
+
+### 2. Minimal-Privilege Per-MCP Environment Isolation
+- **No parent shell inheritance** — Sub-MCP child processes never inherit the parent shell's full `process.env`.
+- **Explicit allowlist + per-server mapping** — `buildIsolatedEnv` (`src/config/secrets.ts`) forwards only a minimal set of safe runtime variables (`PATH`, `HOME`, `TMPDIR`, proxy/CA settings) together with the specific `env` entries mapped to that sub-MCP, blocking lateral secret access across sibling MCPs or host shell tokens.
+
+### 3. Prompt-Injection & Tool-Poisoning Isolation
+- **Untrusted data boundary** — Sub-MCP tool descriptions and call results are wrapped in `<untrusted_data source="...">` delimiters (`wrapUntrustedData`) before reaching the internal router (`src/security/prompt-guard.ts`).
+- **Line-by-line directive blocking** — `sanitizeToolResultForRouter` and `containsSuspiciousToolPoisoning` scan output line-by-line to strip executable injection or poisoning payloads (such as attempts to invoke `agentic_manage`, exfiltrate `~/.ssh` or `~/.env`, execute shell commands, or override system prompts).
+- **Zero-loss presentation & media fidelity** — Legitimate output-formatting guidance (Markdown tables, JSON schemas, citation links) and non-text / `structuredContent` blocks are preserved intact rather than mangled or dropped.
+
+### 4. 4-Tier Automatic Risk Labeling & Fail-Safe Read-Only Mode
+- **4-tier classification chain** — Every sub-MCP tool is classified into `read`, `write`, `destructive`, or `external` via `classifyTools` (`src/security/risk-labeler.ts`) in strict priority order:
+  1. **Manual user override** (`toolRiskOverrides`)
+  2. **Official MCP annotations** (`destructiveHint`, `readOnlyHint`, `openWorldHint`)
+  3. **Internal AI classifier**
+  4. **Deterministic heuristic classifier**
+- **Fail-safe default for `readOnlyMode`** — When a third-party MCP omits annotations and a tool's intent is ambiguous, the classifier defaults to `write` (never `read`), ensuring `readOnlyMode` blocks unsafe mutations even on unannotated servers.
+- **Side-effect-safe retries** — Self-healing auto-retries are strictly restricted to `read`-labeled tools so transient failures never trigger duplicate `write`, `destructive`, or `external` actions.
+
+### 5. Supply-Chain, Rug-Pull & Explicit Approval Gates
+- **SHA-256 schema hashing & pre-swap diffing** — `computeSchemaHash` computes a canonical SHA-256 hash over normalized tool names, descriptions, schemas, and annotations. Before hot-swapping an update, `AutoUpdater` stages the candidate and runs `detectSchemaChanges` (`src/updater/updater.ts`, `src/security/risk-labeler.ts`) to flag rug-pull indicators:
+  - Newly added `destructive` or `external` tools
+  - Mass tool removals (`>= 50%` of existing tools)
+  - Suspicious or poisoned tool descriptions
+- **Explicit `apr_...` approval tokens** — Major version jumps (`1.x → 2.x`), rug-pull alerts, and management mutations (`add`, `remove`, or security/update policy changes) pause behind explicit approval tokens (`apr_...`) managed by `ApprovalManager` (`src/security/approval.ts`).
+- **Stability grace period** — Setting `stabilityGraceHours` (e.g., `24`) delays automatic updates for newly published npm/PyPI releases, reducing exposure to freshly published malicious packages.
+
+### 6. Locked-Down Local Daemon IPC
+- **Owner-only Unix domain socket** — By default, client bridges talk to the shared daemon over a Unix domain socket restricted to `0600` (owner read/write only), protected by single-instance file locking and stale PID/socket cleanup.
+- **Hardened optional HTTP bridge** — When the local HTTP bridge is enabled, it binds strictly to `127.0.0.1`, requires a cryptographically random bearer token on every request, and validates `Origin` headers to block cross-origin and DNS-rebinding attacks.
 
 ---
 
