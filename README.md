@@ -20,7 +20,7 @@ Connect **any standard MCP client** to a single shared local daemon that exposes
 </p>
 
 <p>
-  <a href="#-why-agentic-mcp">Why</a> •
+  <a href="#-why-meta-agentic-mcp">Why</a> •
   <a href="#-what-it-feels-like-in-practice">In Practice</a> •
   <a href="#-key-capabilities">Capabilities</a> •
   <a href="#-quick-start">Quick Start</a> •
@@ -421,6 +421,8 @@ The end-to-end test suite verifies the shared daemon, 4 meta-tools, socket/HTTP 
 Contributions, bug reports, and new client adapters are welcome! Open an issue or pull request on [GitHub](https://github.com/gogoymh/meta-agentic-mcp).
 
 Released under the [MIT License](./LICENSE).
+
+Made by [Goyo Drive](https://goyodrive.com/).
 
 <!-- yuniverse:start -->
 <p align="center">
