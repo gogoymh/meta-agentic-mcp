@@ -9,6 +9,7 @@ export * from './mcp/client-interface.js';
 export * from './mcp/stdio-client.js';
 export * from './mcp/http-client.js';
 export * from './mcp/pool.js';
+export * from './memory/memory-store.js';
 export * from './updater/updater.js';
 export * from './router/backends.js';
 export * from './router/router.js';

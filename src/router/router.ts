@@ -9,12 +9,16 @@ import {
 import { SecretStore } from '../config/secrets.js';
 import { AuditLogger } from '../logging/audit.js';
 import { SubMcpPool } from '../mcp/pool.js';
+import { MemoryStore } from '../memory/memory-store.js';
 import { sanitizeToolResultForRouter } from '../security/prompt-guard.js';
 import {
   createRouterBackend,
   detectSimilarMcpAmbiguity,
+  extractExplicitArguments,
+  inferArguments,
   RouterBackend,
   RouterDecision,
+  RouterMemoryHints,
   ToolCatalogEntry,
 } from './backends.js';
 
@@ -31,8 +35,9 @@ export interface AskOptions {
 }
 
 export interface DirectCallOptions {
-  mcpName: string;
-  toolName: string;
+  mcpName?: string;
+  toolName?: string;
+  memoryName?: string;
   arguments: Record<string, unknown>;
   sessionId?: string;
   cwd?: string;
@@ -40,19 +45,12 @@ export interface DirectCallOptions {
   reverseHandler?: ReverseRequestHandler;
 }
 
-interface CachedRoute {
-  mcpName: string;
-  toolName: string;
-  hits: number;
-  updatedAt: number;
-}
-
 export class InternalRouter {
   private config: AgenticConfig;
   private readonly pool: SubMcpPool;
   private readonly secretStore: SecretStore;
   private readonly auditLogger: AuditLogger;
-  private readonly routeCache: Map<string, CachedRoute> = new Map();
+  private readonly memoryStore: MemoryStore;
   private customBackends?: RouterBackend[];
 
   constructor(
@@ -60,15 +58,28 @@ export class InternalRouter {
     pool: SubMcpPool,
     secretStore: SecretStore,
     auditLogger: AuditLogger,
+    memoryStore?: MemoryStore,
   ) {
     this.config = config;
     this.pool = pool;
     this.secretStore = secretStore;
     this.auditLogger = auditLogger;
+    this.memoryStore =
+      memoryStore ??
+      new MemoryStore({
+        cacheDir: config.daemon.cacheDir,
+        secretStore,
+        config: config.memory,
+      });
   }
 
   public updateConfig(config: AgenticConfig): void {
     this.config = config;
+    this.memoryStore.updateConfig(config.memory);
+  }
+
+  public getMemoryStore(): MemoryStore {
+    return this.memoryStore;
   }
 
   public setCustomBackends(backends: RouterBackend[]): void {
@@ -87,36 +98,77 @@ export class InternalRouter {
   }
 
   public getRouteCacheSize(): number {
-    return this.routeCache.size;
+    return this.memoryStore.getRouteCount();
+  }
+
+  private getPrimaryBackendKey(): string {
+    if (this.customBackends && this.customBackends.length > 0) {
+      return `custom:${this.customBackends[0].name}`;
+    }
+    const primary = this.config.router.primary;
+    return `${primary.type}:${primary.model ?? primary.cliCommand ?? ''}`;
   }
 
   /**
    * Direct pass-through execution (`agentic_call`) without internal LLM inference.
+   * Supports direct (mcp + tool) or saved feature shortcut (`memoryName`).
    */
   public async callDirect(opts: DirectCallOptions): Promise<McpToolCallResult> {
-    const mcps = this.pool.getEffectiveMcps(opts.cwd);
-    const mcp = mcps[opts.mcpName];
-    if (!mcp) {
+    const start = Date.now();
+    let mcpName = opts.mcpName ?? '';
+    let toolName = opts.toolName ?? '';
+    let effectiveArgs = { ...(opts.arguments ?? {}) };
+    let usedShortcut: string | undefined;
+
+    if (opts.memoryName) {
+      const sc = this.memoryStore.getShortcut(opts.memoryName);
+      if (!sc) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Unknown feature memory shortcut "${opts.memoryName}".` }],
+        };
+      }
+      mcpName = sc.mcpName;
+      toolName = sc.toolName;
+      effectiveArgs = { ...sc.arguments, ...effectiveArgs };
+      usedShortcut = sc.name;
+    }
+
+    if (!mcpName || !toolName) {
       return {
         isError: true,
-        content: [{ type: 'text', text: `Unknown sub-MCP "${opts.mcpName}".` }],
+        content: [
+          {
+            type: 'text',
+            text: 'agentic_call requires either `memory` (saved shortcut name) or both `mcp` and `tool`.',
+          },
+        ],
       };
     }
 
-    const meta = await this.pool.ensureToolsKnown(opts.mcpName, {
+    const mcps = this.pool.getEffectiveMcps(opts.cwd);
+    const mcp = mcps[mcpName];
+    if (!mcp) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `Unknown sub-MCP "${mcpName}".` }],
+      };
+    }
+
+    const meta = await this.pool.ensureToolsKnown(mcpName, {
       sessionId: opts.sessionId,
       cwd: opts.cwd,
     });
     const risk: RiskLevel =
-      mcp.toolRiskOverrides?.[opts.toolName] ?? meta.riskLabels[opts.toolName] ?? 'write';
+      mcp.toolRiskOverrides?.[toolName] ?? meta.riskLabels[toolName] ?? 'write';
 
     if (this.config.security.readOnlyMode && risk !== 'read') {
       this.auditLogger.log({
         event: 'security',
         sessionId: opts.sessionId,
         cwd: opts.cwd,
-        mcpName: opts.mcpName,
-        toolName: opts.toolName,
+        mcpName,
+        toolName,
         riskLevel: risk,
         status: 'blocked',
         message: `Blocked ${risk} tool in read-only mode`,
@@ -126,20 +178,43 @@ export class InternalRouter {
         content: [
           {
             type: 'text',
-            text: `Read-only 안전 모드가 활성화되어 있어 \`${opts.mcpName}.${opts.toolName}\` (위험도: ${risk}) 실행이 차단되었습니다.`,
+            text: `Read-only 안전 모드가 활성화되어 있어 \`${mcpName}.${toolName}\` (위험도: ${risk}) 실행이 차단되었습니다.`,
           },
         ],
       };
     }
 
-    const rawResult = await this.pool.callTool(opts.mcpName, opts.toolName, opts.arguments, {
+    const rawResult = await this.pool.callTool(mcpName, toolName, effectiveArgs, {
       sessionId: opts.sessionId,
       cwd: opts.cwd,
       signal: opts.signal,
       reverseHandler: opts.reverseHandler,
     });
 
-    return this.maskResult(rawResult);
+    if (!rawResult.isError) {
+      this.memoryStore.recordToolUsage(mcpName, toolName, {
+        durationMs: Date.now() - start,
+        args: effectiveArgs,
+      });
+      if (usedShortcut) {
+        this.memoryStore.recordFastPathHit('shortcut', usedShortcut);
+      }
+    }
+
+    const enriched: McpToolCallResult = usedShortcut
+      ? {
+          ...rawResult,
+          _meta: {
+            ...(rawResult._meta ?? {}),
+            fastPath: true,
+            memorySource: 'shortcut',
+            memoryKey: usedShortcut,
+            tokensUsed: 0,
+          },
+        }
+      : rawResult;
+
+    return this.maskResult(enriched);
   }
 
   /**
@@ -162,8 +237,22 @@ export class InternalRouter {
       throw new Error('Request cancelled');
     }
 
-    emit(1, 4, '하위 MCP 목록 및 도구 메타데이터 탐색 중...');
     const mcps = this.pool.getEffectiveMcps(opts.cwd);
+    const primaryBackendKey = this.getPrimaryBackendKey();
+
+    // Fast-path: check saved feature shortcuts & learned frequent routes BEFORE full MCP discovery / LLM planning
+    const fastMatch = this.memoryStore.matchFastPath(opts.query, {
+      backendKey: primaryBackendKey,
+      cwd: opts.cwd,
+    });
+    if (fastMatch) {
+      const fastResult = await this.tryFastPathExecution(fastMatch, opts, mcps, start, emit);
+      if (fastResult) {
+        return fastResult;
+      }
+    }
+
+    emit(1, 4, '하위 MCP 목록 및 도구 메타데이터 탐색 중...');
     const catalog: ToolCatalogEntry[] = [];
 
     for (const [mcpName, mcp] of Object.entries(mcps)) {
@@ -173,15 +262,19 @@ export class InternalRouter {
           sessionId: opts.sessionId,
           cwd: opts.cwd,
         });
+        const mcpMem = this.memoryStore.getMcpUsage(mcpName);
         for (const tool of meta.tools) {
           const risk: RiskLevel =
             mcp.toolRiskOverrides?.[tool.name] ?? meta.riskLabels[tool.name] ?? 'write';
+          const toolMem = this.memoryStore.getToolUsage(mcpName, tool.name);
           catalog.push({
             mcpName,
             alias: mcp.alias,
             purpose: mcp.purpose,
             tool,
             risk,
+            usageCount: (toolMem?.count ?? 0) + (mcpMem?.count ?? 0),
+            pinned: mcpMem?.pinned ?? false,
           });
         }
       } catch {
@@ -189,12 +282,31 @@ export class InternalRouter {
       }
     }
 
+    // Prioritize pinned and frequently used MCPs/tools at the top of the catalog
+    catalog.sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return (b.usageCount ?? 0) - (a.usageCount ?? 0);
+    });
+
     if (catalog.length === 0) {
       return {
         isError: true,
         content: [{ type: 'text', text: '사용 가능한 하위 MCP 도구가 없습니다.' }],
       };
     }
+
+    const memoryHints: RouterMemoryHints = {
+      frequentMcps: this.memoryStore.getTopMcps(5).map((m) => ({
+        mcpName: m.mcpName,
+        count: m.count,
+        pinned: m.pinned,
+      })),
+      frequentTools: this.memoryStore.getTopTools(5).map((t) => ({
+        mcpName: t.mcpName,
+        toolName: t.toolName,
+        count: t.count,
+      })),
+    };
 
     const history: Array<{
       mcpName: string;
@@ -225,6 +337,7 @@ export class InternalRouter {
           query: opts.query,
           context: opts.context,
           catalog,
+          memoryHints,
           history,
         },
         opts.signal,
@@ -420,8 +533,18 @@ export class InternalRouter {
         continue;
       }
 
-      // Cache successful route
-      this.recordRouteCache(opts.query, decision.mcpName, decision.toolName);
+      // Record usage stats and learn single-step routes in persistent memory
+      this.memoryStore.recordToolUsage(decision.mcpName, decision.toolName, {
+        durationMs: Date.now() - start,
+        args: decision.arguments,
+      });
+      if (history.length === 0) {
+        this.memoryStore.recordLearnedRoute(opts.query, decision.mcpName, decision.toolName, {
+          args: decision.arguments,
+          backendKey: primaryBackendKey,
+          cwd: opts.cwd,
+        });
+      }
 
       // If preserveRawOutput or returnRaw is enabled, immediately return untouched payload
       if (chosenMcp.preserveRawOutput || opts.returnRaw) {
@@ -561,14 +684,225 @@ export class InternalRouter {
     });
   }
 
-  private recordRouteCache(query: string, mcpName: string, toolName: string): void {
-    const key = query.trim().toLowerCase().slice(0, 120);
-    const existing = this.routeCache.get(key);
-    this.routeCache.set(key, {
-      mcpName,
-      toolName,
-      hits: (existing?.hits ?? 0) + 1,
-      updatedAt: Date.now(),
+  private async tryFastPathExecution(
+    match: NonNullable<ReturnType<MemoryStore['matchFastPath']>>,
+    opts: AskOptions,
+    mcps: ReturnType<SubMcpPool['getEffectiveMcps']>,
+    start: number,
+    emit: (progress: number, total: number, message: string) => void,
+  ): Promise<McpToolCallResult | null> {
+    const targetMcp = mcps[match.mcpName];
+    if (!targetMcp || !targetMcp.enabled) {
+      if (match.source === 'learned_route') {
+        this.memoryStore.invalidateRoute(match.key);
+      }
+      return null;
+    }
+
+    let meta;
+    try {
+      meta = await this.pool.ensureToolsKnown(match.mcpName, {
+        sessionId: opts.sessionId,
+        cwd: opts.cwd,
+      });
+    } catch {
+      return null;
+    }
+
+    const toolDef = meta.tools.find((t) => t.name === match.toolName);
+    if (!toolDef) {
+      if (match.source === 'learned_route') {
+        this.memoryStore.invalidateRoute(match.key);
+      }
+      return null;
+    }
+
+    const risk: RiskLevel =
+      targetMcp.toolRiskOverrides?.[match.toolName] ?? meta.riskLabels[match.toolName] ?? 'write';
+
+    // 1. Read-only safety mode check
+    if (this.config.security.readOnlyMode && risk !== 'read') {
+      this.auditLogger.log({
+        event: 'security',
+        sessionId: opts.sessionId,
+        cwd: opts.cwd,
+        mcpName: match.mcpName,
+        toolName: match.toolName,
+        riskLevel: risk,
+        status: 'blocked',
+        message: `Blocked ${risk} tool in read-only mode (memory fast-path)`,
+      });
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `Read-only 안전 모드에서는 \`${match.mcpName}.${match.toolName}\` (위험도: ${risk}) 도구를 실행할 수 없습니다.`,
+          },
+        ],
+        _meta: { blockedByReadOnly: true, risk, fastPath: true },
+      };
+    }
+
+    // 2. Similar MCP disambiguation check for learned non-read routes (explicit shortcuts are already disambiguated)
+    if (match.source !== 'shortcut') {
+      const ambiguity = detectSimilarMcpAmbiguity(opts.query, targetMcp, risk, mcps);
+      if (ambiguity.ambiguous) {
+        const candidateList = ambiguity.candidates
+          .map((c) => `- ${c.name}${c.alias ? ` (${c.alias})` : ''}${c.purpose ? `: ${c.purpose}` : ''}`)
+          .join('\n');
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `대상 MCP가 모호합니다. 아래 중 어느 MCP로 실행할까요?\n${candidateList}`,
+            },
+          ],
+          _meta: {
+            clarificationRequired: true,
+            candidates: ambiguity.candidates.map((c) => c.name),
+          },
+        };
+      }
+    }
+
+    // 3. Build effective arguments: saved/learned defaults + explicit overrides from query/context
+    const explicitArgs = extractExplicitArguments(toolDef, opts.query, opts.context);
+    let callArgs: Record<string, unknown> = { ...match.arguments, ...explicitArgs };
+    if (Object.keys(callArgs).length === 0) {
+      callArgs = inferArguments(toolDef, opts.query, opts.context);
+    }
+
+    emit(2, 4, `메모리 기반 빠른 실행: ${match.mcpName}.${match.toolName}...`);
+
+    let callResult: McpToolCallResult;
+    try {
+      callResult = await this.pool.callTool(match.mcpName, match.toolName, callArgs, {
+        sessionId: opts.sessionId,
+        cwd: opts.cwd,
+        signal: opts.signal,
+        reverseHandler: opts.reverseHandler,
+      });
+    } catch (err) {
+      if (opts.signal?.aborted) throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      callResult = {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+      };
+    }
+
+    if (callResult.isError) {
+      if (risk !== 'read') {
+        const sanitized = sanitizeToolResultForRouter(callResult);
+        this.auditLogger.log({
+          event: 'routing',
+          sessionId: opts.sessionId,
+          cwd: opts.cwd,
+          mcpName: match.mcpName,
+          toolName: match.toolName,
+          riskLevel: risk,
+          status: 'error',
+          durationMs: Date.now() - start,
+          retries: 0,
+          message: `Fast-path non-read (${risk}) tool failed; auto-retry skipped`,
+        });
+        return this.maskResult({
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text:
+                `\`${match.mcpName}.${match.toolName}\` (위험도: ${risk}) 실행 중 오류가 발생했습니다. ` +
+                `중복 부작용 방지를 위해 자동 재시도하지 않았습니다.\n오류: ${sanitized.safeText}`,
+            },
+          ],
+          _meta: { autoRetrySkipped: true, risk, fastPath: true, memorySource: match.source },
+        });
+      }
+      // For read tools, invalidate stale learned route and fall back gracefully to full router
+      if (match.source === 'learned_route') {
+        this.memoryStore.invalidateRoute(match.key);
+      }
+      this.auditLogger.log({
+        event: 'routing',
+        sessionId: opts.sessionId,
+        cwd: opts.cwd,
+        mcpName: match.mcpName,
+        toolName: match.toolName,
+        riskLevel: risk,
+        status: 'error',
+        durationMs: Date.now() - start,
+        message: `Fast-path (${match.source}) failed; falling back to internal router`,
+      });
+      return null;
+    }
+
+    // Success on fast-path!
+    this.memoryStore.recordToolUsage(match.mcpName, match.toolName, {
+      durationMs: Date.now() - start,
+      args: callArgs,
+    });
+    this.memoryStore.recordFastPathHit(match.source, match.key);
+
+    emit(4, 4, `메모리 기반 빠른 실행 완료 (${match.mcpName}.${match.toolName})`);
+    this.auditLogger.log({
+      event: 'routing',
+      sessionId: opts.sessionId,
+      cwd: opts.cwd,
+      mcpName: match.mcpName,
+      toolName: match.toolName,
+      riskLevel: risk,
+      status: 'ok',
+      durationMs: Date.now() - start,
+      retries: 0,
+      tokensUsed: 0,
+      message: `Fast-path executed via memory (${match.source}:${match.key})`,
+    });
+
+    if (targetMcp.preserveRawOutput || opts.returnRaw) {
+      return this.maskResult({
+        ...callResult,
+        _meta: {
+          ...(callResult._meta ?? {}),
+          backendUsed: 'memory:fast-path',
+          fastPath: true,
+          memorySource: match.source,
+          memoryKey: match.key,
+          preservedRaw: true,
+          tokensUsed: 0,
+        },
+      });
+    }
+
+    const sanitized = sanitizeToolResultForRouter(callResult);
+    let finalText = sanitized.safeText;
+    if (finalText.length > this.config.router.summaryCharThreshold) {
+      const summarized = await this.summarizeWithFallback(
+        opts.query,
+        finalText,
+        sanitized.preservedFormatInstructions,
+        opts.signal,
+      );
+      finalText = summarized.text;
+    }
+    for (const fmt of sanitized.preservedFormatInstructions) {
+      if (!finalText.includes(fmt)) {
+        finalText += `\n${fmt}`;
+      }
+    }
+
+    const blocks: McpContentBlock[] = [{ type: 'text', text: finalText }, ...sanitized.nonTextBlocks];
+    return this.maskResult({
+      content: blocks,
+      structuredContent: sanitized.structuredContent,
+      _meta: {
+        backendUsed: 'memory:fast-path',
+        fastPath: true,
+        memorySource: match.source,
+        memoryKey: match.key,
+        tokensUsed: 0,
+      },
     });
   }
 

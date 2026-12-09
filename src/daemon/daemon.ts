@@ -16,6 +16,7 @@ import { atomicWriteFile, ConfigStore, normalizeSubMcpConfig } from '../config/s
 import { SecretStore } from '../config/secrets.js';
 import { AuditLogger } from '../logging/audit.js';
 import { SubMcpPool } from '../mcp/pool.js';
+import { MemoryStore } from '../memory/memory-store.js';
 import { AutoUpdater, VersionResolver } from '../updater/updater.js';
 import { InternalRouter } from '../router/router.js';
 import { ApprovalManager, detectInlineSecretsInManageArgs } from '../security/approval.js';
@@ -46,6 +47,7 @@ export class AgenticDaemon {
   public readonly secretStore: SecretStore;
   public readonly auditLogger: AuditLogger;
   public readonly approvalManager: ApprovalManager;
+  public readonly memoryStore: MemoryStore;
   public readonly pool: SubMcpPool;
   public readonly updater: AutoUpdater;
   public readonly router: InternalRouter;
@@ -80,6 +82,11 @@ export class AgenticDaemon {
       maskSecrets: this.config.security.maskSecretsInLogs,
     });
     this.approvalManager = new ApprovalManager();
+    this.memoryStore = new MemoryStore({
+      cacheDir: this.config.daemon.cacheDir,
+      secretStore: this.secretStore,
+      config: this.config.memory,
+    });
     this.pool = new SubMcpPool(this.config, this.configStore, this.secretStore, this.auditLogger);
     this.updater = new AutoUpdater(
       this.config,
@@ -89,7 +96,13 @@ export class AgenticDaemon {
       this.approvalManager,
       options.versionResolver,
     );
-    this.router = new InternalRouter(this.config, this.pool, this.secretStore, this.auditLogger);
+    this.router = new InternalRouter(
+      this.config,
+      this.pool,
+      this.secretStore,
+      this.auditLogger,
+      this.memoryStore,
+    );
 
     this.pool.setOnToolsChanged(() => {
       this.broadcastNotification('notifications/tools/list_changed', {});
@@ -197,6 +210,7 @@ export class AgenticDaemon {
     this.pool.updateConfig(this.config);
     this.updater.updateConfig(this.config);
     this.router.updateConfig(this.config);
+    this.memoryStore.reload();
     return this.config;
   }
 
@@ -625,14 +639,16 @@ export class AgenticDaemon {
       }
 
       case 'agentic_call': {
-        const mcpName = String(args.mcp ?? '');
-        const subTool = String(args.tool ?? '');
+        const mcpName = typeof args.mcp === 'string' ? args.mcp : undefined;
+        const subTool = typeof args.tool === 'string' ? args.tool : undefined;
+        const memoryName = typeof args.memory === 'string' ? args.memory : undefined;
         const subArgs = (args.arguments && typeof args.arguments === 'object'
           ? args.arguments
           : {}) as Record<string, unknown>;
         return this.router.callDirect({
           mcpName,
           toolName: subTool,
+          memoryName,
           arguments: subArgs,
           sessionId,
           cwd,
@@ -661,6 +677,7 @@ export class AgenticDaemon {
   ): Promise<McpToolCallResult> {
     const filterMcp = typeof args.mcp === 'string' ? args.mcp : undefined;
     const includeLogs = args.includeLogs !== false;
+    const includeMemory = args.includeMemory !== false;
     const logLimit = typeof args.logLimit === 'number' ? args.logLimit : 20;
 
     const effectiveMcps = this.pool.getEffectiveMcps(cwd);
@@ -704,6 +721,7 @@ export class AgenticDaemon {
         routerPrimary: this.config.router.primary,
       },
       mcps: mcpList,
+      memory: includeMemory ? this.memoryStore.getSummary() : undefined,
       pendingApprovals: this.approvalManager.list('pending'),
       recentLogs: includeLogs
         ? this.auditLogger.query({ mcpName: filterMcp, limit: logLimit })
@@ -916,6 +934,7 @@ export class AgenticDaemon {
         await this.pool.stopMcp(mcpName);
         delete this.config.mcps[mcpName];
         this.configStore.save(this.config);
+        this.memoryStore.invalidateMcp(mcpName);
         this.broadcastNotification('notifications/tools/list_changed', {});
         this.auditLogger.log({
           event: 'manage',
@@ -1032,6 +1051,111 @@ export class AgenticDaemon {
         return {
           content: [{ type: 'text', text: `${mcpName}.${tool}의 위험도 라벨을 "${riskLevel}"로 지정했습니다.` }],
           structuredContent: { mcp: mcpName, tool, riskLevel },
+        };
+      }
+
+      case 'remember': {
+        const memoryName = typeof args.memoryName === 'string' ? args.memoryName.trim() : '';
+        const tool = typeof args.tool === 'string' ? args.tool.trim() : '';
+        if (!memoryName || !mcpName || !tool) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'remember 작업에는 memoryName, mcp, tool이 모두 필요합니다.' }],
+          };
+        }
+        const defaultArgs = (args.arguments && typeof args.arguments === 'object'
+          ? args.arguments
+          : {}) as Record<string, unknown>;
+        const triggers = Array.isArray(args.triggers) ? args.triggers.map(String) : [];
+        const description = typeof args.description === 'string' ? args.description : undefined;
+        const shortcut = this.memoryStore.saveShortcut({
+          name: memoryName,
+          mcpName,
+          toolName: tool,
+          arguments: defaultArgs,
+          triggers,
+          description,
+        });
+        if (args.pinned === true) {
+          this.memoryStore.pinMcp(mcpName, true);
+        }
+        this.auditLogger.log({
+          event: 'manage',
+          mcpName,
+          toolName: tool,
+          status: 'ok',
+          message: `Saved feature memory shortcut "${memoryName}" -> ${mcpName}.${tool}`,
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `기능 메모리 "${memoryName}" (${mcpName}.${tool})을(를) 저장했습니다. 이제 agentic_call(memory="${memoryName}") 또는 트리거 문구로 빠르게 실행할 수 있습니다.`,
+            },
+          ],
+          structuredContent: { remembered: true, shortcut },
+        };
+      }
+
+      case 'forget': {
+        const memoryName = typeof args.memoryName === 'string' ? args.memoryName.trim() : '';
+        const clearRoutes = Boolean(args.clearRoutes);
+        let removedShortcut = false;
+        if (memoryName) {
+          removedShortcut = this.memoryStore.removeShortcut(memoryName);
+        }
+        if (clearRoutes) {
+          this.memoryStore.clear({ routesOnly: true });
+        }
+        if (!memoryName && !clearRoutes) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'forget 작업에는 memoryName 또는 clearRoutes=true가 필요합니다.' }],
+          };
+        }
+        this.auditLogger.log({
+          event: 'manage',
+          status: 'ok',
+          message: `Forgot memory (shortcut=${memoryName || 'none'}, clearRoutes=${clearRoutes})`,
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: memoryName
+                ? removedShortcut
+                  ? `기능 메모리 "${memoryName}"을(를) 삭제했습니다.`
+                  : `기능 메모리 "${memoryName}"을(를) 찾을 수 없습니다.`
+                : '학습된 라우팅 메모리를 초기화했습니다.',
+            },
+          ],
+          structuredContent: { removedShortcut, clearedRoutes: clearRoutes },
+        };
+      }
+
+      case 'pin_mcp': {
+        if (!mcpName) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'pin_mcp 작업에는 mcp 이름이 필요합니다.' }],
+          };
+        }
+        const pinned = args.pinned !== undefined ? Boolean(args.pinned) : true;
+        const usage = this.memoryStore.pinMcp(mcpName, pinned);
+        this.auditLogger.log({
+          event: 'manage',
+          mcpName,
+          status: 'ok',
+          message: `${pinned ? 'Pinned' : 'Unpinned'} frequent MCP "${mcpName}"`,
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `MCP "${mcpName}"을(를) 자주 사용하는 MCP로 ${pinned ? '고정(Pin)' : '고정 해제(Unpin)'}했습니다.`,
+            },
+          ],
+          structuredContent: { mcp: mcpName, pinned: usage.pinned, usage },
         };
       }
 

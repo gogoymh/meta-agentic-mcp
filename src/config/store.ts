@@ -56,6 +56,14 @@ export function createDefaultConfig(homeDir = getDefaultHomeDir()): AgenticConfi
       logRetentionDays: 14,
       maxLogSizeBytes: 10 * 1024 * 1024,
     },
+    memory: {
+      enabled: true,
+      fastPathEnabled: true,
+      fastPathMinHits: 2,
+      similarityThreshold: 0.75,
+      maxLearnedRoutes: 200,
+      maxToolStats: 500,
+    },
     mcps: {},
   };
 }
@@ -129,6 +137,10 @@ export class ConfigStore {
       security: {
         ...defaults.security,
         ...(parsed.security ?? {}),
+      },
+      memory: {
+        ...defaults.memory,
+        ...(parsed.memory ?? {}),
       },
       mcps: parsed.mcps ?? {},
     };
@@ -237,6 +249,7 @@ export class ConfigStore {
       exportedAt: new Date().toISOString(),
       router: config.router,
       security: config.security,
+      memory: config.memory,
       mcps: sanitizedMcps,
     };
   }
@@ -253,6 +266,12 @@ export class ConfigStore {
       current.security = {
         ...current.security,
         ...(payload.security as AgenticConfig['security']),
+      };
+    }
+    if (payload.memory && typeof payload.memory === 'object') {
+      current.memory = {
+        ...current.memory,
+        ...(payload.memory as AgenticConfig['memory']),
       };
     }
     if (payload.mcps && typeof payload.mcps === 'object') {

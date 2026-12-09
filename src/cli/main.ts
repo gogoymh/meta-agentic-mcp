@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { ConfigStore, getDefaultHomeDir, normalizeSubMcpConfig } from '../config/store.js';
 import { SecretStore } from '../config/secrets.js';
 import { AuditLogger } from '../logging/audit.js';
+import { MemoryStore } from '../memory/memory-store.js';
 import { AgenticDaemon, isProcessAlive } from '../daemon/daemon.js';
 import { sendSingleDaemonRpc, StdioBridge } from '../daemon/bridge.js';
 import { ClientMigrator } from '../migration/migrator.js';
@@ -261,6 +262,105 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
 
+    case 'memory': {
+      const sub = flags.positional[1] ?? 'list';
+      const cfg = configStore.load();
+      const memoryStore = new MemoryStore({
+        cacheDir: cfg.daemon.cacheDir,
+        secretStore,
+        config: cfg.memory,
+      });
+
+      const notifyDaemonReload = async () => {
+        if (fs.existsSync(cfg.daemon.socketPath)) {
+          try {
+            await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/manage', { action: 'reload' });
+          } catch {
+            // daemon not running
+          }
+        }
+      };
+
+      if (sub === 'list') {
+        const limit = flags.limit ? Number(flags.limit) : 10;
+        const summary = memoryStore.getSummary(limit);
+        console.log(JSON.stringify(summary, null, 2));
+        return 0;
+      }
+
+      if (sub === 'save') {
+        const name = flags.positional[2];
+        const mcpName = flags.mcp;
+        const toolName = flags.tool;
+        if (!name || !mcpName || !toolName) {
+          console.error(
+            'Usage: agentic-mcp memory save <name> --mcp <mcp> --tool <tool> [--args-json \'{"k":"v"}\'] [--triggers "a,b"] [--description "..."]',
+          );
+          return 1;
+        }
+        let parsedArgs: Record<string, unknown> = {};
+        if (flags.argsJson) {
+          try {
+            parsedArgs = JSON.parse(flags.argsJson) as Record<string, unknown>;
+          } catch {
+            console.error('Invalid JSON passed to --args-json');
+            return 1;
+          }
+        }
+        const triggers = flags.triggers
+          ? flags.triggers
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+        const shortcut = memoryStore.saveShortcut({
+          name,
+          mcpName,
+          toolName,
+          arguments: parsedArgs,
+          triggers,
+          description: flags.description,
+        });
+        await notifyDaemonReload();
+        console.log(JSON.stringify({ saved: true, shortcut }, null, 2));
+        return 0;
+      }
+
+      if (sub === 'forget') {
+        const name = flags.positional[2];
+        if (!name) {
+          console.error('Usage: agentic-mcp memory forget <name>');
+          return 1;
+        }
+        const removed = memoryStore.removeShortcut(name);
+        await notifyDaemonReload();
+        console.log(JSON.stringify({ removed, name }, null, 2));
+        return removed ? 0 : 1;
+      }
+
+      if (sub === 'pin' || sub === 'unpin') {
+        const mcpName = flags.positional[2];
+        if (!mcpName) {
+          console.error(`Usage: agentic-mcp memory ${sub} <mcp>`);
+          return 1;
+        }
+        const usage = memoryStore.pinMcp(mcpName, sub === 'pin');
+        await notifyDaemonReload();
+        console.log(JSON.stringify({ mcp: mcpName, pinned: usage.pinned, usage }, null, 2));
+        return 0;
+      }
+
+      if (sub === 'clear') {
+        memoryStore.clear({ includeShortcuts: flags.all });
+        await notifyDaemonReload();
+        console.log(JSON.stringify({ cleared: true, includeShortcuts: flags.all }, null, 2));
+        return 0;
+      }
+
+      console.error(`Unknown memory subcommand: ${sub}`);
+      return 1;
+    }
+
     case 'export': {
       const outPath = flags.positional[1];
       const cfg = configStore.load();
@@ -350,6 +450,11 @@ interface ParsedFlags {
   key?: string;
   value?: string;
   mcp?: string;
+  tool?: string;
+  argsJson?: string;
+  triggers?: string;
+  description?: string;
+  all: boolean;
   limit?: string;
 }
 
@@ -359,23 +464,29 @@ function parseFlags(argv: string[]): ParsedFlags {
     dryRun: false,
     restore: false,
     json: false,
+    all: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') out.dryRun = true;
     else if (a === '--restore') out.restore = true;
     else if (a === '--json') out.json = true;
+    else if (a === '--all') out.all = true;
     else if (a === '--home') out.home = argv[++i];
     else if (a === '--user-home') out.userHome = argv[++i];
     else if (a === '--cwd') out.cwd = argv[++i];
     else if (a === '--command') out.command = argv[++i];
     else if (a === '--args') out.args = argv[++i];
+    else if (a === '--args-json') out.argsJson = argv[++i];
+    else if (a === '--triggers') out.triggers = argv[++i];
+    else if (a === '--description') out.description = argv[++i];
     else if (a === '--url') out.url = argv[++i];
     else if (a === '--alias') out.alias = argv[++i];
     else if (a === '--purpose') out.purpose = argv[++i];
     else if (a === '--key') out.key = argv[++i];
     else if (a === '--value') out.value = argv[++i];
     else if (a === '--mcp') out.mcp = argv[++i];
+    else if (a === '--tool') out.tool = argv[++i];
     else if (a === '--limit') out.limit = argv[++i];
     else if (!a.startsWith('--')) out.positional.push(a);
   }
