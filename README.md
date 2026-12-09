@@ -10,11 +10,13 @@
 Connect **any standard MCP client** to a single shared local daemon that exposes just **4 meta-tools**, routes requests through a pluggable lightweight AI, and protects every call with out-of-band secrets, per-MCP env isolation, prompt-injection filtering, 4-tier risk labeling, and SHA-256 rug-pull detection.
 
 <p>
+  <a href="https://www.npmjs.com/package/meta-agentic-mcp"><img src="https://img.shields.io/npm/v/meta-agentic-mcp?style=for-the-badge&logo=npm&logoColor=white&color=CB3837" alt="npm version" /></a>
+  <a href="https://www.npmjs.com/package/meta-agentic-mcp"><img src="https://img.shields.io/npm/dm/meta-agentic-mcp?style=for-the-badge&logo=npm&logoColor=white&color=CB3837" alt="npm downloads" /></a>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/node-%3E%3D20.0.0-339933?style=for-the-badge&logo=node.js&logoColor=white" alt="Node.js >= 20" /></a>
   <a href="https://www.typescriptlang.org/"><img src="https://img.shields.io/badge/TypeScript-5.8-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript" /></a>
   <a href="https://modelcontextprotocol.io/"><img src="https://img.shields.io/badge/MCP-Any%20Client-00D4FF?style=for-the-badge" alt="Any MCP Client" /></a>
   <a href="#-the-4-meta-tools"><img src="https://img.shields.io/badge/Meta--Tools-Only%204-FF3EB2?style=for-the-badge" alt="Only 4 Meta-Tools" /></a>
-  <a href="#-contributing--license"><img src="https://img.shields.io/badge/License-MIT-F5B800?style=for-the-badge" alt="MIT License" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-F5B800?style=for-the-badge" alt="MIT License" /></a>
 </p>
 
 <p>
@@ -114,20 +116,25 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 
 ## 🚀 Quick Start
 
-> **Requires Node.js >= 20.0.0** (preflight-checked automatically, with `HTTP_PROXY` / `HTTPS_PROXY` support)
+**Requirements:** Node.js `>= 20.0.0` (preflight-checked automatically, with `HTTP_PROXY` / `HTTPS_PROXY` support).
 
-### 1. One-Command Auto-Migration (Safe & Idempotent)
+### 1. Install & Run Auto-Migration (Safe & Idempotent)
 
-Preview everything `meta-agentic-mcp` will discover and migrate — without modifying a single file:
+Run directly from [npm](https://www.npmjs.com/package/meta-agentic-mcp) with `npx` (zero-install):
 
 ```bash
+# Preview everything that will be discovered and migrated — without modifying any files
 npx meta-agentic-mcp init --dry-run
+
+# Run the interactive setup wizard
+npx meta-agentic-mcp init
 ```
 
-Run the interactive setup wizard:
+Or install globally from npm:
 
 ```bash
-npx meta-agentic-mcp init
+npm install -g meta-agentic-mcp
+meta-agentic-mcp init
 ```
 
 What `init` handles automatically:
@@ -384,6 +391,8 @@ Global config lives at `~/.agentic-mcp/config.json` (override via `--home` or `A
 
 ## 🛠️ Development & Testing
 
+For contributors building or testing from source (end users should install from [npm](#-quick-start)):
+
 ```bash
 git clone https://github.com/gogoymh/meta-agentic-mcp.git
 cd meta-agentic-mcp
@@ -411,7 +420,7 @@ The end-to-end test suite verifies the shared daemon, 4 meta-tools, socket/HTTP 
 
 Contributions, bug reports, and new client adapters are welcome! Open an issue or pull request on [GitHub](https://github.com/gogoymh/meta-agentic-mcp).
 
-Released under the **MIT License**.
+Released under the [MIT License](./LICENSE).
 
 <!-- yuniverse:start -->
 <p align="center">
