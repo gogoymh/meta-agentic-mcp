@@ -153,7 +153,7 @@ export function parseCodexTomlMcps(raw: string): Record<string, ParsedTomlMcpSer
 }
 
 /**
- * Replaces all `[mcp_servers.*]` sections in Codex TOML with a single `agentic-mcp` entry,
+ * Replaces all `[mcp_servers.*]` sections in Codex TOML with a single `meta-agentic-mcp` entry,
  * preserving all other user settings and comments.
  */
 export function replaceCodexTomlWithAgentic(raw: string, agenticCommand = 'npx', agenticArgs = ['-y', 'meta-agentic-mcp']): string {

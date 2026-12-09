@@ -61,7 +61,7 @@ export async function runCli(argv: string[]): Promise<number> {
         const child = spawn(process.execPath, [CLI_ENTRY_PATH, 'daemon', 'run', '--home', homeDir], {
           detached: true,
           stdio: 'ignore',
-          env: { ...process.env, AGENTIC_MCP_HOME: homeDir },
+          env: { ...process.env, META_AGENTIC_MCP_HOME: homeDir },
         });
         child.unref();
         console.log(`Started meta-agentic-mcp daemon (pid=${child.pid})`);
@@ -402,7 +402,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const child = spawn(process.execPath, [CLI_ENTRY_PATH, 'daemon', 'run', '--home', homeDir], {
         detached: true,
         stdio: 'ignore',
-        env: { ...process.env, AGENTIC_MCP_HOME: homeDir },
+        env: { ...process.env, META_AGENTIC_MCP_HOME: homeDir },
       });
       child.unref();
       console.log(`Self-updated daemon restarted (pid=${child.pid}); active bridges will reconnect transparently.`);

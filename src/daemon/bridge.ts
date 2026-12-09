@@ -111,7 +111,7 @@ export class StdioBridge {
       return;
     } catch {
       if (!this.autoStartDaemon) {
-        throw new Error(`Unable to connect to agentic-mcp daemon at ${this.socketPath}`);
+        throw new Error(`Unable to connect to meta-agentic-mcp daemon at ${this.socketPath}`);
       }
     }
 
@@ -127,7 +127,7 @@ export class StdioBridge {
         // retry until daemon socket is ready
       }
     }
-    throw new Error(`Timed out waiting for agentic-mcp daemon socket at ${this.socketPath}`);
+    throw new Error(`Timed out waiting for meta-agentic-mcp daemon socket at ${this.socketPath}`);
   }
 
   private spawnDaemonProcess(): void {
@@ -138,7 +138,7 @@ export class StdioBridge {
       stdio: 'ignore',
       env: {
         ...process.env,
-        AGENTIC_MCP_HOME: this.homeDir,
+        META_AGENTIC_MCP_HOME: this.homeDir,
       },
     });
     child.unref();

@@ -52,7 +52,7 @@ export class ApprovalManager {
 /**
  * Out-of-band secret protection:
  * Rejects plaintext API keys / tokens passed via chat tool calls so secrets never enter
- * external LLM chat logs, instructing the user to run `agentic-mcp auth <mcp>` or OAuth.
+ * external LLM chat logs, instructing the user to run `meta-agentic-mcp auth <mcp>` or OAuth.
  */
 export function detectInlineSecretsInManageArgs(
   mcpName: string,

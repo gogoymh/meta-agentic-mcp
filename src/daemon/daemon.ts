@@ -220,7 +220,7 @@ export class AgenticDaemon {
     if (fs.existsSync(pidPath)) {
       const existingPid = Number(fs.readFileSync(pidPath, 'utf8').trim());
       if (existingPid && existingPid !== process.pid && isProcessAlive(existingPid)) {
-        throw new Error(`Another agentic-mcp daemon is already running (pid=${existingPid})`);
+        throw new Error(`Another meta-agentic-mcp daemon is already running (pid=${existingPid})`);
       }
       // Stale PID/lock cleanup
       try {

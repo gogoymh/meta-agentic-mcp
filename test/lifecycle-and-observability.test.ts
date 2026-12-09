@@ -10,15 +10,15 @@ import {
 } from '../src/index.js';
 import { connectTestClient, createTempDir, getMockStdioScriptPath } from './helpers/test-utils.js';
 
-test('Lazy start, idle sleep, project cwd/.agentic-mcp.json scope isolation, per-session stateful isolation & orphan cleanup, cancellation propagation, progress notifications, and masked audit logs', async () => {
+test('Lazy start, idle sleep, project cwd/.meta-agentic-mcp.json scope isolation, per-session stateful isolation & orphan cleanup, cancellation propagation, progress notifications, and masked audit logs', async () => {
   const homeDir = createTempDir('agentic-c4-home-');
   const projA = createTempDir('agentic-c4-projA-');
   const projB = createTempDir('agentic-c4-projB-');
   const mockScript = getMockStdioScriptPath();
 
-  // Create distinct project-scoped .agentic-mcp.json files in projA and projB
+  // Create distinct project-scoped .meta-agentic-mcp.json files in projA and projB
   fs.writeFileSync(
-    path.join(projA, '.agentic-mcp.json'),
+    path.join(projA, '.meta-agentic-mcp.json'),
     JSON.stringify({
       mcps: {
         proj_tool: {
@@ -31,7 +31,7 @@ test('Lazy start, idle sleep, project cwd/.agentic-mcp.json scope isolation, per
     'utf8',
   );
   fs.writeFileSync(
-    path.join(projB, '.agentic-mcp.json'),
+    path.join(projB, '.meta-agentic-mcp.json'),
     JSON.stringify({
       mcps: {
         proj_tool: {
@@ -88,7 +88,7 @@ test('Lazy start, idle sleep, project cwd/.agentic-mcp.json scope isolation, per
     assert.ok(reaped.some((k) => k.includes('lazy_srv')), 'Idle shared sub-MCP must be reaped');
     assert.equal(daemon.pool.isRunning('lazy_srv'), false);
 
-    // 3. Project scope isolation (cwd & .agentic-mcp.json)
+    // 3. Project scope isolation (cwd & .meta-agentic-mcp.json)
     const resProjA = (await client1.request('tools/call', {
       name: 'agentic_call',
       arguments: { mcp: 'proj_tool', tool: 'read_info', arguments: {}, cwd: projA },
