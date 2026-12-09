@@ -43,7 +43,7 @@ export class HttpMcpClient implements SubMcpClient {
     await this.rpc('initialize', {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: 'agentic-mcp', version: '0.1.0' },
+      clientInfo: { name: 'meta-agentic-mcp', version: '0.1.0' },
     }, timeoutMs);
     this.connected = true;
     this.lastActiveAt = Date.now();
@@ -153,7 +153,7 @@ export class HttpMcpClient implements SubMcpClient {
 
       if (response.status === 401 || response.status === 403) {
         throw new Error(
-          `Authentication expired or unauthorized for "${this.mcpName}" (HTTP ${response.status}). Run \`agentic-mcp auth ${this.mcpName}\` to re-authenticate.`,
+          `Authentication expired or unauthorized for "${this.mcpName}" (HTTP ${response.status}). Run \`meta-agentic-mcp auth ${this.mcpName}\` to re-authenticate.`,
         );
       }
       if (!response.ok) {

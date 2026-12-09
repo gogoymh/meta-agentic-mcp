@@ -61,7 +61,7 @@ export async function runCli(argv: string[]): Promise<number> {
           env: { ...process.env, AGENTIC_MCP_HOME: homeDir },
         });
         child.unref();
-        console.log(`Started agentic-mcp daemon (pid=${child.pid})`);
+        console.log(`Started meta-agentic-mcp daemon (pid=${child.pid})`);
         return 0;
       }
       if (sub === 'stop') {
@@ -153,7 +153,7 @@ export async function runCli(argv: string[]): Promise<number> {
     case 'add': {
       const name = flags.positional[1];
       if (!name) {
-        console.error('Usage: agentic-mcp add <name> --command <cmd> [--args "a,b"] | --url <url>');
+        console.error('Usage: meta-agentic-mcp add <name> --command <cmd> [--args "a,b"] | --url <url>');
         return 1;
       }
       const cfg = configStore.load();
@@ -180,7 +180,7 @@ export async function runCli(argv: string[]): Promise<number> {
     case 'remove': {
       const name = flags.positional[1];
       if (!name) {
-        console.error('Usage: agentic-mcp remove <name>');
+        console.error('Usage: meta-agentic-mcp remove <name>');
         return 1;
       }
       const cfg = configStore.load();
@@ -204,7 +204,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const name = flags.positional[1];
       const version = flags.positional[2];
       if (!name || !version) {
-        console.error('Usage: agentic-mcp pin <name> <version>');
+        console.error('Usage: meta-agentic-mcp pin <name> <version>');
         return 1;
       }
       const cfg = configStore.load();
@@ -221,7 +221,7 @@ export async function runCli(argv: string[]): Promise<number> {
     case 'auth': {
       const mcpName = flags.positional[1];
       if (!mcpName) {
-        console.error('Usage: agentic-mcp auth <mcp> [--key <SECRET_NAME> --value <SECRET_VALUE>]');
+        console.error('Usage: meta-agentic-mcp auth <mcp> [--key <SECRET_NAME> --value <SECRET_VALUE>]');
         return 1;
       }
       let key = flags.key;
@@ -294,7 +294,7 @@ export async function runCli(argv: string[]): Promise<number> {
         const toolName = flags.tool;
         if (!name || !mcpName || !toolName) {
           console.error(
-            'Usage: agentic-mcp memory save <name> --mcp <mcp> --tool <tool> [--args-json \'{"k":"v"}\'] [--triggers "a,b"] [--description "..."]',
+            'Usage: meta-agentic-mcp memory save <name> --mcp <mcp> --tool <tool> [--args-json \'{"k":"v"}\'] [--triggers "a,b"] [--description "..."]',
           );
           return 1;
         }
@@ -329,7 +329,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === 'forget') {
         const name = flags.positional[2];
         if (!name) {
-          console.error('Usage: agentic-mcp memory forget <name>');
+          console.error('Usage: meta-agentic-mcp memory forget <name>');
           return 1;
         }
         const removed = memoryStore.removeShortcut(name);
@@ -341,7 +341,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === 'pin' || sub === 'unpin') {
         const mcpName = flags.positional[2];
         if (!mcpName) {
-          console.error(`Usage: agentic-mcp memory ${sub} <mcp>`);
+          console.error(`Usage: meta-agentic-mcp memory ${sub} <mcp>`);
           return 1;
         }
         const usage = memoryStore.pinMcp(mcpName, sub === 'pin');
@@ -378,7 +378,7 @@ export async function runCli(argv: string[]): Promise<number> {
     case 'import': {
       const inPath = flags.positional[1];
       if (!inPath || !fs.existsSync(inPath)) {
-        console.error('Usage: agentic-mcp import <file>');
+        console.error('Usage: meta-agentic-mcp import <file>');
         return 1;
       }
       const payload = JSON.parse(fs.readFileSync(inPath, 'utf8')) as Record<string, unknown>;

@@ -516,7 +516,7 @@ export class AgenticDaemon {
                 tools: { listChanged: true },
               },
               serverInfo: {
-                name: 'agentic-mcp',
+                name: 'meta-agentic-mcp',
                 version: this.version,
               },
             },
@@ -809,7 +809,7 @@ export class AgenticDaemon {
           structuredContent: {
             blockedInlineSecret: true,
             offendingKeys: secretCheck.offendingKeys,
-            authCommand: `agentic-mcp auth ${mcpName}`,
+            authCommand: `meta-agentic-mcp auth ${mcpName}`,
           },
         };
       }

@@ -77,7 +77,7 @@ export class ClientMigrator {
     this.userHome = options.userHome ?? os.homedir();
     this.projectCwd = options.projectCwd;
     this.agenticCommand = options.agenticCommand ?? 'npx';
-    this.agenticArgs = options.agenticArgs ?? ['-y', 'agentic-mcp'];
+    this.agenticArgs = options.agenticArgs ?? ['-y', 'meta-agentic-mcp'];
     this.manifestPath = path.join(this.configStore.homeDir, 'backups', 'migration-manifest.json');
   }
 
@@ -251,7 +251,7 @@ export class ClientMigrator {
         } else {
           const parsed = parseJsonc<Record<string, unknown>>(rawContent);
           parsed.mcpServers = {
-            'agentic-mcp': {
+            'meta-agentic-mcp': {
               command: this.agenticCommand,
               args: this.agenticArgs,
             },

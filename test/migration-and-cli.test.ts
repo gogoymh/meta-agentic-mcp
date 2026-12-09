@@ -137,12 +137,12 @@ args = ["-y", "@different/github-mcp"]
     // Verify client files were replaced with single agentic-mcp entrypoint while preserving header comments & non-MCP settings
     const newClaude = fs.readFileSync(claudePath, 'utf8');
     assert.match(newClaude, /^\/\/ Claude Code MCP config with comments/);
-    assert.match(newClaude, /"agentic-mcp"/);
+    assert.match(newClaude, /"meta-agentic-mcp"/);
     assert.ok(!newClaude.includes('server-github'));
 
     const newCodex = fs.readFileSync(codexPath, 'utf8');
     assert.match(newCodex, /model = "o4-mini"/);
-    assert.match(newCodex, /\[mcp_servers\.agentic-mcp\]/);
+    assert.match(newCodex, /\[mcp_servers\.meta-agentic-mcp\]/);
     assert.ok(!newCodex.includes('notion-mcp-server'));
 
     // 3. Idempotent re-run must skip already-migrated clients and not corrupt config
@@ -171,7 +171,7 @@ args = ["-y", "@different/github-mcp"]
     const docBefore = runDoctor(agenticHome);
     const customCheck = docBefore.checks.find((c) => c.component === 'mcp:custom_local');
     assert.equal(customCheck?.status, 'red');
-    assert.equal(customCheck?.fixCommand, 'agentic-mcp auth custom_local');
+    assert.equal(customCheck?.fixCommand, 'meta-agentic-mcp auth custom_local');
 
     // Out-of-band CLI auth stores secret safely
     assert.equal(
@@ -210,7 +210,7 @@ args = ["-y", "@different/github-mcp"]
         },
       })) as McpToolCallResult;
       assert.equal(rejectedSecret.isError, true);
-      assert.match(rejectedSecret.content[0].text ?? '', /agentic-mcp auth hot_srv/);
+      assert.match(rejectedSecret.content[0].text ?? '', /meta-agentic-mcp auth hot_srv/);
 
       // Valid install request returns pending approval (not applied until approved!)
       const pendingInstall = (await client.request('tools/call', {
