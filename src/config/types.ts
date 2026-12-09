@@ -78,6 +78,15 @@ export interface SecurityConfig {
   maxLogSizeBytes: number;
 }
 
+export interface MemoryConfig {
+  enabled: boolean;
+  fastPathEnabled: boolean;
+  fastPathMinHits: number;
+  similarityThreshold: number;
+  maxLearnedRoutes: number;
+  maxToolStats: number;
+}
+
 export interface HttpBridgeConfig {
   enabled: boolean;
   host: string;
@@ -105,6 +114,7 @@ export interface AgenticConfig {
   daemon: DaemonConfig;
   router: RouterConfig;
   security: SecurityConfig;
+  memory: MemoryConfig;
   mcps: Record<string, SubMcpConfig>;
 }
 
@@ -201,6 +211,59 @@ export interface PendingApproval {
   details: Record<string, unknown>;
   createdAt: string;
   status: 'pending' | 'approved' | 'rejected';
+}
+
+export interface McpUsageMemory {
+  mcpName: string;
+  count: number;
+  pinned: boolean;
+  lastUsedAt: string;
+  avgDurationMs: number;
+}
+
+export interface ToolUsageMemory {
+  key: string; // `${mcpName}.${toolName}`
+  mcpName: string;
+  toolName: string;
+  count: number;
+  lastUsedAt: string;
+  avgDurationMs: number;
+  lastArgs?: Record<string, unknown>;
+}
+
+export interface RouteMemoryEntry {
+  key: string; // normalized query
+  tokens: string[];
+  mcpName: string;
+  toolName: string;
+  defaultArgs?: Record<string, unknown>;
+  hits: number;
+  lastBackend?: string;
+  cwd?: string;
+  lastUsedAt: string;
+}
+
+export interface FeatureShortcutMemory {
+  name: string;
+  mcpName: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  triggers: string[];
+  description?: string;
+  cwd?: string;
+  hits: number;
+  createdAt: string;
+  updatedAt: string;
+  lastUsedAt?: string;
+}
+
+export interface MemoryStoreData {
+  version: number;
+  fastPathHits: number;
+  mcps: Record<string, McpUsageMemory>;
+  tools: Record<string, ToolUsageMemory>;
+  routes: Record<string, RouteMemoryEntry>;
+  shortcuts: Record<string, FeatureShortcutMemory>;
 }
 
 export interface AuditLogEntry {

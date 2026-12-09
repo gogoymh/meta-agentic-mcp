@@ -14,12 +14,20 @@ export interface ToolCatalogEntry {
   purpose?: string;
   tool: McpToolDefinition;
   risk: RiskLevel;
+  usageCount?: number;
+  pinned?: boolean;
+}
+
+export interface RouterMemoryHints {
+  frequentMcps: Array<{ mcpName: string; count: number; pinned: boolean }>;
+  frequentTools: Array<{ mcpName: string; toolName: string; count: number }>;
 }
 
 export interface RouterPlanInput {
   query: string;
   context?: string;
   catalog: ToolCatalogEntry[];
+  memoryHints?: RouterMemoryHints;
   history: Array<{
     mcpName: string;
     toolName: string;
@@ -88,6 +96,10 @@ function buildRoutingUserPrompt(input: RouterPlanInput): string {
   const parts = [
     `User query: ${input.query}`,
     input.context ? `Additional context: ${input.context}` : '',
+    input.memoryHints &&
+    (input.memoryHints.frequentMcps.length > 0 || input.memoryHints.frequentTools.length > 0)
+      ? `Frequently used MCPs & tools (memory hints): ${JSON.stringify(input.memoryHints)}`
+      : '',
     `Available tools:\n${wrapUntrustedData('tool_catalog', JSON.stringify(catalogSummary))}`,
   ];
   if (input.history.length > 0) {
@@ -442,6 +454,12 @@ export class HeuristicBackend implements RouterBackend {
         if (entry.tool.name.toLowerCase() === t) score += 10;
         else if (toolTokens.includes(t)) score += 3;
       }
+      if (score > 0) {
+        if (entry.pinned) score += 2;
+        if (entry.usageCount && entry.usageCount > 0) {
+          score += Math.min(3, Math.log2(entry.usageCount + 1));
+        }
+      }
       return { entry, score };
     });
 
@@ -495,7 +513,7 @@ function tokenize(text: string): string[] {
     .filter((t) => t.length >= 2);
 }
 
-function inferArguments(
+export function extractExplicitArguments(
   tool: McpToolDefinition,
   query: string,
   context?: string,
@@ -506,7 +524,6 @@ function inferArguments(
   const args: Record<string, unknown> = {};
   if (!schema?.properties) return args;
 
-  // Extract explicit key=value pairs from query/context
   const combined = `${query} ${context ?? ''}`;
   const kvRegex = /([a-zA-Z0-9_]+)\s*[:=]\s*"([^"]+)"|([a-zA-Z0-9_]+)\s*[:=]\s*([^\s,]+)/g;
   let m: RegExpExecArray | null;
@@ -518,6 +535,21 @@ function inferArguments(
       args[key] = propType === 'number' || propType === 'integer' ? Number(val) : val;
     }
   }
+  return args;
+}
+
+export function inferArguments(
+  tool: McpToolDefinition,
+  query: string,
+  context?: string,
+): Record<string, unknown> {
+  const schema = tool.inputSchema as
+    | { properties?: Record<string, { type?: string; default?: unknown }>; required?: string[] }
+    | undefined;
+  const args = extractExplicitArguments(tool, query, context);
+  if (!schema?.properties) return args;
+
+  const combined = `${query} ${context ?? ''}`;
 
   // Fill required string fields with query if not already populated
   for (const reqKey of schema.required ?? []) {
