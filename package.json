@@ -1,0 +1,36 @@
+{
+  "name": "agentic-mcp",
+  "version": "0.1.0",
+  "description": "Single MCP entrypoint hub with intelligent internal routing, zero-downtime auto-updates, and unified client migration",
+  "type": "module",
+  "bin": {
+    "agentic-mcp": "./dist/src/cli/main.js"
+  },
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "rm -rf dist",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "start": "node dist/src/cli/main.js"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "agentic",
+    "router",
+    "daemon",
+    "claude",
+    "codex",
+    "antigravity",
+    "grok"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}
