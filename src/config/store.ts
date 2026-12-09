@@ -154,7 +154,10 @@ export class ConfigStore {
         ...defaults.memory,
         ...(parsed.memory ?? {}),
       },
-      mcps: parsed.mcps ?? {},
+      // The config key is the canonical sub-MCP name; hand-edited configs often omit `name`.
+      mcps: Object.fromEntries(
+        Object.entries(parsed.mcps ?? {}).map(([name, mcp]) => [name, { ...mcp, name }]),
+      ),
     };
   }
 
@@ -224,12 +227,12 @@ export class ConfigStore {
   public resolveEffectiveMcps(config: AgenticConfig, cwd?: string): Record<string, SubMcpConfig> {
     const merged: Record<string, SubMcpConfig> = {};
     for (const [name, mcp] of Object.entries(config.mcps)) {
-      merged[name] = { ...mcp, scope: 'global' };
+      merged[name] = { ...mcp, name, scope: 'global' };
     }
     const project = this.loadProjectConfig(cwd);
     if (project) {
       for (const [name, mcp] of Object.entries(project.mcps)) {
-        merged[name] = { ...mcp, scope: 'project', projectRoot: project.projectRoot };
+        merged[name] = { ...mcp, name, scope: 'project', projectRoot: project.projectRoot };
       }
     }
     return merged;

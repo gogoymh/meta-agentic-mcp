@@ -126,7 +126,7 @@ export const META_TOOLS: McpToolDefinition[] = [
   {
     name: 'agentic_status',
     description:
-      'Inspect connected sub-MCP servers, their versions, runtime states (idle/running/error), tool risk labels, frequently used MCPs/tools & saved feature memory shortcuts, pending approvals, and recent routing/update/rollback audit logs.',
+      'List every connected sub-MCP by `name` (its config key) with its tools, and inspect versions, runtime states (idle/running/error), tool risk labels, frequently used MCPs/tools & saved feature memory shortcuts, pending approvals, and recent routing/update/rollback audit logs. Use this to answer "which MCPs are connected and what can they do?". Idle sub-MCPs are not started: their last known tools are returned with `toolsSource: "cache"` (`"live"` when running, `"none"` when never listed). Secrets such as headers and env values are never included.',
     inputSchema: {
       type: 'object',
       properties: {
