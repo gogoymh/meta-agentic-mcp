@@ -412,3 +412,9 @@ The end-to-end test suite verifies the shared daemon, 4 meta-tools, socket/HTTP 
 Contributions, bug reports, and new client adapters are welcome! Open an issue or pull request on [GitHub](https://github.com/gogoymh/agentic-mcp).
 
 Released under the **MIT License**.
+
+<!-- yuniverse:start -->
+<p align="center">
+  <a href="https://github.com/gogoymh/yuniverse"><img src="https://raw.githubusercontent.com/gogoymh/yuniverse/main/assets/yuniverse-banner.svg" alt="Part of Yuniverse" width="100%"></a>
+</p>
+<!-- yuniverse:end -->
