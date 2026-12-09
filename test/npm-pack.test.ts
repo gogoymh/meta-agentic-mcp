@@ -70,6 +70,7 @@ test('installed npm tarball executes meta-agentic-mcp init --dry-run via bin sym
       HOME: fakeHome,
       USERPROFILE: fakeHome,
     };
+    delete childEnv.META_AGENTIC_MCP_HOME;
     delete childEnv.AGENTIC_MCP_HOME;
 
     const cliRes = runCmd(binPath, ['init', '--dry-run'], {

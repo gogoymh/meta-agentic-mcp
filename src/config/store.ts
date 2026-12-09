@@ -9,8 +9,20 @@ import {
   SubMcpConfig,
 } from './types.js';
 
+export const HOME_DIR_NAME = '.meta-agentic-mcp';
+export const PROJECT_FILE_NAME = '.meta-agentic-mcp.json';
+/** Pre-rename names, still honored so existing installs keep working. */
+export const LEGACY_HOME_DIR_NAME = '.agentic-mcp';
+export const LEGACY_PROJECT_FILE_NAME = '.agentic-mcp.json';
+
 export function getDefaultHomeDir(): string {
-  return process.env.AGENTIC_MCP_HOME || path.join(os.homedir(), '.agentic-mcp');
+  // Legacy AGENTIC_MCP_HOME is still read as a fallback.
+  const fromEnv = process.env.META_AGENTIC_MCP_HOME || process.env.AGENTIC_MCP_HOME;
+  if (fromEnv) return fromEnv;
+  const home = path.join(os.homedir(), HOME_DIR_NAME);
+  const legacyHome = path.join(os.homedir(), LEGACY_HOME_DIR_NAME);
+  if (!fs.existsSync(home) && fs.existsSync(legacyHome)) return legacyHome;
+  return home;
 }
 
 export function createDefaultConfig(homeDir = getDefaultHomeDir()): AgenticConfig {
@@ -168,7 +180,7 @@ export class ConfigStore {
   }
 
   /**
-   * Discover project-level .agentic-mcp.json by walking up from cwd.
+   * Discover project-level .meta-agentic-mcp.json (or legacy .agentic-mcp.json) by walking up from cwd.
    * Project MCPs are strictly scoped to that project and never merged into global config.
    */
   public loadProjectConfig(cwd?: string): { projectRoot: string; mcps: Record<string, SubMcpConfig> } | null {
@@ -176,8 +188,10 @@ export class ConfigStore {
     let dir = path.resolve(cwd);
     const root = path.parse(dir).root;
     while (true) {
-      const candidate = path.join(dir, '.agentic-mcp.json');
-      if (fs.existsSync(candidate)) {
+      const candidate = [PROJECT_FILE_NAME, LEGACY_PROJECT_FILE_NAME]
+        .map((name) => path.join(dir, name))
+        .find((p) => fs.existsSync(p));
+      if (candidate) {
         try {
           const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as ProjectMcpFile;
           const mcps: Record<string, SubMcpConfig> = {};
@@ -245,7 +259,7 @@ export class ConfigStore {
       sanitizedMcps[name] = copy;
     }
     return {
-      schema: 'agentic-mcp-export/v1',
+      schema: 'meta-agentic-mcp-export/v1',
       exportedAt: new Date().toISOString(),
       router: config.router,
       security: config.security,

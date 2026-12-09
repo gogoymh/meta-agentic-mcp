@@ -5,7 +5,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { JsonRpcNotification, JsonRpcRequest, JsonRpcResponse } from '../../src/config/types.js';
 
-export function createTempDir(prefix = 'agentic-mcp-test-'): string {
+export function createTempDir(prefix = 'meta-agentic-mcp-test-'): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 

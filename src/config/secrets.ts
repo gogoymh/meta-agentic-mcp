@@ -50,8 +50,9 @@ export class SecretStore {
   constructor(options: SecretStoreOptions) {
     this.envFilePath = path.join(options.homeDir, '.env');
     this.useKeychain =
-      options.useKeychain ?? (process.platform === 'darwin' && process.env.AGENTIC_MCP_DISABLE_KEYCHAIN !== '1');
-    this.keychainService = options.keychainService ?? 'agentic-mcp';
+      options.useKeychain ?? (process.platform === 'darwin' && process.env.META_AGENTIC_MCP_DISABLE_KEYCHAIN !== '1' &&
+        process.env.AGENTIC_MCP_DISABLE_KEYCHAIN !== '1' /* legacy */);
+    this.keychainService = options.keychainService ?? 'meta-agentic-mcp';
     this.loadFromEnvFile();
   }
 
@@ -77,7 +78,7 @@ export class SecretStore {
 
   private persistEnvFile(): void {
     fs.mkdirSync(path.dirname(this.envFilePath), { recursive: true, mode: 0o700 });
-    const lines = ['# agentic-mcp managed secrets (mode 0600)'];
+    const lines = ['# meta-agentic-mcp managed secrets (mode 0600)'];
     for (const [k, v] of [...this.cache.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
       const escaped = v.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       lines.push(`${k}="${escaped}"`);
@@ -91,16 +92,21 @@ export class SecretStore {
 
   private readKeychain(key: string): string | undefined {
     if (!this.useKeychain || process.platform !== 'darwin') return undefined;
-    try {
-      const out = execFileSync(
-        'security',
-        ['find-generic-password', '-s', this.keychainService, '-a', key, '-w'],
-        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
-      );
-      return out.trim();
-    } catch {
-      return undefined;
+    // Fall back to the legacy 'agentic-mcp' service so secrets stored by older versions keep resolving.
+    const services = this.keychainService === 'meta-agentic-mcp' ? ['meta-agentic-mcp', 'agentic-mcp' /* legacy */] : [this.keychainService];
+    for (const service of services) {
+      try {
+        const out = execFileSync(
+          'security',
+          ['find-generic-password', '-s', service, '-a', key, '-w'],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+        );
+        return out.trim();
+      } catch {
+        // try next service
+      }
     }
+    return undefined;
   }
 
   private writeKeychain(key: string, value: string): boolean {

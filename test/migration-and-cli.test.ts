@@ -109,7 +109,7 @@ args = ["-y", "@different/github-mcp"]
     assert.equal(migRes.backupsCreated.length, 3);
     assert.equal(migRes.updatedClientFiles.length, 3);
 
-    // Verify migrated agentic-mcp config details
+    // Verify migrated config details (legacy agentic-mcp self-reference excluded)
     const cfg = configStore.load();
     assert.equal(cfg.mcps['agentic-mcp'], undefined, 'Self-reference must be excluded');
     assert.equal(cfg.mcps.github.autoUpdate, true, 'npx package must default to autoUpdate: true');
@@ -134,7 +134,7 @@ args = ["-y", "@different/github-mcp"]
     assert.equal(secretStore.get('GITHUB_GITHUB_TOKEN'), 'ghp_1234567890abcdefghijklmno');
     assert.equal(secretStore.get('NOTION_NOTION_API_KEY'), 'sk-notion-secret-999999999999');
 
-    // Verify client files were replaced with single agentic-mcp entrypoint while preserving header comments & non-MCP settings
+    // Verify client files were replaced with single meta-agentic-mcp entrypoint while preserving header comments & non-MCP settings
     const newClaude = fs.readFileSync(claudePath, 'utf8');
     assert.match(newClaude, /^\/\/ Claude Code MCP config with comments/);
     assert.match(newClaude, /"meta-agentic-mcp"/);

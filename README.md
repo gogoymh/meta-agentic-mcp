@@ -98,7 +98,7 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 - **Daemon Self-Update (`meta-agentic-mcp self-update`)** — Lightweight client bridges stay connected to your active AI sessions while the shared background daemon upgrades and reconnects transparently.
 - **Remote MCP Schema Refresh** — Periodically detects tool list and schema changes on remote Streamable HTTP / SSE servers and refreshes them without restarting clients.
 - **Lazy Start & Idle Sleep** — Booting the daemon loads cached tool metadata only; sub-MCP processes spawn on first use and automatically sleep after idle timeout (e.g., 15–30m) to save RAM and battery.
-- **Stateful `per-session` Isolation & Project Scoping** — Run stateful servers (browsers, terminals, canvases) as isolated per-session instances protected from idle sleep/updates while active, with automatic orphan cleanup on disconnect. Respects caller `cwd` and repository-level `.agentic-mcp.json` overlays so different projects never collide.
+- **Stateful `per-session` Isolation & Project Scoping** — Run stateful servers (browsers, terminals, canvases) as isolated per-session instances protected from idle sleep/updates while active, with automatic orphan cleanup on disconnect. Respects caller `cwd` and repository-level `.meta-agentic-mcp.json` overlays so different projects never collide.
 
 ### 🌐 Universal MCP Compatibility & Protocol Fidelity
 - **Works with Any Standard MCP Client** — Any client speaking standard MCP (CLI agents, AI IDEs, desktop apps, custom SDK bots, or future tools) connects to the exact same `meta-agentic-mcp serve` entrypoint. Initial built-in auto-migration covers **Claude Code, Codex, Antigravity, and Grok**, with extensible client adapters.
@@ -227,7 +227,7 @@ flowchart LR
 
 1. **Lightweight Bridges** auto-start the shared daemon on demand and keep external sessions alive even during `meta-agentic-mcp self-update`.
 2. **Single Shared Daemon** uses file locking + owner-only IPC (`0600` Unix socket) so concurrent AI clients share one pool without duplicate processes or update races.
-3. **Extensible Sub-MCP Fleet** manages local stdio, remote HTTP/SSE, stateful `per-session` instances, lazy startup, idle sleep, crash isolation, and project-scoped `.agentic-mcp.json` overlays.
+3. **Extensible Sub-MCP Fleet** manages local stdio, remote HTTP/SSE, stateful `per-session` instances, lazy startup, idle sleep, crash isolation, and project-scoped `.meta-agentic-mcp.json` overlays.
 
 ---
 
@@ -261,7 +261,7 @@ Security is engineered into every layer of `meta-agentic-mcp` — from secret in
 
 ### 1. Out-of-Band Secrets & Inline Secret Rejection
 - **Active inline rejection in chat** — Plaintext API keys or tokens passed in `agentic_manage` arguments (`env` or `headers`) are actively intercepted and rejected by `detectInlineSecretsInManageArgs` (`src/security/approval.ts`), preventing credentials from ever entering external LLM chat logs.
-- **Out-of-band storage** — Configs only store `${secret:KEY_NAME}` references. Secrets are collected exclusively out-of-band via `meta-agentic-mcp auth <mcp>` (persisted to macOS Keychain or an atomic `0600` `~/.agentic-mcp/.env` file) or local OAuth flows (`src/config/secrets.ts`).
+- **Out-of-band storage** — Configs only store `${secret:KEY_NAME}` references. Secrets are collected exclusively out-of-band via `meta-agentic-mcp auth <mcp>` (persisted to macOS Keychain or an atomic `0600` `~/.meta-agentic-mcp/.env` file) or local OAuth flows (`src/config/secrets.ts`).
 - **Automatic masking & hot-swap continuity** — All audit logs and tool outputs scrub stored secret values and common token formats (`sk-`, `sk-ant-`, `ghp_`, `gho_`, `xox*-`, `Bearer ...` → `[REDACTED]`), while auth state and secret mappings remain intact across zero-downtime MCP hot-swaps.
 
 ### 2. Minimal-Privilege Per-MCP Environment Isolation
@@ -320,7 +320,7 @@ Security is engineered into every layer of `meta-agentic-mcp` — from secret in
 
 ## ⚙️ Configuration
 
-Global config lives at `~/.agentic-mcp/config.json` (override via `--home` or `AGENTIC_MCP_HOME`). Add `.agentic-mcp.json` to any repository root for project-scoped MCPs and overrides.
+Global config lives at `~/.meta-agentic-mcp/config.json` (override via `--home` or `META_AGENTIC_MCP_HOME`; legacy `~/.agentic-mcp`, `AGENTIC_MCP_HOME` and `.agentic-mcp.json` are still honored). Add `.meta-agentic-mcp.json` to any repository root for project-scoped MCPs and overrides.
 
 ### Example `config.json`
 
@@ -409,7 +409,7 @@ The end-to-end test suite verifies the shared daemon, 4 meta-tools, socket/HTTP 
 
 - [x] **Phase 1** — Shared daemon, 4 meta-tools, local stdio & remote HTTP sub-MCPs, pluggable internal router, pass-through, zero-downtime auto-updates & rollback
 - [x] **Phase 2** — `init` auto-migration (starting with Claude Code, Codex, Antigravity, Grok), local CLI adapters, lazy start & idle sleep, `doctor`, masked audit logs, progress & cancellation propagation
-- [x] **Phase 3** — AI automatic tool risk labeling, read-only safety mode, project-scoped `.agentic-mcp.json`, supply-chain grace period & rug-pull detection, `export` / `import`, `uninstall --restore`
+- [x] **Phase 3** — AI automatic tool risk labeling, read-only safety mode, project-scoped `.meta-agentic-mcp.json`, supply-chain grace period & rug-pull detection, `export` / `import`, `uninstall --restore`
 - [ ] **v2.0** — Natural-language MCP registry discovery & recommended installs
 - [ ] **v2.1** — Unified MCP `Resources` and `Prompts` routing
 - [ ] **v2.2** — Optional local web dashboard for visual status, logs, and update history

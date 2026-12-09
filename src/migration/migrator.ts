@@ -166,7 +166,7 @@ export class ClientMigrator {
     for (const [name, existing] of Object.entries(config.mcps)) {
       seenInRun.set(name, {
         signature: mcpSignature(existing),
-        source: existing.source ?? 'agentic-mcp',
+        source: existing.source ?? 'meta-agentic-mcp',
       });
     }
 
@@ -221,7 +221,7 @@ export class ClientMigrator {
         config.mcps[name] = normalized.config;
       }
 
-      // Backup & rewrite client config file to point solely to agentic-mcp
+      // Backup & rewrite client config file to point solely to meta-agentic-mcp
       if (!dryRun) {
         const alreadyBackedUp = manifest.backups.some((b) => b.originalPath === clientCfg.filePath);
         if (!alreadyBackedUp) {
