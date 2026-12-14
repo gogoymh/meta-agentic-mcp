@@ -1,12 +1,13 @@
-import fs from 'node:fs';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
 import { ConfigStore } from '../config/store.js';
+import { canProbeIpcPath, resolveIpcPath } from './ipc.js';
 
 export interface BridgeOptions {
   homeDir?: string;
   socketPath?: string;
+  platform?: NodeJS.Platform;
   input?: Readable;
   output?: Writable;
   autoStartDaemon?: boolean;
@@ -40,13 +41,18 @@ export class StdioBridge {
   constructor(options: BridgeOptions = {}) {
     const store = new ConfigStore(options.homeDir);
     const cfg = store.load();
+    const platform = options.platform ?? process.platform;
     this.homeDir = store.homeDir;
-    this.socketPath = options.socketPath ?? cfg.daemon.socketPath;
+    this.socketPath = resolveIpcPath(options.socketPath ?? cfg.daemon.socketPath, this.homeDir, platform);
     this.input = options.input ?? process.stdin;
     this.output = options.output ?? process.stdout;
     this.autoStartDaemon = options.autoStartDaemon ?? true;
     this.daemonEntryScript = options.daemonEntryScript;
     this.reconnectIntervalMs = options.reconnectIntervalMs ?? 150;
+  }
+
+  public getSocketPath(): string {
+    return this.socketPath;
   }
 
   public async start(): Promise<void> {
@@ -136,6 +142,7 @@ export class StdioBridge {
     const child = spawn(process.execPath, [entry, 'daemon', 'run'], {
       detached: true,
       stdio: 'ignore',
+      windowsHide: true,
       env: {
         ...process.env,
         META_AGENTIC_MCP_HOME: this.homeDir,
@@ -146,7 +153,7 @@ export class StdioBridge {
 
   private connectSocket(): Promise<void> {
     return new Promise((resolve, reject) => {
-      if (!fs.existsSync(this.socketPath)) {
+      if (!canProbeIpcPath(this.socketPath)) {
         reject(new Error(`Socket not found: ${this.socketPath}`));
         return;
       }
