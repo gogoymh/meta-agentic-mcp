@@ -101,7 +101,7 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 - **Stateful `per-session` Isolation & Project Scoping** — Run stateful servers (browsers, terminals, canvases) as isolated per-session instances protected from idle sleep/updates while active, with automatic orphan cleanup on disconnect. Respects caller `cwd` and repository-level `.meta-agentic-mcp.json` overlays so different projects never collide.
 
 ### 🌐 Universal MCP Compatibility & Protocol Fidelity
-- **Works with Any Standard MCP Client** — Any client speaking standard MCP (CLI agents, AI IDEs, desktop apps, custom SDK bots, or future tools) connects to the exact same `meta-agentic-mcp serve` entrypoint. Initial built-in auto-migration covers **Claude Code, Codex, Antigravity, and Grok**, with extensible client adapters.
+- **Works with Any Standard MCP Client** — Any client speaking standard MCP (CLI agents, AI IDEs, desktop apps, custom SDK bots, or future tools) connects to the exact same `meta-agentic-mcp serve` entrypoint. Built-in auto-migration covers **Claude Code, Claude Desktop, Codex, Antigravity, Grok, Cursor, Windsurf, VS Code, Cline, Roo Code, and Zed**, powered by a declarative client adapter registry.
 - **Graceful Degradation** — If a client does not support optional MCP capabilities (`notifications/progress`, `notifications/tools/list_changed`, `cancellation`, `Roots`, `Elicitation`), `meta-agentic-mcp` automatically falls back without breaking core routing or hot-swap.
 - **Full Protocol Relay** — Propagates cancellation signals immediately to both the internal router and active sub-MCPs, streams real-time progress notifications, and relays reverse `Roots` and `Elicitation` requests between sub-MCPs and your external session.
 
@@ -138,7 +138,7 @@ meta-agentic-mcp init
 ```
 
 What `init` handles automatically:
-- Scans existing global & project MCP configs (preserving comments in JSONC and formatting in TOML — starting with Claude Code, Codex, Antigravity, and Grok).
+- Scans existing global & project MCP configs (preserving comments in JSONC and formatting in TOML) across **Claude Code, Claude Desktop, Codex, Antigravity, Grok, Cursor, Windsurf, VS Code, Cline, Roo Code, and Zed** (including project `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, and `.zed/settings.json`).
 - Creates **timestamped backups** with atomic writes before touching any file (safe to re-run idempotently).
 - Normalizes relative paths, `~`, and client-specific env syntax (`${env:VAR}`), extracts plaintext secrets into the secret store, resolves duplicate/conflicting MCP names, marks custom local scripts/Docker MCPs as `autoUpdate: false`, and prevents self-referential loops.
 - Consolidates your clients onto `meta-agentic-mcp` and runs a connection test immediately.
@@ -486,7 +486,7 @@ The end-to-end test suite verifies the shared daemon, 4 meta-tools, socket/HTTP 
 ## 🗺️ Roadmap
 
 - [x] **Phase 1** — Shared daemon, 4 meta-tools, local stdio & remote HTTP sub-MCPs, pluggable internal router, pass-through, zero-downtime auto-updates & rollback
-- [x] **Phase 2** — `init` auto-migration (starting with Claude Code, Codex, Antigravity, Grok), local CLI adapters, lazy start & idle sleep, `doctor`, masked audit logs, progress & cancellation propagation
+- [x] **Phase 2** — `init` auto-migration (Claude Code, Claude Desktop, Codex, Antigravity, Grok, Cursor, Windsurf, VS Code, Cline, Roo Code, Zed), local CLI adapters, lazy start & idle sleep, `doctor`, masked audit logs, progress & cancellation propagation
 - [x] **Phase 3** — AI automatic tool risk labeling, read-only safety mode, project-scoped `.meta-agentic-mcp.json`, supply-chain grace period & rug-pull detection, `export` / `import`, `uninstall --restore`
 - [ ] **v2.0** — Natural-language MCP registry discovery & recommended installs
 - [ ] **v2.1** — Unified MCP `Resources` and `Prompts` routing
