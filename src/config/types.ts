@@ -5,6 +5,7 @@ export type RouterBackendType =
   | 'anthropic'
   | 'openai'
   | 'xai'
+  | 'openrouter'
   | 'cli-claude'
   | 'cli-codex'
   | 'cli-custom'

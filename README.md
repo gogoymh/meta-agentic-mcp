@@ -90,7 +90,7 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 - **Route Caching & Zero-LLM Pass-Through** — Frequently used routing paths are cached, and when the exact sub-MCP tool is already known, `agentic_call` executes directly with **zero internal LLM overhead**.
 - **No "Telephone Game" (Rich Payload & Format Preservation)** — Structured context handoff prevents information loss between outer and inner agents. Images, audio, resource blocks, `structuredContent`, and MCP-defined **output formatting rules** (Markdown templates, tables, JSON schemas, citation rules) pass through intact. Enable `preserveRawOutput: true` on any MCP to bypass summarization completely.
 - **Read-Only-Safe Self-Healing Retries** — Automatically diagnoses and corrects parameter errors or transient failures on `read`-labeled tools (with bounded retries), while **never** auto-retrying `write`, `destructive`, or `external` actions to prevent duplicate sends or writes.
-- **Pluggable Router Backends + Fallbacks** — Swap freely between API providers (`anthropic`, `openai`, `xai`), locally authenticated CLIs (`cli-claude`, `cli-codex`, `cli-custom`), and a zero-dependency `heuristic` fallback. If the primary backend hits a rate limit or auth expiry, fallback routing and direct pass-through keep working seamlessly.
+- **Pluggable Router Backends + Fallbacks** — Swap freely between API providers (`anthropic`, `openai`, `xai`, `openrouter`), locally authenticated CLIs (`cli-claude`, `cli-codex`, `cli-custom`), and a zero-dependency `heuristic` fallback. If the primary backend hits a rate limit or auth expiry, fallback routing and direct pass-through keep working seamlessly.
 
 ### 🔄 Zero-Downtime Updates & Smart Lifecycle
 - **Automatic Updates with In-Flight Protection** — Versioned packages (`npx`, `uvx`, etc.) default to `autoUpdate: true` on a 6-hour background schedule (configurable, or opt-out/pin per MCP). Swaps only happen when `in-flight === 0`, after passing a full startup healthcheck; failures trigger **instant automatic rollback** with bad-version cooldown.
@@ -382,10 +382,30 @@ Global config lives at `~/.meta-agentic-mcp/config.json` (override via `--home` 
 | `anthropic` | API | Direct Anthropic Messages API (recommended: fast lightweight model) |
 | `openai` | API | Direct OpenAI API |
 | `xai` | API | Direct xAI / Grok API |
+| `openrouter` | API | OpenRouter OpenAI-compatible API (`OPENROUTER_API_KEY`, default model `anthropic/claude-3.5-haiku`) |
 | `cli-claude` | Local CLI | Uses your locally authenticated Claude CLI |
 | `cli-codex` | Local CLI | Uses your locally authenticated Codex CLI |
 | `cli-custom` | Local CLI | Any custom CLI command (`cliCommand` + `cliArgs`) |
 | `heuristic` | Local | Zero-dependency deterministic fallback router (always available offline) |
+
+#### Example: Using OpenRouter as Primary Router
+
+Store your key out-of-band via `meta-agentic-mcp auth router --key OPENROUTER_API_KEY --value <your-key>` (or set `OPENROUTER_API_KEY` in your environment) and configure `router.primary` in `~/.meta-agentic-mcp/config.json`:
+
+```json
+{
+  "router": {
+    "primary": {
+      "type": "openrouter",
+      "model": "anthropic/claude-3.5-haiku",
+      "apiKeySecret": "OPENROUTER_API_KEY"
+    },
+    "fallbacks": [
+      { "type": "heuristic" }
+    ]
+  }
+}
+```
 
 ---
 

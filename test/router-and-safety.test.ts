@@ -6,8 +6,10 @@ import path from 'node:path';
 import {
   AgenticDaemon,
   createDefaultConfig,
+  createRouterBackend,
   McpToolCallResult,
   normalizeSubMcpConfig,
+  SecretStore,
 } from '../src/index.js';
 import { connectTestClient, createTempDir, getMockStdioScriptPath } from './helpers/test-utils.js';
 
@@ -245,6 +247,81 @@ if (stdin.includes('execution_history')) {
   } finally {
     await daemon.stop();
     await new Promise<void>((resolve) => mockLlmServer.close(() => resolve()));
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('OpenRouter backend uses OPENROUTER_API_KEY, default endpoint/model, X-Title header, and normalizes trailing /v1 baseUrl', async () => {
+  const homeDir = createTempDir('agentic-openrouter-');
+  const secretStore = new SecretStore({ homeDir, useKeychain: false });
+  secretStore.set('OPENROUTER_API_KEY', 'sk-or-test-key-12345');
+
+  const capturedRequests: Array<{
+    url: string;
+    headers: Record<string, string>;
+    body: { model?: string };
+  }> = [];
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const body = init?.body ? (JSON.parse(String(init.body)) as { model?: string }) : {};
+    capturedRequests.push({ url, headers, body });
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({ action: 'final', answer: 'OpenRouter routed answer.' }),
+            },
+          },
+        ],
+        usage: { total_tokens: 18 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    // 1. Default OpenRouter configuration
+    const backend = createRouterBackend({ type: 'openrouter' }, secretStore);
+    assert.equal(backend.type, 'openrouter');
+    assert.equal(backend.name, 'openrouter:anthropic/claude-3.5-haiku');
+
+    const decision = await backend.planStep({
+      query: 'hello',
+      catalog: [],
+      history: [],
+    });
+    assert.deepEqual(decision, {
+      action: 'final',
+      answer: 'OpenRouter routed answer.',
+      tokensUsed: 18,
+    });
+    assert.equal(capturedRequests.length, 1);
+    assert.equal(capturedRequests[0].url, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.equal(capturedRequests[0].headers.authorization, 'Bearer sk-or-test-key-12345');
+    assert.equal(capturedRequests[0].headers['X-Title'], 'meta-agentic-mcp');
+    assert.equal(capturedRequests[0].body.model, 'anthropic/claude-3.5-haiku');
+
+    // 2. baseUrl with trailing /v1 or /v1/ must not duplicate /v1/v1/chat/completions
+    const withV1 = createRouterBackend(
+      { type: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
+      secretStore,
+    );
+    await withV1.planStep({ query: 'hello', catalog: [], history: [] });
+    assert.equal(capturedRequests[1].url, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.equal(capturedRequests[1].body.model, 'openai/gpt-4o-mini');
+
+    const withV1Slash = createRouterBackend(
+      { type: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1/' },
+      secretStore,
+    );
+    await withV1Slash.planStep({ query: 'hello', catalog: [], history: [] });
+    assert.equal(capturedRequests[2].url, 'https://openrouter.ai/api/v1/chat/completions');
+  } finally {
+    globalThis.fetch = originalFetch;
     fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });

@@ -231,20 +231,38 @@ export class AnthropicBackend implements RouterBackend {
 
 export class OpenAICompatibleBackend implements RouterBackend {
   public readonly name: string;
-  public readonly type: 'openai' | 'xai';
+  public readonly type: 'openai' | 'xai' | 'openrouter';
   private readonly cfg: RouterBackendConfig;
   private readonly secretStore: SecretStore;
 
   constructor(cfg: RouterBackendConfig, secretStore: SecretStore) {
     this.cfg = cfg;
     this.secretStore = secretStore;
-    this.type = cfg.type === 'xai' ? 'xai' : 'openai';
-    const defaultModel = this.type === 'xai' ? 'grok-3-mini' : 'gpt-4o-mini';
-    this.name = `${this.type}:${cfg.model ?? defaultModel}`;
+    this.type =
+      cfg.type === 'xai' ? 'xai' : cfg.type === 'openrouter' ? 'openrouter' : 'openai';
+    this.name = `${this.type}:${cfg.model ?? this.defaultModel()}`;
+  }
+
+  private defaultModel(): string {
+    if (this.type === 'xai') return 'grok-3-mini';
+    if (this.type === 'openrouter') return 'anthropic/claude-3.5-haiku';
+    return 'gpt-4o-mini';
+  }
+
+  private defaultBaseUrl(): string {
+    if (this.type === 'xai') return 'https://api.x.ai';
+    if (this.type === 'openrouter') return 'https://openrouter.ai/api';
+    return 'https://api.openai.com';
+  }
+
+  private defaultEnvName(): string {
+    if (this.type === 'xai') return 'XAI_API_KEY';
+    if (this.type === 'openrouter') return 'OPENROUTER_API_KEY';
+    return 'OPENAI_API_KEY';
   }
 
   private getApiKey(): string {
-    const envName = this.type === 'xai' ? 'XAI_API_KEY' : 'OPENAI_API_KEY';
+    const envName = this.defaultEnvName();
     const key =
       (this.cfg.apiKeySecret ? this.secretStore.get(this.cfg.apiKeySecret) : undefined) ??
       this.secretStore.get(envName) ??
@@ -282,17 +300,22 @@ export class OpenAICompatibleBackend implements RouterBackend {
     signal?: AbortSignal,
   ): Promise<{ text: string; tokensUsed?: number }> {
     const apiKey = this.getApiKey();
-    const defaultBase = this.type === 'xai' ? 'https://api.x.ai' : 'https://api.openai.com';
-    const url = `${(this.cfg.baseUrl ?? defaultBase).replace(/\/$/, '')}/v1/chat/completions`;
-    const defaultModel = this.type === 'xai' ? 'grok-3-mini' : 'gpt-4o-mini';
+    const normalizedBase = (this.cfg.baseUrl ?? this.defaultBaseUrl())
+      .replace(/\/+$/, '')
+      .replace(/\/v1$/i, '');
+    const url = `${normalizedBase}/v1/chat/completions`;
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${apiKey}`,
+    };
+    if (this.type === 'openrouter') {
+      headers['X-Title'] = 'meta-agentic-mcp';
+    }
     const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${apiKey}`,
-      },
+      headers,
       body: JSON.stringify({
-        model: this.cfg.model ?? defaultModel,
+        model: this.cfg.model ?? this.defaultModel(),
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: user },
@@ -623,6 +646,7 @@ export function createRouterBackend(cfg: RouterBackendConfig, secretStore: Secre
       return new AnthropicBackend(cfg, secretStore);
     case 'openai':
     case 'xai':
+    case 'openrouter':
       return new OpenAICompatibleBackend(cfg, secretStore);
     case 'cli-claude':
     case 'cli-codex':

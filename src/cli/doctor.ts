@@ -82,14 +82,21 @@ export function runDoctor(homeDir?: string): DoctorReport {
 
   // 4. Internal Router Backend check
   const primary = config.router.primary;
-  if (primary.type === 'anthropic' || primary.type === 'openai' || primary.type === 'xai') {
+  if (
+    primary.type === 'anthropic' ||
+    primary.type === 'openai' ||
+    primary.type === 'xai' ||
+    primary.type === 'openrouter'
+  ) {
     const keyName =
       primary.apiKeySecret ??
       (primary.type === 'anthropic'
         ? 'ANTHROPIC_API_KEY'
         : primary.type === 'xai'
           ? 'XAI_API_KEY'
-          : 'OPENAI_API_KEY');
+          : primary.type === 'openrouter'
+            ? 'OPENROUTER_API_KEY'
+            : 'OPENAI_API_KEY');
     const hasKey = Boolean(secrets.get(keyName) || process.env[keyName]);
     checks.push(
       hasKey
