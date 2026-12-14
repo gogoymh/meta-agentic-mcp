@@ -617,8 +617,9 @@ export class InternalRouter {
     const backends = this.getActiveBackends();
     let lastErr: unknown;
     for (const backend of backends) {
+      const { signal: callSignal, cleanup } = createBackendCallSignal(signal, this.config.router.timeoutMs);
       try {
-        const decision = await backend.planStep(input, signal);
+        const decision = await backend.planStep(input, callSignal);
         return { decision, backendUsed: backend.name };
       } catch (err) {
         if (signal?.aborted) throw err;
@@ -630,6 +631,8 @@ export class InternalRouter {
             err instanceof Error ? err.message : String(err)
           }`,
         });
+      } finally {
+        cleanup();
       }
     }
     throw lastErr instanceof Error ? lastErr : new Error('All router backends failed');
@@ -643,10 +646,13 @@ export class InternalRouter {
   ): Promise<{ text: string; tokensUsed?: number }> {
     const backends = this.getActiveBackends();
     for (const backend of backends) {
+      const { signal: callSignal, cleanup } = createBackendCallSignal(signal, this.config.router.timeoutMs);
       try {
-        return await backend.summarize({ query, rawText, preservedFormatInstructions }, signal);
+        return await backend.summarize({ query, rawText, preservedFormatInstructions }, callSignal);
       } catch (err) {
         if (signal?.aborted) throw err;
+      } finally {
+        cleanup();
       }
     }
     return { text: rawText.slice(0, 500) + '...' };
@@ -922,4 +928,38 @@ export class InternalRouter {
           : undefined,
     };
   }
+}
+
+function createBackendCallSignal(
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number | undefined,
+): { signal?: AbortSignal; cleanup: () => void } {
+  const hasTimeout = typeof timeoutMs === 'number' && timeoutMs > 0;
+  if (!parentSignal && !hasTimeout) {
+    return { signal: undefined, cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const onParentAbort = () => {
+    controller.abort(parentSignal?.reason ?? new Error('Request cancelled'));
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = hasTimeout
+    ? setTimeout(() => {
+        controller.abort(new Error(`Router backend timed out after ${timeoutMs}ms`));
+      }, timeoutMs)
+    : undefined;
+  timer?.unref?.();
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      if (timer) clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    },
+  };
 }

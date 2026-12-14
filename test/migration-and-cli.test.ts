@@ -304,3 +304,100 @@ test('runDoctor reports missing OPENROUTER_API_KEY and passes once configured', 
     fs.rmSync(agenticHome, { recursive: true, force: true });
   }
 });
+
+test('runDoctor validates ollama, openai-compatible, and gemini router configurations', async () => {
+  const agenticHome = createTempDir('agentic-doctor-local-llm-');
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+
+  try {
+    const configStore = new ConfigStore(agenticHome);
+
+    // 1. Ollama: green without API key, defaults to 127.0.0.1:11434
+    const cfg1 = configStore.load();
+    cfg1.router.primary = { type: 'ollama' };
+    configStore.save(cfg1);
+    const docOllama = runDoctor(agenticHome).checks.find((c) => c.component === 'internal-router');
+    assert.equal(docOllama?.status, 'green');
+    assert.match(docOllama?.message ?? '', /http:\/\/127\.0\.0\.1:11434/);
+
+    // 2. openai-compatible: red when baseUrl is missing
+    const cfg2 = configStore.load();
+    cfg2.router.primary = { type: 'openai-compatible' };
+    configStore.save(cfg2);
+    const docCompatMissingUrl = runDoctor(agenticHome).checks.find((c) => c.component === 'internal-router');
+    assert.equal(docCompatMissingUrl?.status, 'red');
+    assert.match(docCompatMissingUrl?.message ?? '', /baseUrl/);
+
+    // 3. openai-compatible: green with baseUrl and no apiKeySecret
+    cfg2.router.primary = {
+      type: 'openai-compatible',
+      baseUrl: 'http://127.0.0.1:1234/v1',
+      model: 'qwen2.5-7b',
+    };
+    configStore.save(cfg2);
+    const docCompatNoAuth = runDoctor(agenticHome).checks.find((c) => c.component === 'internal-router');
+    assert.equal(docCompatNoAuth?.status, 'green');
+    assert.match(docCompatNoAuth?.message ?? '', /no API key required/);
+
+    // 4. openai-compatible: red when apiKeySecret is set but missing, green once stored
+    cfg2.router.primary = {
+      type: 'openai-compatible',
+      baseUrl: 'http://127.0.0.1:4000/v1',
+      apiKeySecret: 'CUSTOM_COMPAT_KEY',
+    };
+    configStore.save(cfg2);
+    const docCompatMissingSecret = runDoctor(agenticHome).checks.find((c) => c.component === 'internal-router');
+    assert.equal(docCompatMissingSecret?.status, 'red');
+    assert.match(docCompatMissingSecret?.message ?? '', /CUSTOM_COMPAT_KEY/);
+
+    assert.equal(
+      await runCli([
+        'auth',
+        'router',
+        '--home',
+        agenticHome,
+        '--key',
+        'CUSTOM_COMPAT_KEY',
+        '--value',
+        'sk-compat-secret',
+      ]),
+      0,
+    );
+    const docCompatWithSecret = runDoctor(agenticHome).checks.find((c) => c.component === 'internal-router');
+    assert.equal(docCompatWithSecret?.status, 'green');
+
+    // 5. Gemini: red when GEMINI_API_KEY is missing, green once stored
+    const cfg3 = configStore.load();
+    cfg3.router.primary = { type: 'gemini' };
+    configStore.save(cfg3);
+    const docGeminiBefore = runDoctor(agenticHome).checks.find((c) => c.component === 'internal-router');
+    assert.equal(docGeminiBefore?.status, 'red');
+    assert.match(docGeminiBefore?.message ?? '', /GEMINI_API_KEY/);
+    assert.equal(docGeminiBefore?.fixCommand, 'meta-agentic-mcp auth router');
+
+    assert.equal(
+      await runCli([
+        'auth',
+        'router',
+        '--home',
+        agenticHome,
+        '--key',
+        'GEMINI_API_KEY',
+        '--value',
+        'AIza-doctor-test-key',
+      ]),
+      0,
+    );
+    const docGeminiAfter = runDoctor(agenticHome).checks.find((c) => c.component === 'internal-router');
+    assert.equal(docGeminiAfter?.status, 'green');
+    assert.match(docGeminiAfter?.message ?? '', /gemini/);
+  } finally {
+    if (prevGeminiKey !== undefined) {
+      process.env.GEMINI_API_KEY = prevGeminiKey;
+    } else {
+      delete process.env.GEMINI_API_KEY;
+    }
+    fs.rmSync(agenticHome, { recursive: true, force: true });
+  }
+});
