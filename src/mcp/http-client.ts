@@ -4,13 +4,21 @@ import {
   McpToolDefinition,
   SubMcpConfig,
 } from '../config/types.js';
+import { SecretStore } from '../config/secrets.js';
 import { SubMcpClient, ToolCallOptions } from './client-interface.js';
+import { OAuthClient, OAuthReauthError, parseWwwAuthenticate } from './oauth.js';
+
+export interface HttpMcpClientOptions {
+  secretStore?: SecretStore;
+  oauthClient?: OAuthClient;
+}
 
 export class HttpMcpClient implements SubMcpClient {
   public readonly mcpName: string;
   public readonly transport = 'http' as const;
   private readonly config: SubMcpConfig;
   private readonly headers: Record<string, string>;
+  private readonly oauthClient?: OAuthClient;
   private connected = false;
   private nextId = 1;
   private lastActiveAt = 0;
@@ -18,10 +26,19 @@ export class HttpMcpClient implements SubMcpClient {
   private readonly closeListeners: Array<() => void> = [];
   private readonly sleepCheckIdleMs = 60_000;
 
-  constructor(config: SubMcpConfig, resolvedHeaders: Record<string, string>) {
+  constructor(
+    config: SubMcpConfig,
+    resolvedHeaders: Record<string, string>,
+    options?: HttpMcpClientOptions,
+  ) {
     this.mcpName = config.name;
     this.config = config;
     this.headers = resolvedHeaders;
+    if (options?.oauthClient) {
+      this.oauthClient = options.oauthClient;
+    } else if (options?.secretStore && (config.authType === 'oauth' || Boolean(config.oauth))) {
+      this.oauthClient = new OAuthClient(config, options.secretStore);
+    }
   }
 
   public isConnected(): boolean {
@@ -140,18 +157,57 @@ export class HttpMcpClient implements SubMcpClient {
 
     try {
       const id = this.nextId++;
-      const response = await fetch(this.config.url, {
-        method: 'POST',
-        headers: {
+      const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+
+      const buildHeaders = (bearerToken?: string): Record<string, string> => {
+        const merged: Record<string, string> = {
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',
-          ...this.headers,
-        },
-        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
-        signal: controller.signal,
-      });
+        };
+        for (const [k, v] of Object.entries(this.headers)) {
+          if (bearerToken && k.toLowerCase() === 'authorization') continue;
+          merged[k] = v;
+        }
+        if (bearerToken) {
+          merged.authorization = `Bearer ${bearerToken}`;
+        }
+        return merged;
+      };
+
+      const sendWithToken = async (bearerToken?: string): Promise<Response> =>
+        fetch(this.config.url!, {
+          method: 'POST',
+          headers: buildHeaders(bearerToken),
+          body: payload,
+          signal: controller.signal,
+        });
+
+      let accessToken: string | undefined;
+      if (this.oauthClient) {
+        accessToken = await this.oauthClient.getValidAccessToken({ timeoutMs });
+      }
+
+      let response = await sendWithToken(accessToken);
+
+      if (response.status === 401 && this.oauthClient) {
+        const challenge = parseWwwAuthenticate(response.headers.get('www-authenticate'));
+        const refreshed = await this.oauthClient.refreshAccessToken({
+          resourceMetadataUrl: challenge.resourceMetadata,
+          timeoutMs,
+        });
+        response = await sendWithToken(refreshed.accessToken);
+        if (response.status === 401 || response.status === 403) {
+          throw new OAuthReauthError(
+            this.mcpName,
+            `Server rejected refreshed token (HTTP ${response.status})`,
+          );
+        }
+      }
 
       if (response.status === 401 || response.status === 403) {
+        if (this.oauthClient || this.config.authType === 'oauth') {
+          throw new OAuthReauthError(this.mcpName, `Unauthorized (HTTP ${response.status})`);
+        }
         throw new Error(
           `Authentication expired or unauthorized for "${this.mcpName}" (HTTP ${response.status}). Run \`meta-agentic-mcp auth ${this.mcpName}\` to re-authenticate.`,
         );

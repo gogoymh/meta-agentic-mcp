@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { ConfigStore } from '../config/store.js';
 import { SecretStore } from '../config/secrets.js';
+import { OAuthClient } from '../mcp/oauth.js';
 import { isProcessAlive } from '../daemon/daemon.js';
 import { isWindowsNamedPipe } from '../daemon/ipc.js';
 
@@ -201,6 +202,36 @@ export function runDoctor(homeDir?: string): DoctorReport {
           message: `Missing required secrets: ${missingSecrets.join(', ')}`,
           fixCommand: `meta-agentic-mcp auth ${mcp.name}`,
         });
+      } else if (mcp.transport === 'http' && (mcp.authType === 'oauth' || Boolean(mcp.oauth))) {
+        const oauthClient = new OAuthClient(mcp, secrets);
+        const oauthState = oauthClient.loadState();
+        if (!oauthState || (!oauthState.accessToken && !oauthState.refreshToken)) {
+          checks.push({
+            component: `mcp:${mcp.name}`,
+            status: 'red',
+            message: 'OAuth 2.1 credentials not configured',
+            fixCommand: `meta-agentic-mcp auth ${mcp.name} --oauth`,
+          });
+        } else if (oauthClient.isTokenExpired(oauthState) && !oauthState.refreshToken) {
+          checks.push({
+            component: `mcp:${mcp.name}`,
+            status: 'red',
+            message: 'OAuth 2.1 access token expired and no refresh token is stored',
+            fixCommand: `meta-agentic-mcp auth ${mcp.name} --oauth`,
+          });
+        } else if (oauthClient.isTokenExpired(oauthState)) {
+          checks.push({
+            component: `mcp:${mcp.name}`,
+            status: 'yellow',
+            message: 'OAuth 2.1 access token expired (will auto-refresh on next request)',
+          });
+        } else {
+          checks.push({
+            component: `mcp:${mcp.name}`,
+            status: 'green',
+            message: `Configured (${mcp.transport}, oauth=authenticated, mode=${mcp.sessionMode})`,
+          });
+        }
       } else {
         checks.push({
           component: `mcp:${mcp.name}`,

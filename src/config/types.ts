@@ -20,6 +20,20 @@ export interface PackageSpec {
   version?: string;
 }
 
+export interface OAuthConfig {
+  clientId?: string;
+  clientSecretSecret?: string;
+  scopes?: string[];
+  authorizationEndpoint?: string;
+  tokenEndpoint?: string;
+  registrationEndpoint?: string;
+  issuer?: string;
+  resource?: string;
+  callbackPort?: number;
+  clientName?: string;
+  dynamicRegistration?: boolean;
+}
+
 export interface SubMcpConfig {
   name: string;
   alias?: string;
@@ -34,6 +48,7 @@ export interface SubMcpConfig {
   url?: string;
   headers?: Record<string, string>;
   authType?: 'none' | 'bearer' | 'oauth';
+  oauth?: OAuthConfig;
   // lifecycle & update policy
   enabled: boolean;
   autoUpdate: boolean;

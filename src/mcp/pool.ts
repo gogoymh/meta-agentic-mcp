@@ -166,7 +166,7 @@ export class SubMcpPool {
   public createClient(mcp: SubMcpConfig, effectiveCwd?: string): SubMcpClient {
     if (mcp.transport === 'http') {
       const headers = this.secretStore.resolveHeaders(mcp.headers);
-      return new HttpMcpClient(mcp, headers);
+      return new HttpMcpClient(mcp, headers, { secretStore: this.secretStore });
     }
     const env = this.secretStore.buildIsolatedEnv(mcp, this.config.daemon.capturedPath);
     return new StdioMcpClient(mcp, env, effectiveCwd ?? mcp.projectRoot);
