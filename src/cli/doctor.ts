@@ -86,7 +86,8 @@ export function runDoctor(homeDir?: string): DoctorReport {
     primary.type === 'anthropic' ||
     primary.type === 'openai' ||
     primary.type === 'xai' ||
-    primary.type === 'openrouter'
+    primary.type === 'openrouter' ||
+    primary.type === 'gemini'
   ) {
     const keyName =
       primary.apiKeySecret ??
@@ -96,7 +97,9 @@ export function runDoctor(homeDir?: string): DoctorReport {
           ? 'XAI_API_KEY'
           : primary.type === 'openrouter'
             ? 'OPENROUTER_API_KEY'
-            : 'OPENAI_API_KEY');
+            : primary.type === 'gemini'
+              ? 'GEMINI_API_KEY'
+              : 'OPENAI_API_KEY');
     const hasKey = Boolean(secrets.get(keyName) || process.env[keyName]);
     checks.push(
       hasKey
@@ -112,6 +115,49 @@ export function runDoctor(homeDir?: string): DoctorReport {
             fixCommand: `meta-agentic-mcp auth router`,
           },
     );
+  } else if (primary.type === 'ollama') {
+    const baseUrl = primary.baseUrl ?? 'http://127.0.0.1:11434';
+    const model = primary.model ?? 'llama3.2';
+    if (primary.apiKeySecret && !(secrets.get(primary.apiKeySecret) || process.env[primary.apiKeySecret])) {
+      checks.push({
+        component: 'internal-router',
+        status: 'red',
+        message: `Primary router ollama missing secret ${primary.apiKeySecret}`,
+        fixCommand: 'meta-agentic-mcp auth router',
+      });
+    } else {
+      checks.push({
+        component: 'internal-router',
+        status: 'green',
+        message: `Primary router ollama (${model}) configured at ${baseUrl} (no API key required)`,
+      });
+    }
+  } else if (primary.type === 'openai-compatible') {
+    if (!primary.baseUrl) {
+      checks.push({
+        component: 'internal-router',
+        status: 'red',
+        message: 'Primary router openai-compatible is missing required baseUrl',
+        fixCommand: `Edit ${store.configPath} to set router.primary.baseUrl`,
+      });
+    } else if (
+      primary.apiKeySecret &&
+      !(secrets.get(primary.apiKeySecret) || process.env[primary.apiKeySecret])
+    ) {
+      checks.push({
+        component: 'internal-router',
+        status: 'red',
+        message: `Primary router openai-compatible missing secret ${primary.apiKeySecret}`,
+        fixCommand: 'meta-agentic-mcp auth router',
+      });
+    } else {
+      const authNote = primary.apiKeySecret ? 'with credentials' : 'no API key required';
+      checks.push({
+        component: 'internal-router',
+        status: 'green',
+        message: `Primary router openai-compatible (${primary.model ?? 'local-model'}) configured at ${primary.baseUrl} (${authNote})`,
+      });
+    }
   } else {
     checks.push({
       component: 'internal-router',
