@@ -488,9 +488,10 @@ The end-to-end test suite verifies the shared daemon, 4 meta-tools, socket/HTTP 
 - [x] **Phase 1** — Shared daemon, 4 meta-tools, local stdio & remote HTTP sub-MCPs, pluggable internal router, pass-through, zero-downtime auto-updates & rollback
 - [x] **Phase 2** — `init` auto-migration (Claude Code, Claude Desktop, Codex, Antigravity, Grok, Cursor, Windsurf, VS Code, Cline, Roo Code, Zed), local CLI adapters, lazy start & idle sleep, `doctor`, masked audit logs, progress & cancellation propagation
 - [x] **Phase 3** — AI automatic tool risk labeling, read-only safety mode, project-scoped `.meta-agentic-mcp.json`, supply-chain grace period & rug-pull detection, `export` / `import`, `uninstall --restore`
-- [ ] **v2.0** — Natural-language MCP registry discovery & recommended installs
-- [ ] **v2.1** — Unified MCP `Resources` and `Prompts` routing
-- [ ] **v2.2** — Optional local web dashboard for visual status, logs, and update history
+- [ ] **v1.0 (GA & Ecosystem)** — Expanded `init` auto-migration adapters (Cursor, Claude Desktop, Windsurf, VS Code, Cline/Roo Code, Zed), standard remote MCP OAuth 2.1 (PKCE, Dynamic Client Registration, token refresh), local/custom LLM router backends (Ollama, LM Studio, OpenAI-compatible `baseUrl`, Gemini), and cross-platform Linux (`libsecret`) & Windows (Named Pipes, Credential Manager) parity
+- [ ] **v1.5 (Routing Scale & Profiles)** — Two-stage hierarchical & local semantic/BM25 tool pre-filtering for 30–50+ MCPs, parallel fan-out for independent `read` calls, deterministic workflow/macro caching, and one-command `work` / `personal` / `prod-readonly` profile switching
+- [ ] **v2.0 (Discovery & Full Protocol)** — Natural-language MCP discovery via the official MCP Registry with trust/supply-chain verification, plus unified `Resources`, `Prompts`, and `Sampling` routing
+- [ ] **v2.5 (OS Isolation & Observability)** — Optional OS-level process sandboxing for stdio sub-MCPs (`sandbox-exec`, `bubblewrap`, containers), Git-synced team policy bundles, lightweight terminal TUI (`top` / `watch`), and optional local web dashboard
 
 ---
 
