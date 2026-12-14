@@ -323,7 +323,13 @@ export function normalizeSubMcpConfig(
     env: partial.env ? { ...partial.env } : undefined,
     url: partial.url,
     headers: partial.headers ? { ...partial.headers } : undefined,
-    authType: partial.authType ?? 'none',
+    authType: partial.authType ?? (partial.oauth ? 'oauth' : 'none'),
+    oauth: partial.oauth
+      ? {
+          ...partial.oauth,
+          scopes: partial.oauth.scopes ? [...partial.oauth.scopes] : undefined,
+        }
+      : undefined,
     enabled: partial.enabled ?? true,
     autoUpdate,
     updateIntervalHours: partial.updateIntervalHours ?? 6,

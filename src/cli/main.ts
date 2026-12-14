@@ -5,8 +5,10 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ConfigStore, getDefaultHomeDir, normalizeSubMcpConfig } from '../config/store.js';
 import { SecretStore } from '../config/secrets.js';
+import { OAuthConfig, SubMcpConfig } from '../config/types.js';
 import { AuditLogger } from '../logging/audit.js';
 import { MemoryStore } from '../memory/memory-store.js';
+import { OAuthClient } from '../mcp/oauth.js';
 import { AgenticDaemon, isProcessAlive } from '../daemon/daemon.js';
 import { sendSingleDaemonRpc, StdioBridge } from '../daemon/bridge.js';
 import { ClientMigrator } from '../migration/migrator.js';
@@ -14,7 +16,11 @@ import { formatDoctorReport, runDoctor } from './doctor.js';
 
 const CLI_ENTRY_PATH = fileURLToPath(import.meta.url);
 
-export async function runCli(argv: string[]): Promise<number> {
+export interface RunCliOptions {
+  onOAuthUrl?: (url: string) => void | Promise<void>;
+}
+
+export async function runCli(argv: string[], options?: RunCliOptions): Promise<number> {
   const args = [...argv];
   const flags = parseFlags(args);
   const homeDir = flags.home ?? getDefaultHomeDir();
@@ -156,16 +162,44 @@ export async function runCli(argv: string[]): Promise<number> {
     case 'add': {
       const name = flags.positional[1];
       if (!name) {
-        console.error('Usage: meta-agentic-mcp add <name> --command <cmd> [--args "a,b"] | --url <url>');
+        console.error(
+          'Usage: meta-agentic-mcp add <name> --command <cmd> [--args "a,b"] | --url <url> [--auth none|bearer|oauth] [--scopes "a,b"] [--client-id <id>]',
+        );
         return 1;
       }
       const cfg = configStore.load();
+      const authType: SubMcpConfig['authType'] =
+        flags.auth === 'oauth' || flags.oauth
+          ? 'oauth'
+          : flags.auth === 'bearer'
+            ? 'bearer'
+            : flags.auth === 'none'
+              ? 'none'
+              : undefined;
+      const scopes = flags.scopes
+        ? flags.scopes
+            .split(/[,\s]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
+      const oauthConfig: OAuthConfig | undefined =
+        authType === 'oauth' || flags.clientId || scopes || flags.callbackPort || flags.issuer || flags.resource
+          ? {
+              ...(flags.clientId ? { clientId: flags.clientId } : {}),
+              ...(scopes && scopes.length > 0 ? { scopes } : {}),
+              ...(flags.callbackPort ? { callbackPort: Number(flags.callbackPort) } : {}),
+              ...(flags.issuer ? { issuer: flags.issuer } : {}),
+              ...(flags.resource ? { resource: flags.resource } : {}),
+            }
+          : undefined;
       const mcp = normalizeSubMcpConfig(name, {
         command: flags.command,
         args: flags.args ? flags.args.split(',') : undefined,
         url: flags.url,
         alias: flags.alias,
         purpose: flags.purpose,
+        authType,
+        oauth: oauthConfig,
       });
       cfg.mcps[name] = mcp;
       configStore.save(cfg);
@@ -224,9 +258,73 @@ export async function runCli(argv: string[]): Promise<number> {
     case 'auth': {
       const mcpName = flags.positional[1];
       if (!mcpName) {
-        console.error('Usage: meta-agentic-mcp auth <mcp> [--key <SECRET_NAME> --value <SECRET_VALUE>]');
+        console.error(
+          'Usage: meta-agentic-mcp auth <mcp> [--oauth [--scopes "a,b"] [--client-id <id>] [--callback-port <port>] [--no-open]] | [--key <SECRET_NAME> --value <SECRET_VALUE>]',
+        );
         return 1;
       }
+
+      const cfg = configStore.load();
+      const effectiveMcps = configStore.resolveEffectiveMcps(cfg, flags.cwd ?? process.cwd());
+      const targetMcp = effectiveMcps[mcpName];
+      const useOAuth =
+        flags.oauth || (!flags.key && !flags.value && targetMcp?.authType === 'oauth');
+
+      if (useOAuth) {
+        if (!targetMcp) {
+          console.error(`Unknown MCP "${mcpName}". Add it first with \`meta-agentic-mcp add ${mcpName} --url <url> --oauth\`.`);
+          return 1;
+        }
+        if (targetMcp.transport !== 'http' || !targetMcp.url) {
+          console.error(`MCP "${mcpName}" is not a remote HTTP MCP (missing url).`);
+          return 1;
+        }
+
+        const scopes = flags.scopes
+          ? flags.scopes
+              .split(/[,\s]+/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+        const callbackPort = flags.callbackPort ? Number(flags.callbackPort) : undefined;
+        const timeoutMs = flags.timeout ? Number(flags.timeout) : undefined;
+
+        const oauthClient = new OAuthClient(targetMcp, secretStore);
+        const state = await oauthClient.login({
+          scopes,
+          clientId: flags.clientId,
+          callbackPort,
+          timeoutMs,
+          openBrowser: !flags.noOpen,
+          onAuthorizationUrl: async (url) => {
+            console.log(`Open this URL in your browser to authenticate "${mcpName}":\n  ${url}`);
+            if (options?.onOAuthUrl) {
+              await options.onOAuthUrl(url);
+            }
+          },
+        });
+
+        if (cfg.mcps[mcpName] && cfg.mcps[mcpName].authType !== 'oauth') {
+          cfg.mcps[mcpName].authType = 'oauth';
+          configStore.save(cfg);
+        }
+
+        if (fs.existsSync(cfg.daemon.socketPath)) {
+          try {
+            await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/manage', { action: 'reload' });
+          } catch {
+            // daemon not running
+          }
+        }
+
+        const expiryNote = state.expiresAt ? `, expires ${new Date(state.expiresAt).toISOString()}` : '';
+        const refreshNote = state.refreshToken ? ', refresh token stored' : '';
+        console.log(
+          `Authenticated "${mcpName}" via OAuth 2.1 (clientId=${state.clientId ?? 'unknown'}${refreshNote}${expiryNote}).`,
+        );
+        return 0;
+      }
+
       let key = flags.key;
       let value = flags.value;
       if (!key || !value) {
@@ -459,6 +557,15 @@ interface ParsedFlags {
   description?: string;
   all: boolean;
   limit?: string;
+  oauth: boolean;
+  noOpen: boolean;
+  auth?: string;
+  scopes?: string;
+  clientId?: string;
+  callbackPort?: string;
+  issuer?: string;
+  resource?: string;
+  timeout?: string;
 }
 
 function parseFlags(argv: string[]): ParsedFlags {
@@ -468,6 +575,8 @@ function parseFlags(argv: string[]): ParsedFlags {
     restore: false,
     json: false,
     all: false,
+    oauth: false,
+    noOpen: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -475,6 +584,8 @@ function parseFlags(argv: string[]): ParsedFlags {
     else if (a === '--restore') out.restore = true;
     else if (a === '--json') out.json = true;
     else if (a === '--all') out.all = true;
+    else if (a === '--oauth') out.oauth = true;
+    else if (a === '--no-open') out.noOpen = true;
     else if (a === '--home') out.home = argv[++i];
     else if (a === '--user-home') out.userHome = argv[++i];
     else if (a === '--cwd') out.cwd = argv[++i];
@@ -491,6 +602,13 @@ function parseFlags(argv: string[]): ParsedFlags {
     else if (a === '--mcp') out.mcp = argv[++i];
     else if (a === '--tool') out.tool = argv[++i];
     else if (a === '--limit') out.limit = argv[++i];
+    else if (a === '--auth') out.auth = argv[++i];
+    else if (a === '--scopes') out.scopes = argv[++i];
+    else if (a === '--client-id') out.clientId = argv[++i];
+    else if (a === '--callback-port') out.callbackPort = argv[++i];
+    else if (a === '--issuer') out.issuer = argv[++i];
+    else if (a === '--resource') out.resource = argv[++i];
+    else if (a === '--timeout') out.timeout = argv[++i];
     else if (!a.startsWith('--')) out.positional.push(a);
   }
   return out;
