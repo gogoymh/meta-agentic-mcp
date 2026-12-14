@@ -90,7 +90,7 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 - **Route Caching & Zero-LLM Pass-Through** — Frequently used routing paths are cached, and when the exact sub-MCP tool is already known, `agentic_call` executes directly with **zero internal LLM overhead**.
 - **No "Telephone Game" (Rich Payload & Format Preservation)** — Structured context handoff prevents information loss between outer and inner agents. Images, audio, resource blocks, `structuredContent`, and MCP-defined **output formatting rules** (Markdown templates, tables, JSON schemas, citation rules) pass through intact. Enable `preserveRawOutput: true` on any MCP to bypass summarization completely.
 - **Read-Only-Safe Self-Healing Retries** — Automatically diagnoses and corrects parameter errors or transient failures on `read`-labeled tools (with bounded retries), while **never** auto-retrying `write`, `destructive`, or `external` actions to prevent duplicate sends or writes.
-- **Pluggable Router Backends + Fallbacks** — Swap freely between API providers (`anthropic`, `openai`, `xai`, `openrouter`), locally authenticated CLIs (`cli-claude`, `cli-codex`, `cli-custom`), and a zero-dependency `heuristic` fallback. If the primary backend hits a rate limit or auth expiry, fallback routing and direct pass-through keep working seamlessly.
+- **Pluggable Router Backends + Fallbacks** — Swap freely between API providers (`anthropic`, `openai`, `xai`, `openrouter`, `gemini`), local/custom LLM servers (`ollama`, `openai-compatible`), locally authenticated CLIs (`cli-claude`, `cli-codex`, `cli-custom`), and a zero-dependency `heuristic` fallback. If the primary backend hits a rate limit, timeout, or auth expiry, fallback routing and direct pass-through keep working seamlessly.
 
 ### 🔄 Zero-Downtime Updates & Smart Lifecycle
 - **Automatic Updates with In-Flight Protection** — Versioned packages (`npx`, `uvx`, etc.) default to `autoUpdate: true` on a 6-hour background schedule (configurable, or opt-out/pin per MCP). Swaps only happen when `in-flight === 0`, after passing a full startup healthcheck; failures trigger **instant automatic rollback** with bad-version cooldown.
@@ -383,10 +383,68 @@ Global config lives at `~/.meta-agentic-mcp/config.json` (override via `--home` 
 | `openai` | API | Direct OpenAI API |
 | `xai` | API | Direct xAI / Grok API |
 | `openrouter` | API | OpenRouter OpenAI-compatible API (`OPENROUTER_API_KEY`, default model `anthropic/claude-3.5-haiku`) |
+| `gemini` | API | Google Gemini API (`GEMINI_API_KEY`, default model `gemini-2.5-flash-lite`) |
+| `ollama` | Local HTTP | Local Ollama server (default `http://127.0.0.1:11434`, default model `llama3.2`, no API key required) |
+| `openai-compatible` | Local / Custom HTTP | Any OpenAI-compatible Chat Completions endpoint (LM Studio, vLLM, LiteLLM, etc.) with configurable `baseUrl` and optional `apiKeySecret` |
 | `cli-claude` | Local CLI | Uses your locally authenticated Claude CLI |
 | `cli-codex` | Local CLI | Uses your locally authenticated Codex CLI |
 | `cli-custom` | Local CLI | Any custom CLI command (`cliCommand` + `cliArgs`) |
 | `heuristic` | Local | Zero-dependency deterministic fallback router (always available offline) |
+
+#### Example: Using Local Ollama (Offline, No API Key)
+
+```json
+{
+  "router": {
+    "primary": {
+      "type": "ollama",
+      "model": "llama3.2",
+      "baseUrl": "http://127.0.0.1:11434"
+    },
+    "fallbacks": [
+      { "type": "heuristic" }
+    ]
+  }
+}
+```
+
+#### Example: Using an OpenAI-Compatible Endpoint (LM Studio / vLLM / LiteLLM)
+
+Omit `apiKeySecret` for unauthenticated local servers, or reference a secret stored via `meta-agentic-mcp auth router`:
+
+```json
+{
+  "router": {
+    "primary": {
+      "type": "openai-compatible",
+      "baseUrl": "http://127.0.0.1:1234/v1",
+      "model": "qwen2.5-7b-instruct"
+    },
+    "fallbacks": [
+      { "type": "heuristic" }
+    ]
+  }
+}
+```
+
+#### Example: Using Google Gemini as Primary Router
+
+Store your key out-of-band via `meta-agentic-mcp auth router --key GEMINI_API_KEY --value <your-key>` (or set `GEMINI_API_KEY` in your environment):
+
+```json
+{
+  "router": {
+    "primary": {
+      "type": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "apiKeySecret": "GEMINI_API_KEY"
+    },
+    "fallbacks": [
+      { "type": "heuristic" }
+    ]
+  }
+}
+```
 
 #### Example: Using OpenRouter as Primary Router
 
