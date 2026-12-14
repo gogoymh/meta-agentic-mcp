@@ -259,3 +259,48 @@ args = ["-y", "@different/github-mcp"]
     fs.rmSync(agenticHome, { recursive: true, force: true });
   }
 });
+
+test('runDoctor reports missing OPENROUTER_API_KEY and passes once configured', async () => {
+  const agenticHome = createTempDir('agentic-doctor-openrouter-');
+  const prevEnvKey = process.env.OPENROUTER_API_KEY;
+  delete process.env.OPENROUTER_API_KEY;
+
+  try {
+    const configStore = new ConfigStore(agenticHome);
+    const cfg = configStore.load();
+    cfg.router.primary = { type: 'openrouter' };
+    configStore.save(cfg);
+
+    const before = runDoctor(agenticHome);
+    const routerBefore = before.checks.find((c) => c.component === 'internal-router');
+    assert.equal(routerBefore?.status, 'red');
+    assert.match(routerBefore?.message ?? '', /OPENROUTER_API_KEY/);
+    assert.equal(routerBefore?.fixCommand, 'meta-agentic-mcp auth router');
+
+    assert.equal(
+      await runCli([
+        'auth',
+        'router',
+        '--home',
+        agenticHome,
+        '--key',
+        'OPENROUTER_API_KEY',
+        '--value',
+        'sk-or-v1-test-doctor-key',
+      ]),
+      0,
+    );
+
+    const after = runDoctor(agenticHome);
+    const routerAfter = after.checks.find((c) => c.component === 'internal-router');
+    assert.equal(routerAfter?.status, 'green');
+    assert.match(routerAfter?.message ?? '', /openrouter/);
+  } finally {
+    if (prevEnvKey !== undefined) {
+      process.env.OPENROUTER_API_KEY = prevEnvKey;
+    } else {
+      delete process.env.OPENROUTER_API_KEY;
+    }
+    fs.rmSync(agenticHome, { recursive: true, force: true });
+  }
+});
