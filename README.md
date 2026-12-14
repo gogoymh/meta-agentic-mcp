@@ -90,7 +90,7 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 - **Route Caching & Zero-LLM Pass-Through** — Frequently used routing paths are cached, and when the exact sub-MCP tool is already known, `agentic_call` executes directly with **zero internal LLM overhead**.
 - **No "Telephone Game" (Rich Payload & Format Preservation)** — Structured context handoff prevents information loss between outer and inner agents. Images, audio, resource blocks, `structuredContent`, and MCP-defined **output formatting rules** (Markdown templates, tables, JSON schemas, citation rules) pass through intact. Enable `preserveRawOutput: true` on any MCP to bypass summarization completely.
 - **Read-Only-Safe Self-Healing Retries** — Automatically diagnoses and corrects parameter errors or transient failures on `read`-labeled tools (with bounded retries), while **never** auto-retrying `write`, `destructive`, or `external` actions to prevent duplicate sends or writes.
-- **Pluggable Router Backends + Fallbacks** — Swap freely between API providers (`anthropic`, `openai`, `xai`, `openrouter`), locally authenticated CLIs (`cli-claude`, `cli-codex`, `cli-custom`), and a zero-dependency `heuristic` fallback. If the primary backend hits a rate limit or auth expiry, fallback routing and direct pass-through keep working seamlessly.
+- **Pluggable Router Backends + Fallbacks** — Swap freely between API providers (`anthropic`, `openai`, `xai`, `openrouter`, `gemini`), local/custom LLM servers (`ollama`, `openai-compatible`), locally authenticated CLIs (`cli-claude`, `cli-codex`, `cli-custom`), and a zero-dependency `heuristic` fallback. If the primary backend hits a rate limit, timeout, or auth expiry, fallback routing and direct pass-through keep working seamlessly.
 
 ### 🔄 Zero-Downtime Updates & Smart Lifecycle
 - **Automatic Updates with In-Flight Protection** — Versioned packages (`npx`, `uvx`, etc.) default to `autoUpdate: true` on a 6-hour background schedule (configurable, or opt-out/pin per MCP). Swaps only happen when `in-flight === 0`, after passing a full startup healthcheck; failures trigger **instant automatic rollback** with bad-version cooldown.
@@ -101,7 +101,7 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 - **Stateful `per-session` Isolation & Project Scoping** — Run stateful servers (browsers, terminals, canvases) as isolated per-session instances protected from idle sleep/updates while active, with automatic orphan cleanup on disconnect. Respects caller `cwd` and repository-level `.meta-agentic-mcp.json` overlays so different projects never collide.
 
 ### 🌐 Universal MCP Compatibility & Protocol Fidelity
-- **Works with Any Standard MCP Client** — Any client speaking standard MCP (CLI agents, AI IDEs, desktop apps, custom SDK bots, or future tools) connects to the exact same `meta-agentic-mcp serve` entrypoint. Initial built-in auto-migration covers **Claude Code, Codex, Antigravity, and Grok**, with extensible client adapters.
+- **Works with Any Standard MCP Client** — Any client speaking standard MCP (CLI agents, AI IDEs, desktop apps, custom SDK bots, or future tools) connects to the exact same `meta-agentic-mcp serve` entrypoint. Built-in auto-migration covers **Claude Code, Claude Desktop, Codex, Antigravity, Grok, Cursor, Windsurf, VS Code, Cline, Roo Code, and Zed**, powered by a declarative client adapter registry.
 - **Graceful Degradation** — If a client does not support optional MCP capabilities (`notifications/progress`, `notifications/tools/list_changed`, `cancellation`, `Roots`, `Elicitation`), `meta-agentic-mcp` automatically falls back without breaking core routing or hot-swap.
 - **Full Protocol Relay** — Propagates cancellation signals immediately to both the internal router and active sub-MCPs, streams real-time progress notifications, and relays reverse `Roots` and `Elicitation` requests between sub-MCPs and your external session.
 
@@ -138,7 +138,7 @@ meta-agentic-mcp init
 ```
 
 What `init` handles automatically:
-- Scans existing global & project MCP configs (preserving comments in JSONC and formatting in TOML — starting with Claude Code, Codex, Antigravity, and Grok).
+- Scans existing global & project MCP configs (preserving comments in JSONC and formatting in TOML) across **Claude Code, Claude Desktop, Codex, Antigravity, Grok, Cursor, Windsurf, VS Code, Cline, Roo Code, and Zed** (including project `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, and `.zed/settings.json`).
 - Creates **timestamped backups** with atomic writes before touching any file (safe to re-run idempotently).
 - Normalizes relative paths, `~`, and client-specific env syntax (`${env:VAR}`), extracts plaintext secrets into the secret store, resolves duplicate/conflicting MCP names, marks custom local scripts/Docker MCPs as `autoUpdate: false`, and prevents self-referential loops.
 - Consolidates your clients onto `meta-agentic-mcp` and runs a connection test immediately.
@@ -383,10 +383,68 @@ Global config lives at `~/.meta-agentic-mcp/config.json` (override via `--home` 
 | `openai` | API | Direct OpenAI API |
 | `xai` | API | Direct xAI / Grok API |
 | `openrouter` | API | OpenRouter OpenAI-compatible API (`OPENROUTER_API_KEY`, default model `anthropic/claude-3.5-haiku`) |
+| `gemini` | API | Google Gemini API (`GEMINI_API_KEY`, default model `gemini-2.5-flash-lite`) |
+| `ollama` | Local HTTP | Local Ollama server (default `http://127.0.0.1:11434`, default model `llama3.2`, no API key required) |
+| `openai-compatible` | Local / Custom HTTP | Any OpenAI-compatible Chat Completions endpoint (LM Studio, vLLM, LiteLLM, etc.) with configurable `baseUrl` and optional `apiKeySecret` |
 | `cli-claude` | Local CLI | Uses your locally authenticated Claude CLI |
 | `cli-codex` | Local CLI | Uses your locally authenticated Codex CLI |
 | `cli-custom` | Local CLI | Any custom CLI command (`cliCommand` + `cliArgs`) |
 | `heuristic` | Local | Zero-dependency deterministic fallback router (always available offline) |
+
+#### Example: Using Local Ollama (Offline, No API Key)
+
+```json
+{
+  "router": {
+    "primary": {
+      "type": "ollama",
+      "model": "llama3.2",
+      "baseUrl": "http://127.0.0.1:11434"
+    },
+    "fallbacks": [
+      { "type": "heuristic" }
+    ]
+  }
+}
+```
+
+#### Example: Using an OpenAI-Compatible Endpoint (LM Studio / vLLM / LiteLLM)
+
+Omit `apiKeySecret` for unauthenticated local servers, or reference a secret stored via `meta-agentic-mcp auth router`:
+
+```json
+{
+  "router": {
+    "primary": {
+      "type": "openai-compatible",
+      "baseUrl": "http://127.0.0.1:1234/v1",
+      "model": "qwen2.5-7b-instruct"
+    },
+    "fallbacks": [
+      { "type": "heuristic" }
+    ]
+  }
+}
+```
+
+#### Example: Using Google Gemini as Primary Router
+
+Store your key out-of-band via `meta-agentic-mcp auth router --key GEMINI_API_KEY --value <your-key>` (or set `GEMINI_API_KEY` in your environment):
+
+```json
+{
+  "router": {
+    "primary": {
+      "type": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "apiKeySecret": "GEMINI_API_KEY"
+    },
+    "fallbacks": [
+      { "type": "heuristic" }
+    ]
+  }
+}
+```
 
 #### Example: Using OpenRouter as Primary Router
 
@@ -428,7 +486,7 @@ The end-to-end test suite verifies the shared daemon, 4 meta-tools, socket/HTTP 
 ## 🗺️ Roadmap
 
 - [x] **Phase 1** — Shared daemon, 4 meta-tools, local stdio & remote HTTP sub-MCPs, pluggable internal router, pass-through, zero-downtime auto-updates & rollback
-- [x] **Phase 2** — `init` auto-migration (starting with Claude Code, Codex, Antigravity, Grok), local CLI adapters, lazy start & idle sleep, `doctor`, masked audit logs, progress & cancellation propagation
+- [x] **Phase 2** — `init` auto-migration (Claude Code, Claude Desktop, Codex, Antigravity, Grok, Cursor, Windsurf, VS Code, Cline, Roo Code, Zed), local CLI adapters, lazy start & idle sleep, `doctor`, masked audit logs, progress & cancellation propagation
 - [x] **Phase 3** — AI automatic tool risk labeling, read-only safety mode, project-scoped `.meta-agentic-mcp.json`, supply-chain grace period & rug-pull detection, `export` / `import`, `uninstall --restore`
 - [ ] **v2.0** — Natural-language MCP registry discovery & recommended installs
 - [ ] **v2.1** — Unified MCP `Resources` and `Prompts` routing

@@ -15,6 +15,7 @@ export * from './updater/updater.js';
 export * from './router/backends.js';
 export * from './router/router.js';
 export * from './daemon/meta-tools.js';
+export * from './daemon/ipc.js';
 export * from './daemon/daemon.js';
 export * from './daemon/bridge.js';
 export * from './migration/parsers.js';

@@ -33,27 +33,104 @@ const SAFE_BASE_ENV_KEYS = [
   'no_proxy',
   'NODE_EXTRA_CA_CERTS',
   'SSL_CERT_FILE',
+  // Windows base runtime variables (non-secret)
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'PATHEXT',
 ];
+
+export type KeychainBackend = 'macos-keychain' | 'linux-libsecret' | 'windows-dpapi' | 'env';
+
+export type SecretCommandRunner = (
+  file: string,
+  args: string[],
+  options?: { input?: string; timeout?: number },
+) => string;
 
 export interface SecretStoreOptions {
   homeDir: string;
   useKeychain?: boolean;
   keychainService?: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  execCommand?: SecretCommandRunner;
 }
+
+export function isKeychainDisabledByEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    env.META_AGENTIC_MCP_DISABLE_KEYCHAIN === '1' ||
+    env.AGENTIC_MCP_DISABLE_KEYCHAIN === '1' /* legacy */
+  );
+}
+
+function defaultExecCommand(
+  file: string,
+  args: string[],
+  options?: { input?: string; timeout?: number },
+): string {
+  return execFileSync(file, args, {
+    encoding: 'utf8',
+    input: options?.input,
+    stdio: [options?.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'ignore'],
+    timeout: options?.timeout ?? 2000,
+  });
+}
+
+const WINDOWS_DPAPI_ENCRYPT_SCRIPT = [
+  '$s = [Console]::In.ReadToEnd()',
+  '$sec = ConvertTo-SecureString -String $s -AsPlainText -Force',
+  '[Console]::Out.Write((ConvertFrom-SecureString -SecureString $sec))',
+].join('; ');
+
+const WINDOWS_DPAPI_DECRYPT_SCRIPT = [
+  '$enc = [Console]::In.ReadToEnd().Trim()',
+  'if (-not $enc) { exit 1 }',
+  '$sec = ConvertTo-SecureString -String $enc',
+  '$ptr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)',
+  'try { [Console]::Out.Write([System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)) } finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }',
+].join('; ');
 
 export class SecretStore {
   private readonly envFilePath: string;
+  private readonly dpapiFilePath: string;
+  private readonly platform: NodeJS.Platform;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly execCommand: SecretCommandRunner;
   private readonly useKeychain: boolean;
   private readonly keychainService: string;
   private cache: Map<string, string> = new Map();
 
   constructor(options: SecretStoreOptions) {
     this.envFilePath = path.join(options.homeDir, '.env');
-    this.useKeychain =
-      options.useKeychain ?? (process.platform === 'darwin' && process.env.META_AGENTIC_MCP_DISABLE_KEYCHAIN !== '1' &&
-        process.env.AGENTIC_MCP_DISABLE_KEYCHAIN !== '1' /* legacy */);
+    this.dpapiFilePath = path.join(options.homeDir, 'secrets.dpapi.json');
+    this.platform = options.platform ?? process.platform;
+    this.env = options.env ?? process.env;
+    this.execCommand = options.execCommand ?? defaultExecCommand;
+    const disabledByEnv = isKeychainDisabledByEnv(this.env);
+    const supportedPlatform =
+      this.platform === 'darwin' || this.platform === 'linux' || this.platform === 'win32';
+    this.useKeychain = disabledByEnv ? false : (options.useKeychain ?? supportedPlatform);
     this.keychainService = options.keychainService ?? 'meta-agentic-mcp';
     this.loadFromEnvFile();
+  }
+
+  public getKeychainBackend(): KeychainBackend {
+    if (!this.useKeychain) return 'env';
+    if (this.platform === 'darwin') return 'macos-keychain';
+    if (this.platform === 'linux') return 'linux-libsecret';
+    if (this.platform === 'win32') return 'windows-dpapi';
+    return 'env';
+  }
+
+  private getCandidateServices(): string[] {
+    // Fall back to the legacy 'agentic-mcp' service so secrets stored by older versions keep resolving.
+    return this.keychainService === 'meta-agentic-mcp'
+      ? ['meta-agentic-mcp', 'agentic-mcp' /* legacy */]
+      : [this.keychainService];
   }
 
   private loadFromEnvFile(): void {
@@ -85,54 +162,202 @@ export class SecretStore {
     }
     const tmpPath = `${this.envFilePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
     fs.writeFileSync(tmpPath, lines.join('\n') + '\n', { mode: 0o600 });
-    fs.chmodSync(tmpPath, 0o600);
+    if (this.platform !== 'win32') {
+      try {
+        fs.chmodSync(tmpPath, 0o600);
+      } catch {
+        // ignore on filesystems without POSIX chmod
+      }
+    }
     fs.renameSync(tmpPath, this.envFilePath);
-    fs.chmodSync(this.envFilePath, 0o600);
+    if (this.platform !== 'win32') {
+      try {
+        fs.chmodSync(this.envFilePath, 0o600);
+      } catch {
+        // ignore on filesystems without POSIX chmod
+      }
+    }
+  }
+
+  private readDpapiStore(): Record<string, Record<string, string>> {
+    if (!fs.existsSync(this.dpapiFilePath)) return {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.dpapiFilePath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, Record<string, string>>;
+      }
+    } catch {
+      // ignore corrupted file
+    }
+    return {};
+  }
+
+  private writeDpapiStore(store: Record<string, Record<string, string>>): void {
+    fs.mkdirSync(path.dirname(this.dpapiFilePath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${this.dpapiFilePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2) + '\n', { mode: 0o600 });
+    if (this.platform !== 'win32') {
+      try {
+        fs.chmodSync(tmpPath, 0o600);
+      } catch {
+        // ignore
+      }
+    }
+    fs.renameSync(tmpPath, this.dpapiFilePath);
   }
 
   private readKeychain(key: string): string | undefined {
-    if (!this.useKeychain || process.platform !== 'darwin') return undefined;
-    // Fall back to the legacy 'agentic-mcp' service so secrets stored by older versions keep resolving.
-    const services = this.keychainService === 'meta-agentic-mcp' ? ['meta-agentic-mcp', 'agentic-mcp' /* legacy */] : [this.keychainService];
-    for (const service of services) {
-      try {
-        const out = execFileSync(
-          'security',
-          ['find-generic-password', '-s', service, '-a', key, '-w'],
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
-        );
-        return out.trim();
-      } catch {
-        // try next service
+    if (!this.useKeychain) return undefined;
+    const services = this.getCandidateServices();
+
+    if (this.platform === 'darwin') {
+      for (const service of services) {
+        try {
+          const out = this.execCommand(
+            'security',
+            ['find-generic-password', '-s', service, '-a', key, '-w'],
+            { timeout: 2000 },
+          );
+          return out.trim();
+        } catch {
+          // try next service
+        }
       }
+      return undefined;
     }
+
+    if (this.platform === 'linux') {
+      for (const service of services) {
+        try {
+          const out = this.execCommand(
+            'secret-tool',
+            ['lookup', 'service', service, 'account', key],
+            { timeout: 2000 },
+          );
+          const trimmed = out.replace(/\r?\n$/, '');
+          if (trimmed.length > 0) return trimmed;
+        } catch {
+          // try next service or fall back
+        }
+      }
+      return undefined;
+    }
+
+    if (this.platform === 'win32') {
+      const store = this.readDpapiStore();
+      for (const service of services) {
+        const encrypted = store[service]?.[key];
+        if (!encrypted) continue;
+        try {
+          return this.execCommand(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_DPAPI_DECRYPT_SCRIPT],
+            { input: encrypted, timeout: 5000 },
+          );
+        } catch {
+          // try next service or fall back
+        }
+      }
+      return undefined;
+    }
+
     return undefined;
   }
 
   private writeKeychain(key: string, value: string): boolean {
-    if (!this.useKeychain || process.platform !== 'darwin') return false;
-    try {
-      execFileSync(
-        'security',
-        ['add-generic-password', '-U', '-s', this.keychainService, '-a', key, '-w', value],
-        { stdio: ['ignore', 'ignore', 'ignore'], timeout: 2000 },
-      );
-      return true;
-    } catch {
-      return false;
+    if (!this.useKeychain) return false;
+
+    if (this.platform === 'darwin') {
+      try {
+        this.execCommand(
+          'security',
+          ['add-generic-password', '-U', '-s', this.keychainService, '-a', key, '-w', value],
+          { timeout: 2000 },
+        );
+        return true;
+      } catch {
+        return false;
+      }
     }
+
+    if (this.platform === 'linux') {
+      try {
+        this.execCommand(
+          'secret-tool',
+          [
+            'store',
+            `--label=${this.keychainService}: ${key}`,
+            'service',
+            this.keychainService,
+            'account',
+            key,
+          ],
+          { input: value, timeout: 2000 },
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    if (this.platform === 'win32') {
+      try {
+        const encrypted = this.execCommand(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_DPAPI_ENCRYPT_SCRIPT],
+          { input: value, timeout: 5000 },
+        ).trim();
+        if (!encrypted) return false;
+        const store = this.readDpapiStore();
+        if (!store[this.keychainService]) {
+          store[this.keychainService] = {};
+        }
+        store[this.keychainService][key] = encrypted;
+        this.writeDpapiStore(store);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    return false;
   }
 
   private deleteKeychain(key: string): void {
-    if (!this.useKeychain || process.platform !== 'darwin') return;
-    try {
-      execFileSync(
-        'security',
-        ['delete-generic-password', '-s', this.keychainService, '-a', key],
-        { stdio: ['ignore', 'ignore', 'ignore'], timeout: 2000 },
-      );
-    } catch {
-      // ignore if not found
+    if (!this.useKeychain) return;
+
+    if (this.platform === 'darwin') {
+      try {
+        this.execCommand(
+          'security',
+          ['delete-generic-password', '-s', this.keychainService, '-a', key],
+          { timeout: 2000 },
+        );
+      } catch {
+        // ignore if not found
+      }
+      return;
+    }
+
+    if (this.platform === 'linux') {
+      try {
+        this.execCommand(
+          'secret-tool',
+          ['clear', 'service', this.keychainService, 'account', key],
+          { timeout: 2000 },
+        );
+      } catch {
+        // ignore if not found or unavailable
+      }
+      return;
+    }
+
+    if (this.platform === 'win32') {
+      const store = this.readDpapiStore();
+      if (store[this.keychainService] && key in store[this.keychainService]) {
+        delete store[this.keychainService][key];
+        this.writeDpapiStore(store);
+      }
     }
   }
 
@@ -209,7 +434,8 @@ export class SecretStore {
       }
     }
     if (capturedPath) {
-      const existing = isolated.PATH ? `:${isolated.PATH}` : '';
+      const sep = this.platform === 'win32' ? ';' : ':';
+      const existing = isolated.PATH ? `${sep}${isolated.PATH}` : '';
       isolated.PATH = `${capturedPath}${existing}`;
     }
     if (mcp.env) {

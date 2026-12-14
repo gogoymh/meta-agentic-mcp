@@ -3,6 +3,7 @@ import { ConfigStore } from '../config/store.js';
 import { SecretStore } from '../config/secrets.js';
 import { OAuthClient } from '../mcp/oauth.js';
 import { isProcessAlive } from '../daemon/daemon.js';
+import { isWindowsNamedPipe } from '../daemon/ipc.js';
 
 export type HealthLight = 'green' | 'yellow' | 'red';
 
@@ -50,27 +51,36 @@ export function runDoctor(homeDir?: string): DoctorReport {
     });
   }
 
-  // 3. Daemon & Unix socket permissions (0600)
+  // 3. Daemon & IPC permissions (0600 on POSIX, Named Pipe on Windows)
   const pidExists = fs.existsSync(config.daemon.pidPath);
   const pid = pidExists ? Number(fs.readFileSync(config.daemon.pidPath, 'utf8').trim()) : 0;
   const daemonAlive = pid > 0 && isProcessAlive(pid);
-  const sockExists = fs.existsSync(config.daemon.socketPath);
+  const isPipe = isWindowsNamedPipe(config.daemon.socketPath);
+  const sockExists = isPipe ? daemonAlive : fs.existsSync(config.daemon.socketPath);
 
   if (daemonAlive && sockExists) {
-    const mode = fs.statSync(config.daemon.socketPath).mode & 0o777;
-    if (mode === 0o600) {
+    if (isPipe) {
       checks.push({
         component: 'daemon',
         status: 'green',
-        message: `Shared daemon running (pid=${pid}, socket mode=0600)`,
+        message: `Shared daemon running (pid=${pid}, pipe=${config.daemon.socketPath})`,
       });
     } else {
-      checks.push({
-        component: 'daemon',
-        status: 'yellow',
-        message: `Daemon running (pid=${pid}) but socket mode is 0${mode.toString(8)} (expected 0600)`,
-        fixCommand: `chmod 600 ${config.daemon.socketPath}`,
-      });
+      const mode = fs.statSync(config.daemon.socketPath).mode & 0o777;
+      if (mode === 0o600) {
+        checks.push({
+          component: 'daemon',
+          status: 'green',
+          message: `Shared daemon running (pid=${pid}, socket mode=0600)`,
+        });
+      } else {
+        checks.push({
+          component: 'daemon',
+          status: 'yellow',
+          message: `Daemon running (pid=${pid}) but socket mode is 0${mode.toString(8)} (expected 0600)`,
+          fixCommand: `chmod 600 ${config.daemon.socketPath}`,
+        });
+      }
     }
   } else {
     checks.push({
@@ -87,7 +97,8 @@ export function runDoctor(homeDir?: string): DoctorReport {
     primary.type === 'anthropic' ||
     primary.type === 'openai' ||
     primary.type === 'xai' ||
-    primary.type === 'openrouter'
+    primary.type === 'openrouter' ||
+    primary.type === 'gemini'
   ) {
     const keyName =
       primary.apiKeySecret ??
@@ -97,7 +108,9 @@ export function runDoctor(homeDir?: string): DoctorReport {
           ? 'XAI_API_KEY'
           : primary.type === 'openrouter'
             ? 'OPENROUTER_API_KEY'
-            : 'OPENAI_API_KEY');
+            : primary.type === 'gemini'
+              ? 'GEMINI_API_KEY'
+              : 'OPENAI_API_KEY');
     const hasKey = Boolean(secrets.get(keyName) || process.env[keyName]);
     checks.push(
       hasKey
@@ -113,6 +126,49 @@ export function runDoctor(homeDir?: string): DoctorReport {
             fixCommand: `meta-agentic-mcp auth router`,
           },
     );
+  } else if (primary.type === 'ollama') {
+    const baseUrl = primary.baseUrl ?? 'http://127.0.0.1:11434';
+    const model = primary.model ?? 'llama3.2';
+    if (primary.apiKeySecret && !(secrets.get(primary.apiKeySecret) || process.env[primary.apiKeySecret])) {
+      checks.push({
+        component: 'internal-router',
+        status: 'red',
+        message: `Primary router ollama missing secret ${primary.apiKeySecret}`,
+        fixCommand: 'meta-agentic-mcp auth router',
+      });
+    } else {
+      checks.push({
+        component: 'internal-router',
+        status: 'green',
+        message: `Primary router ollama (${model}) configured at ${baseUrl} (no API key required)`,
+      });
+    }
+  } else if (primary.type === 'openai-compatible') {
+    if (!primary.baseUrl) {
+      checks.push({
+        component: 'internal-router',
+        status: 'red',
+        message: 'Primary router openai-compatible is missing required baseUrl',
+        fixCommand: `Edit ${store.configPath} to set router.primary.baseUrl`,
+      });
+    } else if (
+      primary.apiKeySecret &&
+      !(secrets.get(primary.apiKeySecret) || process.env[primary.apiKeySecret])
+    ) {
+      checks.push({
+        component: 'internal-router',
+        status: 'red',
+        message: `Primary router openai-compatible missing secret ${primary.apiKeySecret}`,
+        fixCommand: 'meta-agentic-mcp auth router',
+      });
+    } else {
+      const authNote = primary.apiKeySecret ? 'with credentials' : 'no API key required';
+      checks.push({
+        component: 'internal-router',
+        status: 'green',
+        message: `Primary router openai-compatible (${primary.model ?? 'local-model'}) configured at ${primary.baseUrl} (${authNote})`,
+      });
+    }
   } else {
     checks.push({
       component: 'internal-router',

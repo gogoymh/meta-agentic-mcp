@@ -231,7 +231,7 @@ export class AnthropicBackend implements RouterBackend {
 
 export class OpenAICompatibleBackend implements RouterBackend {
   public readonly name: string;
-  public readonly type: 'openai' | 'xai' | 'openrouter';
+  public readonly type: 'openai' | 'xai' | 'openrouter' | 'openai-compatible';
   private readonly cfg: RouterBackendConfig;
   private readonly secretStore: SecretStore;
 
@@ -239,36 +239,172 @@ export class OpenAICompatibleBackend implements RouterBackend {
     this.cfg = cfg;
     this.secretStore = secretStore;
     this.type =
-      cfg.type === 'xai' ? 'xai' : cfg.type === 'openrouter' ? 'openrouter' : 'openai';
+      cfg.type === 'xai'
+        ? 'xai'
+        : cfg.type === 'openrouter'
+          ? 'openrouter'
+          : cfg.type === 'openai-compatible'
+            ? 'openai-compatible'
+            : 'openai';
     this.name = `${this.type}:${cfg.model ?? this.defaultModel()}`;
   }
 
   private defaultModel(): string {
     if (this.type === 'xai') return 'grok-3-mini';
     if (this.type === 'openrouter') return 'anthropic/claude-3.5-haiku';
+    if (this.type === 'openai-compatible') return 'local-model';
     return 'gpt-4o-mini';
   }
 
-  private defaultBaseUrl(): string {
+  private defaultBaseUrl(): string | undefined {
     if (this.type === 'xai') return 'https://api.x.ai';
     if (this.type === 'openrouter') return 'https://openrouter.ai/api';
+    if (this.type === 'openai-compatible') return undefined;
     return 'https://api.openai.com';
   }
 
-  private defaultEnvName(): string {
+  private defaultEnvName(): string | undefined {
     if (this.type === 'xai') return 'XAI_API_KEY';
     if (this.type === 'openrouter') return 'OPENROUTER_API_KEY';
+    if (this.type === 'openai-compatible') return undefined;
     return 'OPENAI_API_KEY';
   }
 
-  private getApiKey(): string {
-    const envName = this.defaultEnvName();
+  private getApiKey(): string | undefined {
+    if (this.type === 'openai-compatible') {
+      if (!this.cfg.apiKeySecret) {
+        return undefined;
+      }
+      const key =
+        this.secretStore.get(this.cfg.apiKeySecret) ?? process.env[this.cfg.apiKeySecret];
+      if (!key) {
+        throw new Error(
+          `openai-compatible API key secret "${this.cfg.apiKeySecret}" not configured. Run \`meta-agentic-mcp auth router\`.`,
+        );
+      }
+      return key;
+    }
+
+    const envName = this.defaultEnvName()!;
     const key =
-      (this.cfg.apiKeySecret ? this.secretStore.get(this.cfg.apiKeySecret) : undefined) ??
+      (this.cfg.apiKeySecret
+        ? (this.secretStore.get(this.cfg.apiKeySecret) ?? process.env[this.cfg.apiKeySecret])
+        : undefined) ??
       this.secretStore.get(envName) ??
       process.env[envName];
     if (!key) {
       throw new Error(`${this.type} API key not configured. Set ${envName} via \`meta-agentic-mcp auth router\`.`);
+    }
+    return key;
+  }
+
+  private resolveCompletionsUrl(): string {
+    const rawBase = this.cfg.baseUrl ?? this.defaultBaseUrl();
+    if (!rawBase) {
+      throw new Error(
+        'openai-compatible router backend requires baseUrl to be configured (e.g. http://127.0.0.1:1234/v1).',
+      );
+    }
+    const trimmed = rawBase.replace(/\/+$/, '');
+    if (/\/chat\/completions$/i.test(trimmed)) {
+      return trimmed;
+    }
+    return `${trimmed.replace(/\/v1$/i, '')}/v1/chat/completions`;
+  }
+
+  public async planStep(input: RouterPlanInput, signal?: AbortSignal): Promise<RouterDecision> {
+    const { text, tokensUsed } = await this.complete(
+      buildRoutingSystemPrompt(),
+      buildRoutingUserPrompt(input),
+      signal,
+    );
+    return parseDecisionJson(text, tokensUsed);
+  }
+
+  public async summarize(input: SummarizeInput, signal?: AbortSignal): Promise<{ text: string; tokensUsed?: number }> {
+    const sys = [
+      'Summarize the tool output concisely for the user query, removing noise while preserving key facts.',
+      input.preservedFormatInstructions.length > 0
+        ? `You MUST preserve these output formatting instructions: ${input.preservedFormatInstructions.join(' | ')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    return this.complete(sys, `Query: ${input.query}\n\n${wrapUntrustedData('tool_output', input.rawText)}`, signal);
+  }
+
+  private async complete(
+    system: string,
+    user: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; tokensUsed?: number }> {
+    const apiKey = this.getApiKey();
+    const url = this.resolveCompletionsUrl();
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+    };
+    if (apiKey) {
+      headers.authorization = `Bearer ${apiKey}`;
+    }
+    if (this.type === 'openrouter') {
+      headers['X-Title'] = 'meta-agentic-mcp';
+    }
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: this.cfg.model ?? this.defaultModel(),
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+      }),
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`${this.type} API error (HTTP ${res.status})`);
+    }
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      usage?: { total_tokens?: number; prompt_tokens?: number; completion_tokens?: number };
+    };
+    const text = data.choices?.[0]?.message?.content ?? '';
+    const tokensUsed =
+      data.usage?.total_tokens ??
+      (data.usage?.prompt_tokens !== undefined || data.usage?.completion_tokens !== undefined
+        ? (data.usage.prompt_tokens ?? 0) + (data.usage.completion_tokens ?? 0)
+        : undefined);
+    return { text, tokensUsed };
+  }
+}
+
+export class OllamaBackend implements RouterBackend {
+  public readonly name: string;
+  public readonly type = 'ollama' as const;
+  private readonly cfg: RouterBackendConfig;
+  private readonly secretStore: SecretStore;
+
+  constructor(cfg: RouterBackendConfig, secretStore: SecretStore) {
+    this.cfg = cfg;
+    this.secretStore = secretStore;
+    this.name = `ollama:${cfg.model ?? 'llama3.2'}`;
+  }
+
+  private resolveChatUrl(): string {
+    const rawBase = this.cfg.baseUrl ?? 'http://127.0.0.1:11434';
+    const normalizedBase = rawBase.replace(/\/+$/, '').replace(/\/api(?:\/chat)?$/i, '');
+    return `${normalizedBase}/api/chat`;
+  }
+
+  private getOptionalApiKey(): string | undefined {
+    if (!this.cfg.apiKeySecret) {
+      return undefined;
+    }
+    const key = this.secretStore.get(this.cfg.apiKeySecret) ?? process.env[this.cfg.apiKeySecret];
+    if (!key) {
+      throw new Error(
+        `Ollama API key secret "${this.cfg.apiKeySecret}" not configured. Run \`meta-agentic-mcp auth router\`.`,
+      );
     }
     return key;
   }
@@ -299,23 +435,20 @@ export class OpenAICompatibleBackend implements RouterBackend {
     user: string,
     signal?: AbortSignal,
   ): Promise<{ text: string; tokensUsed?: number }> {
-    const apiKey = this.getApiKey();
-    const normalizedBase = (this.cfg.baseUrl ?? this.defaultBaseUrl())
-      .replace(/\/+$/, '')
-      .replace(/\/v1$/i, '');
-    const url = `${normalizedBase}/v1/chat/completions`;
+    const apiKey = this.getOptionalApiKey();
+    const url = this.resolveChatUrl();
     const headers: Record<string, string> = {
       'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
     };
-    if (this.type === 'openrouter') {
-      headers['X-Title'] = 'meta-agentic-mcp';
+    if (apiKey) {
+      headers.authorization = `Bearer ${apiKey}`;
     }
     const res = await fetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        model: this.cfg.model ?? this.defaultModel(),
+        model: this.cfg.model ?? 'llama3.2',
+        stream: false,
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: user },
@@ -324,14 +457,128 @@ export class OpenAICompatibleBackend implements RouterBackend {
       signal,
     });
     if (!res.ok) {
-      throw new Error(`${this.type} API error (HTTP ${res.status})`);
+      throw new Error(`Ollama API error (HTTP ${res.status})`);
     }
     const data = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-      usage?: { total_tokens?: number };
+      message?: { content?: string };
+      prompt_eval_count?: number;
+      eval_count?: number;
     };
-    const text = data.choices?.[0]?.message?.content ?? '';
-    return { text, tokensUsed: data.usage?.total_tokens };
+    const text = data.message?.content ?? '';
+    const tokensUsed =
+      data.prompt_eval_count !== undefined || data.eval_count !== undefined
+        ? (data.prompt_eval_count ?? 0) + (data.eval_count ?? 0)
+        : undefined;
+    return { text, tokensUsed };
+  }
+}
+
+export class GeminiBackend implements RouterBackend {
+  public readonly name: string;
+  public readonly type = 'gemini' as const;
+  private readonly cfg: RouterBackendConfig;
+  private readonly secretStore: SecretStore;
+
+  constructor(cfg: RouterBackendConfig, secretStore: SecretStore) {
+    this.cfg = cfg;
+    this.secretStore = secretStore;
+    this.name = `gemini:${cfg.model ?? 'gemini-2.5-flash-lite'}`;
+  }
+
+  private getApiKey(): string {
+    const key =
+      (this.cfg.apiKeySecret
+        ? (this.secretStore.get(this.cfg.apiKeySecret) ?? process.env[this.cfg.apiKeySecret])
+        : undefined) ??
+      this.secretStore.get('GEMINI_API_KEY') ??
+      process.env.GEMINI_API_KEY;
+    if (!key) {
+      throw new Error('Gemini API key not configured. Run `meta-agentic-mcp auth router` or set GEMINI_API_KEY.');
+    }
+    return key;
+  }
+
+  private resolveGenerateContentUrl(): string {
+    const normalizedBase = (this.cfg.baseUrl ?? 'https://generativelanguage.googleapis.com')
+      .replace(/\/+$/, '')
+      .replace(/\/v1beta$/i, '');
+    const model = this.cfg.model ?? 'gemini-2.5-flash-lite';
+    return `${normalizedBase}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  }
+
+  public async planStep(input: RouterPlanInput, signal?: AbortSignal): Promise<RouterDecision> {
+    const { text, tokensUsed } = await this.complete(
+      buildRoutingSystemPrompt(),
+      buildRoutingUserPrompt(input),
+      signal,
+    );
+    return parseDecisionJson(text, tokensUsed);
+  }
+
+  public async summarize(input: SummarizeInput, signal?: AbortSignal): Promise<{ text: string; tokensUsed?: number }> {
+    const sys = [
+      'Summarize the tool output concisely for the user query, removing noise while preserving key facts.',
+      input.preservedFormatInstructions.length > 0
+        ? `You MUST preserve these output formatting instructions: ${input.preservedFormatInstructions.join(' | ')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    return this.complete(sys, `Query: ${input.query}\n\n${wrapUntrustedData('tool_output', input.rawText)}`, signal);
+  }
+
+  private async complete(
+    system: string,
+    user: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; tokensUsed?: number }> {
+    const apiKey = this.getApiKey();
+    const url = this.resolveGenerateContentUrl();
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: system }],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: user }],
+          },
+        ],
+      }),
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Gemini API error (HTTP ${res.status})`);
+    }
+    const data = (await res.json()) as {
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{ text?: string }>;
+        };
+      }>;
+      usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+        totalTokenCount?: number;
+      };
+    };
+    const text = (data.candidates?.[0]?.content?.parts ?? [])
+      .filter((p) => typeof p.text === 'string')
+      .map((p) => p.text ?? '')
+      .join('\n');
+    const tokensUsed =
+      data.usageMetadata?.totalTokenCount ??
+      (data.usageMetadata?.promptTokenCount !== undefined ||
+      data.usageMetadata?.candidatesTokenCount !== undefined
+        ? (data.usageMetadata.promptTokenCount ?? 0) + (data.usageMetadata.candidatesTokenCount ?? 0)
+        : undefined);
+    return { text, tokensUsed };
   }
 }
 
@@ -647,7 +894,12 @@ export function createRouterBackend(cfg: RouterBackendConfig, secretStore: Secre
     case 'openai':
     case 'xai':
     case 'openrouter':
+    case 'openai-compatible':
       return new OpenAICompatibleBackend(cfg, secretStore);
+    case 'ollama':
+      return new OllamaBackend(cfg, secretStore);
+    case 'gemini':
+      return new GeminiBackend(cfg, secretStore);
     case 'cli-claude':
     case 'cli-codex':
     case 'cli-custom':

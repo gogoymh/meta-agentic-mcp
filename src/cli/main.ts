@@ -11,6 +11,7 @@ import { MemoryStore } from '../memory/memory-store.js';
 import { OAuthClient } from '../mcp/oauth.js';
 import { AgenticDaemon, isProcessAlive } from '../daemon/daemon.js';
 import { sendSingleDaemonRpc, StdioBridge } from '../daemon/bridge.js';
+import { canProbeIpcPath } from '../daemon/ipc.js';
 import { ClientMigrator } from '../migration/migrator.js';
 import { formatDoctorReport, runDoctor } from './doctor.js';
 
@@ -67,6 +68,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         const child = spawn(process.execPath, [CLI_ENTRY_PATH, 'daemon', 'run', '--home', homeDir], {
           detached: true,
           stdio: 'ignore',
+          windowsHide: true,
           env: { ...process.env, META_AGENTIC_MCP_HOME: homeDir },
         });
         child.unref();
@@ -74,7 +76,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         return 0;
       }
       if (sub === 'stop') {
-        if (fs.existsSync(cfg.daemon.socketPath)) {
+        if (canProbeIpcPath(cfg.daemon.socketPath)) {
           try {
             await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/shutdown');
             console.log('Daemon stopped cleanly.');
@@ -95,7 +97,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         return 0;
       }
       if (sub === 'status') {
-        if (fs.existsSync(cfg.daemon.socketPath)) {
+        if (canProbeIpcPath(cfg.daemon.socketPath)) {
           try {
             const health = await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/health');
             console.log(JSON.stringify(health, null, 2));
@@ -127,7 +129,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
 
     case 'status': {
       const cfg = configStore.load();
-      if (fs.existsSync(cfg.daemon.socketPath)) {
+      if (canProbeIpcPath(cfg.daemon.socketPath)) {
         try {
           const res = await sendSingleDaemonRpc(cfg.daemon.socketPath, 'tools/call', {
             name: 'agentic_status',
@@ -203,7 +205,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
       });
       cfg.mcps[name] = mcp;
       configStore.save(cfg);
-      if (fs.existsSync(cfg.daemon.socketPath)) {
+      if (canProbeIpcPath(cfg.daemon.socketPath)) {
         try {
           await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/manage', { action: 'reload' });
         } catch {
@@ -223,7 +225,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
       const cfg = configStore.load();
       delete cfg.mcps[name];
       configStore.save(cfg);
-      if (fs.existsSync(cfg.daemon.socketPath)) {
+      if (canProbeIpcPath(cfg.daemon.socketPath)) {
         try {
           await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/manage', {
             action: 'remove',
@@ -373,7 +375,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
       });
 
       const notifyDaemonReload = async () => {
-        if (fs.existsSync(cfg.daemon.socketPath)) {
+        if (canProbeIpcPath(cfg.daemon.socketPath)) {
           try {
             await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/manage', { action: 'reload' });
           } catch {
@@ -490,16 +492,26 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
 
     case 'self-update': {
       const cfg = configStore.load();
-      if (fs.existsSync(cfg.daemon.socketPath)) {
+      const oldPid = fs.existsSync(cfg.daemon.pidPath)
+        ? Number(fs.readFileSync(cfg.daemon.pidPath, 'utf8').trim())
+        : 0;
+      if (canProbeIpcPath(cfg.daemon.socketPath)) {
         try {
           await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/shutdown');
         } catch {
           // ignore
         }
       }
+      if (oldPid && oldPid !== process.pid) {
+        const deadline = Date.now() + 2_000;
+        while (Date.now() < deadline && isProcessAlive(oldPid)) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
       const child = spawn(process.execPath, [CLI_ENTRY_PATH, 'daemon', 'run', '--home', homeDir], {
         detached: true,
         stdio: 'ignore',
+        windowsHide: true,
         env: { ...process.env, META_AGENTIC_MCP_HOME: homeDir },
       });
       child.unref();
@@ -509,7 +521,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
 
     case 'uninstall': {
       const cfg = configStore.load();
-      if (fs.existsSync(cfg.daemon.socketPath)) {
+      if (canProbeIpcPath(cfg.daemon.socketPath)) {
         try {
           await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/shutdown');
         } catch {
