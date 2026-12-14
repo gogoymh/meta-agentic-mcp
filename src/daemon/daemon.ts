@@ -21,6 +21,12 @@ import { AutoUpdater, VersionResolver } from '../updater/updater.js';
 import { InternalRouter } from '../router/router.js';
 import { ApprovalManager, detectInlineSecretsInManageArgs } from '../security/approval.js';
 import { META_TOOLS } from './meta-tools.js';
+import {
+  applyIpcPermissions,
+  cleanupStaleIpcPath,
+  isWindowsNamedPipe,
+  resolveIpcPath,
+} from './ipc.js';
 
 interface ClientSession {
   id: string;
@@ -40,6 +46,7 @@ export interface DaemonOptions {
   config?: AgenticConfig;
   versionResolver?: VersionResolver;
   useKeychain?: boolean;
+  platform?: NodeJS.Platform;
 }
 
 export class AgenticDaemon {
@@ -57,12 +64,14 @@ export class AgenticDaemon {
   private httpServer: http.Server | null = null;
   private httpToken: string | null = null;
   private httpPort = 0;
+  private readonly platform: NodeJS.Platform;
   private readonly sessions: Map<string, ClientSession> = new Map();
   private started = false;
   private readonly startedAt = new Date().toISOString();
   private readonly version = '0.1.0';
 
   constructor(options: DaemonOptions = {}) {
+    this.platform = options.platform ?? process.platform;
     this.configStore = new ConfigStore(options.homeDir);
     this.configStore.ensureDirs();
     this.config = options.config ?? this.configStore.load();
@@ -73,6 +82,7 @@ export class AgenticDaemon {
     this.secretStore = new SecretStore({
       homeDir: this.configStore.homeDir,
       useKeychain: options.useKeychain ?? false,
+      platform: this.platform,
     });
     this.auditLogger = new AuditLogger({
       logDir: this.config.daemon.logDir,
@@ -110,7 +120,7 @@ export class AgenticDaemon {
   }
 
   public getSocketPath(): string {
-    return this.config.daemon.socketPath;
+    return resolveIpcPath(this.config.daemon.socketPath, this.configStore.homeDir, this.platform);
   }
 
   public getHttpInfo(): { enabled: boolean; host: string; port: number; token?: string } {
@@ -131,25 +141,11 @@ export class AgenticDaemon {
     this.configStore.ensureDirs();
     this.acquireSingleInstanceLock();
 
-    // Clean stale socket if present
-    const socketPath = this.config.daemon.socketPath;
-    if (fs.existsSync(socketPath)) {
-      fs.unlinkSync(socketPath);
-    }
+    const socketPath = this.getSocketPath();
+    // Clean stale Unix domain socket if present (no-op for Windows Named Pipes)
+    cleanupStaleIpcPath(socketPath);
 
-    await new Promise<void>((resolve, reject) => {
-      const server = net.createServer((socket) => this.handleUnixConnection(socket));
-      server.once('error', reject);
-      server.listen(socketPath, () => {
-        try {
-          fs.chmodSync(socketPath, 0o600);
-        } catch {
-          // ignore if unsupported
-        }
-        this.unixServer = server;
-        resolve();
-      });
-    });
+    await this.listenOnIpc(socketPath);
 
     if (this.config.daemon.httpBridge.enabled) {
       await this.startHttpBridge();
@@ -163,8 +159,35 @@ export class AgenticDaemon {
     this.auditLogger.log({
       event: 'daemon',
       status: 'ok',
-      message: `Daemon started (pid=${process.pid}, socket=${socketPath})`,
+      message: `Daemon started (pid=${process.pid}, ipc=${socketPath})`,
     });
+  }
+
+  private async listenOnIpc(socketPath: string): Promise<void> {
+    const isPipe = isWindowsNamedPipe(socketPath);
+    const maxAttempts = isPipe ? 10 : 1;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const server = net.createServer((socket) => this.handleUnixConnection(socket));
+          server.once('error', reject);
+          server.listen(socketPath, () => {
+            applyIpcPermissions(socketPath, this.platform);
+            this.unixServer = server;
+            resolve();
+          });
+        });
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (isPipe && code === 'EADDRINUSE' && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 50));
+          continue;
+        }
+        throw err;
+      }
+    }
   }
 
   public async stop(): Promise<void> {
@@ -190,7 +213,12 @@ export class AgenticDaemon {
       this.httpServer = null;
     }
 
-    for (const p of [this.config.daemon.socketPath, this.config.daemon.pidPath, this.config.daemon.lockPath]) {
+    try {
+      cleanupStaleIpcPath(this.getSocketPath());
+    } catch {
+      // ignore
+    }
+    for (const p of [this.config.daemon.pidPath, this.config.daemon.lockPath]) {
       try {
         if (fs.existsSync(p)) fs.unlinkSync(p);
       } catch {
@@ -217,23 +245,39 @@ export class AgenticDaemon {
   private acquireSingleInstanceLock(): void {
     const lockPath = this.config.daemon.lockPath;
     const pidPath = this.config.daemon.pidPath;
-    if (fs.existsSync(pidPath)) {
-      const existingPid = Number(fs.readFileSync(pidPath, 'utf8').trim());
-      if (existingPid && existingPid !== process.pid && isProcessAlive(existingPid)) {
-        throw new Error(`Another meta-agentic-mcp daemon is already running (pid=${existingPid})`);
+
+    const readExistingPid = (): number => {
+      if (fs.existsSync(pidPath)) {
+        const pid = Number(fs.readFileSync(pidPath, 'utf8').trim());
+        if (Number.isInteger(pid) && pid > 0) return pid;
       }
-      // Stale PID/lock cleanup
-      try {
-        fs.unlinkSync(pidPath);
-      } catch {
-        // ignore
+      if (fs.existsSync(lockPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: number };
+          if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+            return parsed.pid;
+          }
+        } catch {
+          // stale/corrupt lock file
+        }
       }
+      return 0;
+    };
+
+    const existingPid = readExistingPid();
+    if (existingPid && existingPid !== process.pid && isProcessAlive(existingPid)) {
+      throw new Error(`Another meta-agentic-mcp daemon is already running (pid=${existingPid})`);
+    }
+
+    // Stale PID/lock cleanup
+    for (const p of [pidPath, lockPath]) {
       try {
-        if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+        if (fs.existsSync(p)) fs.unlinkSync(p);
       } catch {
         // ignore
       }
     }
+
     atomicWriteFile(lockPath, JSON.stringify({ pid: process.pid, startedAt: this.startedAt }), 0o600);
   }
 
@@ -1182,7 +1226,7 @@ export function isProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
   }
 }

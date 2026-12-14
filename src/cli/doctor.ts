@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { ConfigStore } from '../config/store.js';
 import { SecretStore } from '../config/secrets.js';
 import { isProcessAlive } from '../daemon/daemon.js';
+import { isWindowsNamedPipe } from '../daemon/ipc.js';
 
 export type HealthLight = 'green' | 'yellow' | 'red';
 
@@ -49,27 +50,36 @@ export function runDoctor(homeDir?: string): DoctorReport {
     });
   }
 
-  // 3. Daemon & Unix socket permissions (0600)
+  // 3. Daemon & IPC permissions (0600 on POSIX, Named Pipe on Windows)
   const pidExists = fs.existsSync(config.daemon.pidPath);
   const pid = pidExists ? Number(fs.readFileSync(config.daemon.pidPath, 'utf8').trim()) : 0;
   const daemonAlive = pid > 0 && isProcessAlive(pid);
-  const sockExists = fs.existsSync(config.daemon.socketPath);
+  const isPipe = isWindowsNamedPipe(config.daemon.socketPath);
+  const sockExists = isPipe ? daemonAlive : fs.existsSync(config.daemon.socketPath);
 
   if (daemonAlive && sockExists) {
-    const mode = fs.statSync(config.daemon.socketPath).mode & 0o777;
-    if (mode === 0o600) {
+    if (isPipe) {
       checks.push({
         component: 'daemon',
         status: 'green',
-        message: `Shared daemon running (pid=${pid}, socket mode=0600)`,
+        message: `Shared daemon running (pid=${pid}, pipe=${config.daemon.socketPath})`,
       });
     } else {
-      checks.push({
-        component: 'daemon',
-        status: 'yellow',
-        message: `Daemon running (pid=${pid}) but socket mode is 0${mode.toString(8)} (expected 0600)`,
-        fixCommand: `chmod 600 ${config.daemon.socketPath}`,
-      });
+      const mode = fs.statSync(config.daemon.socketPath).mode & 0o777;
+      if (mode === 0o600) {
+        checks.push({
+          component: 'daemon',
+          status: 'green',
+          message: `Shared daemon running (pid=${pid}, socket mode=0600)`,
+        });
+      } else {
+        checks.push({
+          component: 'daemon',
+          status: 'yellow',
+          message: `Daemon running (pid=${pid}) but socket mode is 0${mode.toString(8)} (expected 0600)`,
+          fixCommand: `chmod 600 ${config.daemon.socketPath}`,
+        });
+      }
     }
   } else {
     checks.push({

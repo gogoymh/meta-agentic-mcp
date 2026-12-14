@@ -8,6 +8,7 @@ import {
   ProjectMcpFile,
   SubMcpConfig,
 } from './types.js';
+import { resolveDefaultIpcPath, resolveIpcPath } from '../daemon/ipc.js';
 
 export const HOME_DIR_NAME = '.meta-agentic-mcp';
 export const PROJECT_FILE_NAME = '.meta-agentic-mcp.json';
@@ -25,12 +26,15 @@ export function getDefaultHomeDir(): string {
   return home;
 }
 
-export function createDefaultConfig(homeDir = getDefaultHomeDir()): AgenticConfig {
+export function createDefaultConfig(
+  homeDir = getDefaultHomeDir(),
+  platform: NodeJS.Platform = process.platform,
+): AgenticConfig {
   return {
     version: 1,
     daemon: {
       homeDir,
-      socketPath: path.join(homeDir, 'daemon.sock'),
+      socketPath: resolveDefaultIpcPath(homeDir, platform),
       pidPath: path.join(homeDir, 'daemon.pid'),
       lockPath: path.join(homeDir, 'daemon.lock'),
       logDir: path.join(homeDir, 'logs'),
@@ -132,6 +136,7 @@ export class ConfigStore {
       daemon: {
         ...defaults.daemon,
         ...(parsed.daemon ?? {}),
+        socketPath: resolveIpcPath(parsed.daemon?.socketPath, this.homeDir),
         httpBridge: {
           ...defaults.daemon.httpBridge,
           ...(parsed.daemon?.httpBridge ?? {}),
