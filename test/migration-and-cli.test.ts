@@ -12,6 +12,7 @@ import {
   SecretStore,
 } from '../src/index.js';
 import { connectTestClient, createTempDir, getMockStdioScriptPath } from './helpers/test-utils.js';
+import { runCliAsUser } from './helpers/fixtures.js';
 
 test('Init migration (JSONC + TOML, relative/~ paths, secret extraction, custom autoUpdate:false, self-ref exclusion, conflict detection, dry-run, idempotency), uninstall --restore, doctor, export/import, out-of-band auth, and approval-gated hot-attach install', async () => {
   const userHome = createTempDir('agentic-c5-userhome-');
@@ -235,7 +236,7 @@ args = ["-y", "@different/github-mcp"]
       assert.equal(daemon.config.mcps.hot_srv, undefined);
 
       // The user approves in the CLI -> installs, healthchecks, risk-labels, and hot-attaches immediately!
-      assert.equal(await runCli(['approve', approvalId, '--home', agenticHome]), 0);
+      assert.equal(await runCliAsUser(['approve', approvalId, '--home', agenticHome]), 0);
       assert.ok(daemon.config.mcps.hot_srv);
 
       // Call the newly hot-attached MCP immediately from the SAME session without restarting!

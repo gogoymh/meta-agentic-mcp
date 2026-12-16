@@ -1,0 +1,134 @@
+import { McpToolCallResult } from '../config/types.js';
+import { isDaemonReachable, sendSingleDaemonRpc } from '../daemon/ipc-client.js';
+import { startDaemonOnce } from '../daemon/launcher.js';
+
+const START_TIMEOUT_MS = 20_000;
+
+export interface HubAddress {
+  homeDir: string;
+  socketPath: string;
+  lockPath: string;
+  entryScript: string;
+}
+
+export async function ensureDaemon(hub: HubAddress): Promise<void> {
+  const deadline = Date.now() + START_TIMEOUT_MS;
+  while (!(await isDaemonReachable(hub.socketPath))) {
+    if (Date.now() >= deadline) {
+      throw new Error('The daemon does not start. Diagnose with: meta-agentic-mcp doctor');
+    }
+    startDaemonOnce(hub.entryScript, hub.homeDir, hub.lockPath);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+/** The same request an AI client sends, so read-only mode, approvals, trust and masking apply. */
+async function callMetaTool(
+  hub: HubAddress,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<McpToolCallResult> {
+  return (await sendSingleDaemonRpc(hub.socketPath, 'tools/call', { name, arguments: args }, 0)) as McpToolCallResult;
+}
+
+const textOf = (result: McpToolCallResult) =>
+  result.content.flatMap((b) => (b.type === 'text' && b.text ? [b.text] : [])).join('\n');
+
+/** `tools`, `tools <words>`, `tools <mcp>` or `tools <mcp> <tool>`. */
+export async function runToolsCommand(hub: HubAddress, words: string[], cwd: string, json: boolean): Promise<number> {
+  await ensureDaemon(hub);
+  let args: Record<string, unknown> = { detail: 'tools' };
+  if (words.length > 0) {
+    const all = await callMetaTool(hub, 'agentic_status', { cwd, includeMemory: false });
+    const { mcps = [] } = (all.structuredContent ?? {}) as { mcps?: Array<{ name: string }> };
+    if (!mcps.some((m) => m.name === words[0])) args = { query: words.join(' ') };
+    else if (words.length === 1) args = { mcp: words[0], detail: 'tools' };
+    else if (words.length === 2) args = { mcp: words[0], tool: words[1] };
+    else args = { mcp: words[0], query: words.slice(1).join(' ') };
+  }
+  const result = await callMetaTool(hub, 'agentic_status', { ...args, cwd, includeMemory: false });
+  if (result.isError) {
+    console.error(textOf(result));
+    return 1;
+  }
+  if (json) console.log(JSON.stringify(result.structuredContent, null, 2));
+  else console.log(args.tool ? JSON.stringify(JSON.parse(textOf(result)), null, 2) : textOf(result));
+  const { matches } = (result.structuredContent ?? {}) as { matches?: unknown[] };
+  return matches?.length === 0 ? 1 : 0;
+}
+
+export interface CallCommand {
+  mcp?: string;
+  tool?: string;
+  memory?: string;
+  argsJson?: string;
+  select: string[];
+  maxChars?: string;
+  json: boolean;
+  cwd: string;
+}
+
+export async function runCallCommand(
+  hub: HubAddress,
+  cmd: CallCommand,
+  readStdin: () => Promise<string>,
+): Promise<number> {
+  if (cmd.memory ? cmd.mcp : !cmd.mcp || !cmd.tool) {
+    console.error(
+      'Usage: meta-agentic-mcp call <mcp> <tool> [--args-json \'{"k":"v"}\' | --args-json -] [--json] [--select <path>] [--max-chars <n>]\n' +
+        '       meta-agentic-mcp call --memory <name> [--args-json ...]',
+    );
+    return 1;
+  }
+  let args: unknown = {};
+  if (cmd.argsJson !== undefined) {
+    const text = cmd.argsJson === '-' ? await readStdin() : cmd.argsJson;
+    try {
+      args = text.trim() ? JSON.parse(text) : {};
+    } catch (err) {
+      console.error(`The arguments are not valid JSON: ${(err as Error).message}`);
+      return 1;
+    }
+    if (!args || typeof args !== 'object' || Array.isArray(args)) {
+      console.error('The arguments must be a JSON object.');
+      return 1;
+    }
+  }
+  const maxChars = cmd.maxChars === undefined ? 0 : Number(cmd.maxChars);
+  if (!Number.isFinite(maxChars) || maxChars < 0) {
+    console.error('--max-chars must be a number; 0 prints everything.');
+    return 1;
+  }
+  await ensureDaemon(hub);
+  let result: McpToolCallResult;
+  try {
+    result = await callMetaTool(hub, 'agentic_call', {
+      ...(cmd.memory ? { memory: cmd.memory } : { mcp: cmd.mcp, tool: cmd.tool }),
+      arguments: args,
+      ...(cmd.select.length > 0 ? { select: cmd.select } : {}),
+      maxChars,
+      cwd: cmd.cwd,
+    });
+  } catch (err) {
+    const message = (err as Error).message;
+    console.error(
+      /closed the connection/.test(message)
+        ? `${message}. The outcome is unknown: the call may have run. Check before you repeat it.`
+        : message,
+    );
+    return 1;
+  }
+  const batch = result._meta?.batch as { ok: number; failed: number; skipped: number } | undefined;
+  const incomplete = batch !== undefined && batch.failed + batch.skipped > 0;
+  const text = textOf(result);
+  if (cmd.json) console.log(JSON.stringify(result));
+  else if (!result.isError || batch) {
+    if (text) console.log(text);
+    else if (result.structuredContent !== undefined) console.log(JSON.stringify(result.structuredContent));
+    const other = result.content.filter((b) => b.type !== 'text').length;
+    if (other > 0) console.error(`${other} block(s) that are not text were left out. Use --json to get them.`);
+  }
+  if (result.isError && !batch) console.error(text || 'The call failed.');
+  if (incomplete) console.error(`${batch.ok} step(s) succeeded, ${batch.failed} failed, ${batch.skipped} skipped.`);
+  return result.isError || incomplete ? 1 : 0;
+}

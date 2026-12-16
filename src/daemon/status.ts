@@ -11,6 +11,7 @@ import { UntrustedProject } from '../config/store.js';
 import { AuditLogger } from '../logging/audit.js';
 import { SubMcpPool, toolCacheKey } from '../mcp/pool.js';
 import { MemoryStore } from '../memory/memory-store.js';
+import { describeParameters } from '../router/macros.js';
 import { rankTools } from '../router/shortlist.js';
 import type { ToolCatalogEntry } from '../router/backends.js';
 import { closestNames } from '../util/similar.js';
@@ -29,7 +30,18 @@ export interface StatusContext {
   auditLogger: AuditLogger;
   pendingApprovals: PendingApproval[];
   untrusted: UntrustedProject | null;
-  daemon: { pid: number; version: string; startedAt: string; connectedSessions: number };
+  daemon: {
+    pid: number;
+    version: string;
+    startedAt: string;
+    connectedSessions: number;
+    /** Running and installed build, only when they differ. */
+    build?: string;
+    installed?: string;
+  };
+  /** Problems of the hub itself. */
+  warnings: string[];
+  suggestion?: string;
 }
 
 type StatusDetail = 'names' | 'tools' | 'full';
@@ -175,6 +187,7 @@ export function buildStatus(
       readOnlyMode: ctx.config.security.readOnlyMode,
       routerPrimary: { type: ctx.config.router.primary.type, model: ctx.config.router.primary.model },
     },
+    ...(ctx.warnings.length > 0 ? { warnings: ctx.warnings } : {}),
     mcps: views.map((v) => describeMcp(v, detail)),
     untrustedProject: ctx.untrusted
       ? {
@@ -184,6 +197,7 @@ export function buildStatus(
         }
       : undefined,
     memory: args.includeMemory === false ? undefined : summarizeMemory(ctx, args.includeMemory === true),
+    ...(ctx.suggestion && args.includeMemory !== false && !filterMcp ? { suggestion: ctx.suggestion } : {}),
     pendingApprovals: ctx.pendingApprovals.slice(0, 20).map(summarizeApproval),
     recentLogs:
       args.includeLogs === true
@@ -215,7 +229,12 @@ function fitBudget(views: McpView[], payload: StatusPayload, result: McpToolCall
     if (JSON.stringify(smaller).length <= DEFAULT_STATUS_BUDGET_CHARS) return smaller;
   }
   const counts = `MCP ${views.length}개, 도구 ${views.reduce((n, v) => n + usableTools(v).length, 0)}개. query, mcp로 좁혀 보세요.`;
-  return reply(counts, { daemon: payload.daemon, mcpCount: views.length, note: counts });
+  return reply([...(payload.warnings ?? []), counts].join('\n'), {
+    daemon: payload.daemon,
+    warnings: payload.warnings,
+    mcpCount: views.length,
+    note: counts,
+  });
 }
 
 function describeMcp(v: McpView, detail: StatusDetail) {
@@ -233,6 +252,7 @@ function describeMcp(v: McpView, detail: StatusDetail) {
     ...(v.mcp.currentVersion ? { version: v.mcp.currentVersion } : {}),
     ...(v.meta?.features?.length ? { offers: v.meta.features } : {}),
     ...(quarantined.length > 0 ? { quarantined } : {}),
+    ...(v.meta?.droppedTools ? { malformedTools: v.meta.droppedTools } : {}),
     ...(v.meta?.lastChange?.newHighRisk.length
       ? { newHighRiskTools: v.meta.lastChange.newHighRisk.slice(0, 10) }
       : {}),
@@ -267,10 +287,12 @@ function describeMcp(v: McpView, detail: StatusDetail) {
 
 type StatusPayload = {
   daemon: StatusContext['daemon'] & { readOnlyMode: boolean; routerPrimary: { type: string; model?: string } };
+  warnings?: string[];
   mcps: Array<ReturnType<typeof describeMcp>>;
   untrustedProject?: { file: string; mcps: string[]; command: string };
   memory?: ReturnType<typeof summarizeMemory>;
   pendingApprovals: Array<ReturnType<typeof summarizeApproval>>;
+  suggestion?: string;
   recentLogs?: unknown;
 };
 
@@ -305,11 +327,19 @@ function summarizeMemory(ctx: StatusContext, full: boolean) {
       .map(({ key, count, avgDurationMs }) => ({ key, count, ...(full ? { avgDurationMs } : {}) })),
     shortcuts: m.shortcuts
       .slice(0, full ? 50 : 5)
-      .map(({ name, mcpName, toolName, description }) => ({
-        name,
-        target: `${mcpName}.${toolName}`,
-        ...(full ? { mcpName, toolName, description } : {}),
-      })),
+      .map(({ name, mcpName, toolName, description, macro }) =>
+        macro
+          ? {
+              name,
+              target: `macro of ${macro.calls.length} steps (${describeParameters(macro)})`,
+              ...(full ? { description } : {}),
+            }
+          : {
+              name,
+              target: `${mcpName}.${toolName}`,
+              ...(full ? { mcpName, toolName, description } : {}),
+            },
+      ),
   };
 }
 
@@ -327,6 +357,8 @@ function renderStatus(
   const d = payload.daemon;
   const lines = [
     `meta-agentic-mcp ${d.version} · sessions ${d.connectedSessions} · router ${d.routerPrimary.type}${d.readOnlyMode ? ' · READ-ONLY' : ''}`,
+    ...(d.installed ? [`running build ${d.build}, installed ${d.installed}: it takes over when the hub is idle`] : []),
+    ...(payload.warnings ?? []).map((w) => `WARNING: ${w}`),
   ];
   for (const v of views) {
     const tools = usableTools(v);
@@ -334,7 +366,8 @@ function renderStatus(
     lines.push(
       `\n${v.mcp.name}${v.mcp.alias ? ` (${v.mcp.alias})` : ''} [${v.mcp.enabled ? v.state : 'disabled'}] ${tools.length} tools` +
         (v.toolsSource === 'none' ? ' (not listed yet)' : '') +
-        (v.meta?.features?.length ? ` + ${v.meta.features.join(', ')}` : ''),
+        (v.meta?.features?.length ? ` + ${v.meta.features.join(', ')}` : '') +
+        (v.meta?.droppedTools ? ` (${v.meta.droppedTools} malformed definitions ignored)` : ''),
     );
     if (detail === 'names') {
       let left = maxNamesPerMcp;
@@ -364,6 +397,7 @@ function renderStatus(
       lines.push(`shortcuts: ${m.shortcuts.map((s) => `${s.name} → ${s.target}`).join(', ')}`);
     }
   }
+  if (payload.suggestion) lines.push(`\n${payload.suggestion}`);
   if (payload.pendingApprovals.length > 0) {
     lines.push('\nwaiting for the user:');
     for (const a of payload.pendingApprovals) {

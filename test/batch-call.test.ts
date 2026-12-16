@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { McpToolCallResult, runCli } from '../src/index.js';
-import { captureCli, createFixtureMcp, POISON, SIMPLE_TOOLS, startHarness, textOf } from './helpers/fixtures.js';
+import { McpToolCallResult } from '../src/index.js';
+import { captureCli, createFixtureMcp, POISON, SIMPLE_TOOLS, runCliAsUser, startHarness, textOf } from './helpers/fixtures.js';
 
 interface Step {
   id: string;
@@ -145,7 +145,7 @@ test('C1: every step passes the gates of a single call', async () => {
 
     // The approval covers one step with these arguments
     const id = h.daemon.approvalManager.list('pending').find((a) => a.kind === 'destructive')!.id;
-    assert.equal((await captureCli(runCli, ['approve', id, '--home', h.homeDir])).code, 0);
+    assert.equal((await captureCli(runCliAsUser, ['approve', id, '--home', h.homeDir])).code, 0);
     const twice = await h.call('agentic_call', {
       calls: [1, 2].map(() => ({ mcp: 'm', tool: 'delete_item', arguments: { id: '1' } })),
     });

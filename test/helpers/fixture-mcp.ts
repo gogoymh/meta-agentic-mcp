@@ -39,7 +39,16 @@ function page(items: Array<Record<string, unknown>> = [], cursor?: string) {
   };
 }
 
-async function callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+const bigList = (n: number) => ({
+  items: Array.from({ length: n }, (_, i) => ({ id: i, name: `item ${i}`, body: 'x'.repeat(150) })),
+  next: 'cursor-1',
+});
+
+async function callTool(
+  name: string,
+  args: Record<string, unknown>,
+  progressToken?: unknown,
+): Promise<Record<string, unknown>> {
   const text = (t: string, extra = {}) => ({ content: [{ type: 'text', text: t }], ...extra });
   switch (name) {
     case 'sleep':
@@ -47,8 +56,34 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<Re
       return text('slept');
     case 'make_json':
       return text(JSON.stringify({ items: [{ id: 'id-1' }, { id: 'id-2' }] }));
+    case 'echo_structured':
+      return { content: [], structuredContent: args };
     case 'make_structured':
       return text('see structured', { structuredContent: { user: { id: 42 } } });
+    case 'big':
+      return text(JSON.stringify(bigList(Number(args.n ?? 5_000))));
+    case 'big_structured':
+      return { content: [{ type: 'text', text: 'list follows' }], structuredContent: bigList(Number(args.n ?? 5_000)) };
+    case 'big_text':
+      return text(Array.from({ length: Number(args.n ?? 5_000) }, (_, i) => `line ${i} lorem ipsum`).join('\n'));
+    case 'picture':
+      return { content: [{ type: 'image', data: 'A'.repeat(100_000), mimeType: 'image/png' }] };
+    case 'progress': {
+      // `steps` reports, `every` ms apart; `values` overrides what is reported.
+      const steps = Number(args.steps ?? 8);
+      for (let i = 1; i <= steps; i++) {
+        await sleep(Number(args.every ?? 250));
+        const progress = (args.values as number[] | undefined)?.[i - 1] ?? i;
+        if (progressToken !== undefined) {
+          send({ method: 'notifications/progress', params: { progressToken, progress, total: steps, message: `step ${i}` } });
+        }
+      }
+      return text('finished');
+    }
+    case 'malformed':
+      return { content: [null, { type: 'text', text: 'good part' }, 7, { type: 'text' }] };
+    case 'malformed_error':
+      return { content: [null], isError: true };
     case 'fail':
       return text(String(args.message ?? 'disk is full'), { isError: true });
     case 'leak':
@@ -65,7 +100,10 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<Re
   }
 }
 
-readline.createInterface({ input: process.stdin }).on('line', (line) => {
+const input = readline.createInterface({ input: process.stdin });
+// The hub went away, perhaps killed: do not outlive it, not even in the middle of a call.
+input.on('close', () => process.exit(0));
+input.on('line', (line) => {
   void (async () => {
     const msg = JSON.parse(line) as {
       id?: number | string;
@@ -114,7 +152,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     } else if (method === 'tools/call') {
       const name = String(params.name);
       const args = (params.arguments ?? {}) as Record<string, unknown>;
-      const tool = (s.tools ?? []).find((t) => t.name === name);
+      const tool = (s.tools ?? []).find((t) => t?.name === name);
       if (!tool) {
         send({ id, error: { code: -32602, message: `Unknown tool: ${name}` } });
         return;
@@ -127,7 +165,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         return;
       }
       log(`start ${name} ${JSON.stringify(args)}`);
-      const result = await callTool(name, args);
+      const result = await callTool(name, args, (params._meta as { progressToken?: unknown } | undefined)?.progressToken);
       log(`end ${name}`);
       send({ id, result });
     } else send({ id, error: { code: -32601, message: `Method not found: ${method}` } });

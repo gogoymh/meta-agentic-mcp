@@ -60,6 +60,8 @@ export interface SubMcpConfig {
   sessionMode: SessionMode;
   idleTimeoutMs?: number;
   callTimeoutMs?: number;
+  /** Upper limit for one call that keeps reporting progress. */
+  maxCallDurationMs?: number;
   preserveRawOutput?: boolean;
   toolRiskOverrides?: Record<string, RiskLevel>;
   // metadata
@@ -96,6 +98,11 @@ export interface SecurityConfig {
   requireApprovalForDestructive: boolean;
   /** 'user': only the person approves (elicitation or CLI). 'chat': the agent may relay it. Never settable from chat. */
   approvalChannel: 'user' | 'chat';
+  /**
+   * For CI only: `approve` and `trust` also work without an interactive terminal.
+   * Only a hand edit of config.json sets it; chat, the CLI and `import` never do.
+   */
+  allowNonInteractiveApproval: boolean;
   approvalTtlMinutes: number;
   maskSecretsInLogs: boolean;
   logRetentionDays: number;
@@ -118,6 +125,16 @@ export interface HttpBridgeConfig {
   tokenPath?: string;
 }
 
+/** Replacing the running daemon with a newly installed build. */
+export interface HandoffConfig {
+  enabled: boolean;
+  checkIntervalMs: number;
+  /** The installed files must stay unchanged this long, so a running `npm install` is never acted on. */
+  settleMs: number;
+  /** Sub-MCPs must have been unused this long, because the handoff stops them. */
+  idleMs: number;
+}
+
 export interface DaemonConfig {
   homeDir: string;
   socketPath: string;
@@ -129,6 +146,11 @@ export interface DaemonConfig {
   updateCheckIntervalHours: number;
   defaultIdleTimeoutMs: number;
   defaultCallTimeoutMs: number;
+  /** Progress reports restart a call's timeout, but never past this limit. */
+  maxCallDurationMs: number;
+  /** How long a stopping daemon waits for running calls. */
+  drainTimeoutMs: number;
+  handoff: HandoffConfig;
   capturedPath?: string;
   httpBridge: HttpBridgeConfig;
 }
@@ -138,6 +160,14 @@ export interface DiscoveryConfig {
   registryUrl: string;
 }
 
+export interface ResultsConfig {
+  /** Text plus structuredContent of one reply; 0 = no limit. */
+  maxChars: number;
+  /** How long and how much of the full results is kept for reading in parts. */
+  keepHours: number;
+  maxStoreMb: number;
+}
+
 export interface AgenticConfig {
   version: number;
   daemon: DaemonConfig;
@@ -145,6 +175,7 @@ export interface AgenticConfig {
   security: SecurityConfig;
   memory: MemoryConfig;
   discovery: DiscoveryConfig;
+  results: ResultsConfig;
   mcps: Record<string, SubMcpConfig>;
 }
 
@@ -202,6 +233,8 @@ export interface CachedToolMetadata {
   /** Fingerprints of flagged definitions the user approved. */
   acceptedFingerprints?: string[];
   lastChange?: SchemaChangeSummary;
+  /** Entries of the last tools/list reply that were no usable tool definitions. */
+  droppedTools?: number;
 }
 
 export interface McpContentBlock {
@@ -305,12 +338,23 @@ export interface RouteMemoryEntry {
   lastUsedAt: string;
 }
 
+/** A saved list of batch steps. Arguments may hold `$param` and `$template` placeholders. */
+export interface MacroDefinition {
+  calls: Array<Record<string, unknown>>;
+  mode?: 'parallel' | 'sequential';
+  concurrency?: number;
+  stopOnError?: boolean;
+  parameters: Record<string, { description?: string; default?: unknown }>;
+}
+
 export interface FeatureShortcutMemory {
   name: string;
   mcpName: string;
   toolName: string;
   arguments: Record<string, unknown>;
   triggers: string[];
+  /** Set for macros; mcpName and toolName are then empty. */
+  macro?: MacroDefinition;
   description?: string;
   cwd?: string;
   hits: number;

@@ -2,20 +2,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ConfigStore, getDefaultHomeDir, normalizeSubMcpConfig } from '../config/store.js';
 import { SecretStore } from '../config/secrets.js';
-import { OAuthConfig, SubMcpConfig } from '../config/types.js';
+import { DaemonConfig, OAuthConfig, SubMcpConfig } from '../config/types.js';
 import { AuditLogger } from '../logging/audit.js';
 import { MemoryStore } from '../memory/memory-store.js';
 import { OAuthClient } from '../mcp/oauth.js';
-import { AgenticDaemon, isProcessAlive } from '../daemon/daemon.js';
-import { sendSingleDaemonRpc, StdioBridge } from '../daemon/bridge.js';
+import { StdioBridge } from '../daemon/bridge.js';
+import { readLockRecord } from '../daemon/instance-lock.js';
+import { getDaemonHealth, sendSingleDaemonRpc } from '../daemon/ipc-client.js';
+import { spawnDaemon } from '../daemon/launcher.js';
+import { checkBuild, checkInstalledBuild, DaemonRunner, waitForDaemon } from '../daemon/runner.js';
 import { canProbeIpcPath } from '../daemon/ipc.js';
 import { ClientMigrator } from '../migration/migrator.js';
-import { collectSecretRefs, describeLaunch, displaySafe } from '../util/display.js';
+import { collectSecretRefs, describeLaunch, displaySafe, shellQuote } from '../util/display.js';
+import { describeBuild, readBuildInfo } from '../util/build-info.js';
+import { isProcessAlive } from '../util/file-lock.js';
 import { formatDoctorReport, runDoctor } from './doctor.js';
+import { HubAddress, runCallCommand, runToolsCommand } from './tools.js';
 
 const CLI_ENTRY_PATH = fileURLToPath(import.meta.url);
 /** An approved install downloads and starts the MCP before it answers. */
@@ -23,6 +29,8 @@ const APPROVE_TIMEOUT_MS = 5 * 60 * 1000;
 
 export interface RunCliOptions {
   onOAuthUrl?: (url: string) => void | Promise<void>;
+  /** Replaces the question on the terminal, for tests. */
+  confirm?: (question: string) => Promise<boolean>;
 }
 
 export async function runCli(argv: string[], options?: RunCliOptions): Promise<number> {
@@ -42,6 +50,26 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
     } catch {
       // daemon not running
     }
+  };
+
+  const hub = (): HubAddress => {
+    const { socketPath, lockPath } = configStore.load().daemon;
+    return { homeDir, socketPath, lockPath, entryScript: CLI_ENTRY_PATH };
+  };
+
+  /**
+   * A decision only the user may make. Coding agents have shells without a terminal, so there the
+   * command is refused, also with --yes. Returns false after saying why.
+   */
+  const confirm = async (question: string, command: string): Promise<boolean> => {
+    if (options?.confirm) return options.confirm(question);
+    if (process.stdin.isTTY && process.stdout.isTTY) return flags.yes || askOnTerminal(question);
+    if (configStore.load().security.allowNonInteractiveApproval) return true;
+    console.error(
+      `Refused: this decision belongs to the user and needs an interactive terminal (--yes does not replace it).\n` +
+        `The user has to run this in a terminal of their own: ${command}`,
+    );
+    return false;
   };
 
   switch (cmd) {
@@ -64,50 +92,33 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
 
     case 'daemon': {
       const sub = flags.positional[1] ?? 'status';
+      if (sub === 'check') {
+        const result = await checkBuild(homeDir);
+        console.log(JSON.stringify(result));
+        return result.ok ? 0 : 1;
+      }
       const cfg = configStore.load();
       if (sub === 'run') {
-        const daemon = new AgenticDaemon({ homeDir });
-        await daemon.start();
-        await new Promise<void>((resolve) => {
-          const shutdown = async () => {
-            await daemon.stop();
-            resolve();
-          };
-          process.once('SIGINT', () => void shutdown());
-          process.once('SIGTERM', () => void shutdown());
-        });
+        await new DaemonRunner(homeDir, CLI_ENTRY_PATH).run();
         return 0;
       }
       if (sub === 'start') {
-        const child = spawn(process.execPath, [CLI_ENTRY_PATH, 'daemon', 'run', '--home', homeDir], {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true,
-          env: { ...process.env, META_AGENTIC_MCP_HOME: homeDir },
-        });
-        child.unref();
+        const running = await getDaemonHealth(cfg.daemon.socketPath);
+        if (running) {
+          console.log(`meta-agentic-mcp daemon is already running (pid=${running.pid})`);
+          return 0;
+        }
+        const child = spawnDaemon(CLI_ENTRY_PATH, homeDir);
         console.log(`Started meta-agentic-mcp daemon (pid=${child.pid})`);
         return 0;
       }
       if (sub === 'stop') {
-        if (canProbeIpcPath(cfg.daemon.socketPath)) {
-          try {
-            await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/shutdown');
-            console.log('Daemon stopped cleanly.');
-            return 0;
-          } catch {
-            // fallback to pid kill
-          }
+        const outcome = await stopDaemon(cfg.daemon);
+        if (outcome === 'still-running') {
+          console.error('The daemon is still finishing running calls. Check again with: meta-agentic-mcp daemon status');
+          return 1;
         }
-        if (fs.existsSync(cfg.daemon.pidPath)) {
-          const pid = Number(fs.readFileSync(cfg.daemon.pidPath, 'utf8').trim());
-          if (pid && isProcessAlive(pid)) {
-            process.kill(pid, 'SIGTERM');
-            console.log(`Stopped daemon pid=${pid}`);
-            return 0;
-          }
-        }
-        console.log('Daemon is not running.');
+        console.log(outcome === 'stopped' ? 'Daemon stopped cleanly.' : 'Daemon is not running.');
         return 0;
       }
       if (sub === 'status') {
@@ -137,6 +148,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         projectCwd: flags.cwd ?? process.cwd(),
       });
       const result = migrator.migrate({ dryRun: flags.dryRun });
+      if (!flags.dryRun) await notifyDaemonReload();
       console.log(JSON.stringify(result, null, 2));
       return 0;
     }
@@ -183,7 +195,6 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         );
         return 1;
       }
-      const cfg = configStore.load();
       const authType: SubMcpConfig['authType'] =
         flags.auth === 'oauth' || flags.oauth
           ? 'oauth'
@@ -217,15 +228,10 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         authType,
         oauth: oauthConfig,
       });
-      cfg.mcps[name] = mcp;
-      configStore.save(cfg);
-      if (canProbeIpcPath(cfg.daemon.socketPath)) {
-        try {
-          await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/manage', { action: 'reload' });
-        } catch {
-          // daemon not running
-        }
-      }
+      configStore.update((config) => {
+        config.mcps[name] = mcp;
+      });
+      await notifyDaemonReload();
       console.log(`Added MCP "${name}"`);
       return 0;
     }
@@ -236,18 +242,19 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         console.error('Usage: meta-agentic-mcp remove <name>');
         return 1;
       }
-      const cfg = configStore.load();
-      delete cfg.mcps[name];
-      configStore.save(cfg);
-      if (canProbeIpcPath(cfg.daemon.socketPath)) {
-        try {
-          await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/manage', {
-            action: 'remove',
-            mcp: name,
-          });
-        } catch {
-          // ignore
-        }
+      const { socketPath } = configStore.load().daemon;
+      let removedByDaemon = false;
+      if (await getDaemonHealth(socketPath)) {
+        // The daemon also stops the process and forgets what it knew about it.
+        const res = (await sendSingleDaemonRpc(socketPath, 'daemon/manage', { action: 'remove', mcp: name })) as {
+          isError?: boolean;
+        };
+        removedByDaemon = !res.isError;
+      }
+      if (!removedByDaemon) {
+        configStore.update((config) => {
+          delete config.mcps[name];
+        });
       }
       console.log(`Removed MCP "${name}"`);
       return 0;
@@ -260,13 +267,14 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         console.error('Usage: meta-agentic-mcp pin <name> <version>');
         return 1;
       }
-      const cfg = configStore.load();
-      if (!cfg.mcps[name]) {
+      if (!configStore.load().mcps[name]) {
         console.error(`Unknown MCP: ${name}`);
         return 1;
       }
-      cfg.mcps[name].pinnedVersion = version;
-      configStore.save(cfg);
+      configStore.update((config) => {
+        if (config.mcps[name]) config.mcps[name].pinnedVersion = version;
+      });
+      await notifyDaemonReload();
       console.log(`Pinned "${name}" to ${version}`);
       return 0;
     }
@@ -328,17 +336,11 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         });
 
         if (cfg.mcps[mcpName] && cfg.mcps[mcpName].authType !== 'oauth') {
-          cfg.mcps[mcpName].authType = 'oauth';
-          configStore.save(cfg);
+          configStore.update((config) => {
+            if (config.mcps[mcpName]) config.mcps[mcpName].authType = 'oauth';
+          });
         }
-
-        if (fs.existsSync(cfg.daemon.socketPath)) {
-          try {
-            await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/manage', { action: 'reload' });
-          } catch {
-            // daemon not running
-          }
-        }
+        await notifyDaemonReload();
 
         const expiryNote = state.expiresAt ? `, expires ${new Date(state.expiresAt).toISOString()}` : '';
         const refreshNote = state.refreshToken ? ', refresh token stored' : '';
@@ -395,7 +397,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         `\nSecrets they would receive: ${secretNames.size > 0 ? [...secretNames].join(', ') : 'none'}\nAny later edit of the file revokes this trust.`,
       );
       if (flags.dryRun) return 0;
-      if (!(await confirm('Trust this file?', flags.yes))) {
+      if (!(await confirm('Trust this file?', `meta-agentic-mcp trust ${shellQuote(project.filePath)}`))) {
         console.log('Not trusted.');
         return 1;
       }
@@ -440,7 +442,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         return 1;
       }
       show(item);
-      if (cmd === 'approve' && !(await confirm('Approve?', flags.yes))) {
+      if (cmd === 'approve' && !(await confirm('Approve?', `meta-agentic-mcp approve ${item.id}`))) {
         console.log('Still pending.');
         return 1;
       }
@@ -454,8 +456,44 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
       return res.isError ? 1 : 0;
     }
 
+    case 'tools':
+      return runToolsCommand(hub(), flags.positional.slice(1), path.resolve(flags.cwd ?? process.cwd()), flags.json);
+
+    case 'call':
+      return runCallCommand(
+        hub(),
+        {
+          mcp: flags.positional[1],
+          tool: flags.positional[2],
+          memory: flags.memory,
+          argsJson: flags.argsJson,
+          select: flags.select,
+          maxChars: flags.maxChars,
+          json: flags.json,
+          cwd: path.resolve(flags.cwd ?? process.cwd()),
+        },
+        readStdin,
+      );
+
+    case 'config': {
+      if (flags.positional[1] !== 'restore') {
+        console.error('Usage: meta-agentic-mcp config restore');
+        return 1;
+      }
+      const problem = configStore.restore();
+      await notifyDaemonReload();
+      console.log(
+        (problem.source === 'last-good'
+          ? `Restored config.json from the last good copy (${problem.lastGoodAt}).`
+          : 'There was no good copy, so config.json now holds the strictest defaults. Run `meta-agentic-mcp init` or `add` to register sub-MCPs.') +
+          (problem.brokenCopy ? `\nThe unreadable file is kept as ${problem.brokenCopy}` : ''),
+      );
+      return 0;
+    }
+
     case 'doctor': {
-      const report = runDoctor(homeDir, flags.cwd ?? process.cwd());
+      const live = (await getDaemonHealth(configStore.load().daemon.socketPath)) ?? null;
+      const report = runDoctor(homeDir, flags.cwd ?? process.cwd(), live);
       if (flags.json) {
         console.log(JSON.stringify(report, null, 2));
       } else {
@@ -589,48 +627,39 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
       }
       const payload = JSON.parse(fs.readFileSync(inPath, 'utf8')) as Record<string, unknown>;
       configStore.importPortable(payload);
+      await notifyDaemonReload();
       console.log(`Imported portable config from ${inPath}`);
       return 0;
     }
 
     case 'self-update': {
-      const cfg = configStore.load();
-      const oldPid = fs.existsSync(cfg.daemon.pidPath)
-        ? Number(fs.readFileSync(cfg.daemon.pidPath, 'utf8').trim())
-        : 0;
-      if (canProbeIpcPath(cfg.daemon.socketPath)) {
-        try {
-          await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/shutdown');
-        } catch {
-          // ignore
-        }
+      const { daemon } = configStore.load();
+      // The running daemon is worth more than a build that does not work.
+      const check = await checkInstalledBuild(CLI_ENTRY_PATH, homeDir);
+      if (!check.ok) {
+        console.error(`The installed build does not start, so the daemon was left alone: ${check.error}`);
+        return 1;
       }
-      if (oldPid && oldPid !== process.pid) {
-        const deadline = Date.now() + 2_000;
-        while (Date.now() < deadline && isProcessAlive(oldPid)) {
-          await new Promise((r) => setTimeout(r, 50));
-        }
+      const oldPid = (await getDaemonHealth(daemon.socketPath))?.pid ?? 0;
+      if ((await stopDaemon(daemon)) === 'still-running') {
+        console.error('The daemon is still finishing running calls. Try again when they are done.');
+        return 1;
       }
-      const child = spawn(process.execPath, [CLI_ENTRY_PATH, 'daemon', 'run', '--home', homeDir], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-        env: { ...process.env, META_AGENTIC_MCP_HOME: homeDir },
-      });
-      child.unref();
-      console.log(`Self-updated daemon restarted (pid=${child.pid}); active bridges will reconnect transparently.`);
+      spawnDaemon(CLI_ENTRY_PATH, homeDir);
+      const started = await waitForDaemon(daemon.socketPath, oldPid);
+      if (!started) {
+        console.error('The new daemon does not answer. Diagnose with: meta-agentic-mcp doctor');
+        return 1;
+      }
+      const build = readBuildInfo();
+      console.log(
+        `Self-updated daemon restarted (pid=${started.pid}${build ? `, build ${describeBuild(build)}` : ''}). Running calls were finished first; open sessions reconnect by themselves.`,
+      );
       return 0;
     }
 
     case 'uninstall': {
-      const cfg = configStore.load();
-      if (canProbeIpcPath(cfg.daemon.socketPath)) {
-        try {
-          await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/shutdown');
-        } catch {
-          // ignore
-        }
-      }
+      await stopDaemon(configStore.load().daemon);
       if (flags.restore) {
         const migrator = new ClientMigrator(configStore, secretStore, {
           userHome: flags.userHome,
@@ -650,13 +679,48 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
   }
 }
 
-/** Asks on a terminal. Without one the command itself is the decision, so scripts and CI keep working. */
-async function confirm(question: string, yes: boolean): Promise<boolean> {
-  if (yes || !process.stdin.isTTY || !process.stdout.isTTY) return true;
+/** Lets the daemon finish its running calls and waits until it has gone. */
+async function stopDaemon(cfg: DaemonConfig): Promise<'stopped' | 'not-running' | 'still-running'> {
+  const running = await getDaemonHealth(cfg.socketPath);
+  let pid = running?.pid ?? 0;
+  if (running) {
+    await sendSingleDaemonRpc(cfg.socketPath, 'daemon/shutdown').catch(() => {}); // it may be closing already
+  } else {
+    pid = readLockRecord(cfg.lockPath)?.pid ?? 0;
+    if (!pid || !isOurDaemon(pid)) return 'not-running';
+    process.kill(pid, 'SIGTERM');
+  }
+  const deadline = Date.now() + cfg.drainTimeoutMs + 10_000;
+  while (readLockRecord(cfg.lockPath)?.pid === pid && isProcessAlive(pid)) {
+    if (Date.now() >= deadline) return 'still-running';
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return 'stopped';
+}
+
+/** A pid from a file may belong to another program by now; only signal a process that is a daemon. */
+function isOurDaemon(pid: number): boolean {
+  if (pid === process.pid || !isProcessAlive(pid) || process.platform === 'win32') return false;
+  try {
+    const command = execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
+    return /\bdaemon run\b/.test(command) && command.includes('main.js');
+  } catch {
+    return false;
+  }
+}
+
+async function askOnTerminal(question: string): Promise<boolean> {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   const answer = await new Promise<string>((resolve) => rl.question(`${question} [y/N] `, resolve));
   rl.close();
   return /^y(es)?$/i.test(answer.trim());
+}
+
+async function readStdin(): Promise<string> {
+  let text = '';
+  process.stdin.setEncoding('utf8');
+  for await (const chunk of process.stdin) text += chunk as string;
+  return text;
 }
 
 interface ParsedFlags {
@@ -693,6 +757,9 @@ interface ParsedFlags {
   issuer?: string;
   resource?: string;
   timeout?: string;
+  memory?: string;
+  select: string[];
+  maxChars?: string;
 }
 
 function parseFlags(argv: string[]): ParsedFlags {
@@ -707,6 +774,7 @@ function parseFlags(argv: string[]): ParsedFlags {
     all: false,
     oauth: false,
     noOpen: false,
+    select: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -741,6 +809,9 @@ function parseFlags(argv: string[]): ParsedFlags {
     else if (a === '--callback-port') out.callbackPort = argv[++i];
     else if (a === '--issuer') out.issuer = argv[++i];
     else if (a === '--resource') out.resource = argv[++i];
+    else if (a === '--memory') out.memory = argv[++i];
+    else if (a === '--select') out.select.push(argv[++i]);
+    else if (a === '--max-chars') out.maxChars = argv[++i];
     else if (a === '--timeout') out.timeout = argv[++i];
     else if (!a.startsWith('--')) out.positional.push(a);
   }
@@ -760,10 +831,12 @@ if (isDirectExecution()) {
   runCli(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code;
+      // These keep sockets and stdin open; everything else ends by itself once its output is written.
+      if (['serve', 'daemon', undefined].includes(parseFlags(process.argv.slice(2)).positional[0])) process.exit();
     },
     (err) => {
       console.error(err instanceof Error ? err.message : String(err));
-      process.exitCode = 1;
+      process.exit(1);
     },
   );
 }

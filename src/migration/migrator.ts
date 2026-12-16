@@ -508,8 +508,10 @@ export class ClientMigrator {
     }
 
     if (!dryRun) {
-      config.daemon.capturedPath = process.env.PATH;
-      this.configStore.save(config);
+      this.configStore.update((current) => {
+        for (const name of seenInRun.keys()) current.mcps[name] = config.mcps[name];
+        current.daemon.capturedPath = process.env.PATH;
+      });
       this.saveManifest(manifest);
     }
 

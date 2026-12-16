@@ -6,6 +6,7 @@ import {
   createDefaultConfig,
   McpToolCallResult,
   normalizeSubMcpConfig,
+  runCli,
   SubMcpConfig,
 } from '../../src/index.js';
 import type { DaemonOptions } from '../../src/daemon/daemon.js';
@@ -22,6 +23,13 @@ export const SIMPLE_TOOLS: FixtureSpec['tools'] = [
     inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'Item id' } }, required: ['id'] },
   },
 ];
+
+export const tool = (name: string, extra: Record<string, unknown> = {}) => ({
+  name,
+  description: 'Read something',
+  inputSchema: { type: 'object', properties: {} },
+  ...extra,
+});
 
 export interface Fixture {
   config: Partial<SubMcpConfig>;
@@ -116,3 +124,6 @@ export async function captureCli(
     console.error = error;
   }
 }
+
+/** The CLI as the user runs it: someone at the terminal answers yes. */
+export const runCliAsUser = (argv: string[]): Promise<number> => runCli(argv, { confirm: async () => true });

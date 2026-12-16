@@ -114,6 +114,12 @@ export class ApprovalManager {
     return item;
   }
 
+  /** True while the user still has something to decide or an approved call has not run yet. */
+  public hasOpenDecisions(): boolean {
+    // Quarantine requests are opened again whenever the status is read, so a restart loses nothing.
+    return this.list().some((i) => ['pending', 'approved'].includes(i.status) && i.details.quarantine !== true && !(i.status === 'approved' && i.kind !== 'destructive'));
+  }
+
   private prune(): void {
     const now = Date.now();
     for (const [id, item] of this.items) {

@@ -18,6 +18,8 @@ export class AuditLogger {
   private readonly maxLogSizeBytes: number;
   private readonly retentionDays: number;
   private readonly maskSecrets: boolean;
+  private closed = false;
+  private failure: { since: string; count: number; error: string } | undefined;
 
   constructor(options: AuditLoggerOptions) {
     this.logDir = options.logDir;
@@ -26,10 +28,34 @@ export class AuditLogger {
     this.maxLogSizeBytes = options.maxLogSizeBytes ?? 10 * 1024 * 1024;
     this.retentionDays = options.retentionDays ?? 14;
     this.maskSecrets = options.maskSecrets ?? true;
-    fs.mkdirSync(this.logDir, { recursive: true, mode: 0o700 });
   }
 
+  /** Writes nothing more, so a directory that was deleted does not come back. */
+  public close(): void {
+    this.closed = true;
+  }
+
+  /** Set while entries are being lost, so status and doctor can say so. */
+  public getFailure(): { since: string; count: number; error: string } | undefined {
+    return this.failure;
+  }
+
+  /** Never throws: what is being logged has already happened and must be reported as it did. */
   public log(entry: Omit<AuditLogEntry, 'timestamp'> & { timestamp?: string }): void {
+    if (this.closed) return;
+    try {
+      this.append(entry);
+      this.failure = undefined;
+    } catch (err) {
+      this.failure = {
+        since: this.failure?.since ?? new Date().toISOString(),
+        count: (this.failure?.count ?? 0) + 1,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private append(entry: Omit<AuditLogEntry, 'timestamp'> & { timestamp?: string }): void {
     const fullEntry: AuditLogEntry = {
       timestamp: entry.timestamp ?? new Date().toISOString(),
       ...entry,
@@ -73,11 +99,13 @@ export class AuditLogger {
     event?: AuditLogEntry['event'];
     limit?: number;
   }): AuditLogEntry[] {
-    if (!fs.existsSync(this.logFile)) return [];
-    const lines = fs
-      .readFileSync(this.logFile, 'utf8')
-      .split(/\r?\n/)
-      .filter((l) => l.trim().length > 0);
+    let content: string;
+    try {
+      content = fs.readFileSync(this.logFile, 'utf8');
+    } catch {
+      return [];
+    }
+    const lines = content.split(/\r?\n/).filter((l) => l.trim().length > 0);
     const entries: AuditLogEntry[] = [];
     for (const line of lines) {
       try {
@@ -91,5 +119,30 @@ export class AuditLogger {
     }
     const limit = filter?.limit ?? 50;
     return entries.slice(-limit);
+  }
+
+  /** The newest entries without reading the whole file. */
+  public tail(maxBytes: number): AuditLogEntry[] {
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(this.logFile, 'r');
+      const { size } = fs.fstatSync(fd);
+      const length = Math.min(size, maxBytes);
+      const buffer = Buffer.alloc(length);
+      fs.readSync(fd, buffer, 0, length, size - length);
+      const lines = buffer.toString('utf8').split('\n');
+      if (length < size) lines.shift(); // cut in the middle
+      return lines.flatMap((line) => {
+        try {
+          return [JSON.parse(line) as AuditLogEntry];
+        } catch {
+          return [];
+        }
+      });
+    } catch {
+      return [];
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
   }
 }

@@ -18,31 +18,49 @@ import {
 import { atomicWriteFile, ConfigStore, normalizeSubMcpConfig } from '../config/store.js';
 import { SecretStore } from '../config/secrets.js';
 import { AuditLogger } from '../logging/audit.js';
+import type { ProgressUpdate } from '../mcp/client-interface.js';
 import { FeatureItem, featureItemKey, SubMcpPool, toolCacheKey } from '../mcp/pool.js';
 import { MemoryStore } from '../memory/memory-store.js';
 import { AutoUpdater, VersionResolver } from '../updater/updater.js';
 import { InternalRouter, RequestApproval } from '../router/router.js';
-import { MAX_BATCH_STEPS, parseArguments, parseBatch, runBatch } from '../router/batch.js';
+import { BatchStep, MAX_BATCH_STEPS, parseArguments, parseBatch, runBatch } from '../router/batch.js';
+import { buildMacro, describeParameters, expandMacro, findRepeatedSequence } from '../router/macros.js';
+import { fitReply, parseMaxChars, parseSelect, readKept, ResultStore, selectReply } from '../router/results.js';
 import { rankTools } from '../router/shortlist.js';
 import { localNameFor, RegistryClient } from '../discovery/registry.js';
 import { ApprovalManager, detectInlineSecretsInManageArgs, fingerprintCall } from '../security/approval.js';
 import { wrapUntrustedData } from '../security/prompt-guard.js';
+import { BuildInfo, describeBuild, installedBuild, packageVersion, runningBuild } from '../util/build-info.js';
 import { describeLaunch, displaySafe, shellQuote } from '../util/display.js';
 import { DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MAX_LINE_CHARS, LineBuffer } from '../util/line-buffer.js';
 import { buildStatus, describeTool, searchTools, StatusContext, summarizeApproval } from './status.js';
 import { META_TOOLS } from './meta-tools.js';
 import {
   applyIpcPermissions,
-  cleanupStaleIpcPath,
   isWindowsNamedPipe,
   resolveIpcPath,
 } from './ipc.js';
+import { InstanceLock } from './instance-lock.js';
+import { clearStartClaim } from './launcher.js';
 
 /** Long enough for a person to notice, read and decide. */
 const ELICITATION_TIMEOUT_MS = 10 * 60 * 1000;
 const ROOTS_TIMEOUT_MS = 15_000;
 const MAX_SHOWN_ARGUMENT_CHARS = 4_000;
 const MAX_LISTED_ITEMS = 100;
+/** Progress of one tool is passed on at most this often; finished batch steps always are. */
+const PROGRESS_INTERVAL_MS = 100;
+const HOUSEKEEPING_MS = 2_000;
+/** A stopping daemon waits this long for another message before it closes the connections. */
+const QUIET_BEFORE_CLOSE_MS = 120;
+/** With constant traffic there is never a quiet moment. */
+const MAX_WAIT_FOR_QUIET_MS = 2_000;
+/** How long closed connections may take to receive their last replies. */
+const FLUSH_TIMEOUT_MS = 2_000;
+const SUGGESTION_CACHE_MS = 60_000;
+const SUGGESTION_LOG_BYTES = 512 * 1024;
+const OUTCOME_UNKNOWN =
+  'The meta-agentic-mcp daemon stopped before this request finished. The outcome is unknown: it may or may not have taken effect. Check the current state before you repeat it.';
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 const PROTOCOL_VERSIONS = new Set([DEFAULT_PROTOCOL_VERSION, '2024-11-05', '2025-06-18', '2025-11-25']);
 
@@ -71,6 +89,15 @@ interface ClientSession {
     { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
   >;
   nextReverseId: number;
+  /** Requests that were received and not answered yet, by id where they have one. */
+  owed: Set<{ id?: string | number }>;
+  /** The last batch, so that it can be saved as a macro without sending it again. Never written to disk. */
+  lastBatch?: Record<string, unknown>;
+}
+
+export interface StopReason {
+  /** Written to the log, e.g. "SIGTERM". */
+  reason: string;
 }
 
 export interface DaemonOptions {
@@ -82,6 +109,7 @@ export interface DaemonOptions {
   maxIpcLineChars?: number;
   maxHttpBodyBytes?: number;
   elicitationTimeoutMs?: number;
+  housekeepingMs?: number;
 }
 
 export class AgenticDaemon {
@@ -106,20 +134,40 @@ export class AgenticDaemon {
   private readonly maxHttpBodyBytes: number;
   private readonly elicitationTimeoutMs: number;
   private readonly startedAt = new Date().toISOString();
-  private readonly version = '0.1.0';
+  private readonly build: BuildInfo = runningBuild();
+  private readonly results: ResultStore;
+  private readonly housekeepingMs: number;
+  private readonly droppedLegacyFlag: boolean;
+  private instanceLock: InstanceLock | null = null;
+  /** The socket file this daemon published, so it never removes another daemon's. */
+  private publishedSocket: { path: string; ino: number } | null = null;
+  /** Recognizes a home directory that was deleted, even when something created it again. */
+  private homeInode = 0;
+  private housekeeping: NodeJS.Timeout | null = null;
+  private configSignature = '';
+  private configProblem: string | undefined;
+  private handoffProblem: string | undefined;
+  private httpOwed = 0;
+  private lastMessageAt = 0;
+  private stopping: Promise<void> | null = null;
+  private shuttingDown: Promise<void> | null = null;
+  private skipDrain = false;
+  private stopListeners: Array<(reason: string) => void> = [];
+  private suggestion: { at: number; text?: string } = { at: 0 };
 
   constructor(options: DaemonOptions = {}) {
     this.platform = options.platform ?? process.platform;
     this.maxIpcLineChars = options.maxIpcLineChars ?? DEFAULT_MAX_LINE_CHARS;
     this.maxHttpBodyBytes = options.maxHttpBodyBytes ?? DEFAULT_MAX_HTTP_BODY_BYTES;
     this.elicitationTimeoutMs = options.elicitationTimeoutMs ?? ELICITATION_TIMEOUT_MS;
+    this.housekeepingMs = options.housekeepingMs ?? HOUSEKEEPING_MS;
     this.configStore = new ConfigStore(options.homeDir);
     this.configStore.ensureDirs();
+    this.configSignature = options.config ? '' : this.configStore.signature();
     this.config = options.config ?? this.configStore.load();
-    const droppedLegacyFlag = !options.config && this.configStore.hasLegacyDestructiveFlag();
-    if (!this.configStore.exists() || droppedLegacyFlag) {
-      this.configStore.save(this.config);
-    }
+    this.configProblem = describeConfigProblem(this.configStore);
+    this.droppedLegacyFlag = !options.config && !this.configProblem && this.configStore.hasLegacyDestructiveFlag();
+    this.configStore.createIfMissing(this.config);
 
     this.secretStore = new SecretStore({
       homeDir: this.configStore.homeDir,
@@ -133,14 +181,6 @@ export class AgenticDaemon {
       retentionDays: this.config.security.logRetentionDays,
       maskSecrets: this.config.security.maskSecretsInLogs,
     });
-    if (droppedLegacyFlag) {
-      this.auditLogger.log({
-        event: 'daemon',
-        status: 'ok',
-        message:
-          'security.requireApprovalForDestructive was saved as true by an older version that never enforced it; it is now false. Set it to true in config.json to require approval.',
-      });
-    }
     this.approvalManager = new ApprovalManager(this.config.security.approvalTtlMinutes * 60_000);
     this.memoryStore = new MemoryStore({
       cacheDir: this.config.daemon.cacheDir,
@@ -164,6 +204,8 @@ export class AgenticDaemon {
       this.memoryStore,
     );
 
+    this.results = new ResultStore(path.join(this.config.daemon.cacheDir, 'results'), () => this.config.results);
+    this.updater.setCommit((change) => this.changeConfig(change));
     this.pool.setOnQuarantine((mcp, records) => this.requestQuarantineRelease(mcp, records));
     this.router.setQuarantineHint((mcp, meta) => this.describeQuarantineRelease(mcp, meta));
     this.pool.setOnToolsChanged(() => {
@@ -188,44 +230,102 @@ export class AgenticDaemon {
     return this.sessions.size;
   }
 
+  /** Takes over the home directory, or throws when another daemon serves it. */
   public async start(): Promise<void> {
     if (this.started) return;
     this.configStore.ensureDirs();
-    this.acquireSingleInstanceLock();
-
+    const { lockPath, pidPath } = this.config.daemon;
     const socketPath = this.getSocketPath();
-    // Clean stale Unix domain socket if present (no-op for Windows Named Pipes)
-    cleanupStaleIpcPath(socketPath);
-
-    await this.listenOnIpc(socketPath);
-
-    if (this.config.daemon.httpBridge.enabled) {
-      await this.startHttpBridge();
+    const lock = new InstanceLock(lockPath, pidPath, socketPath);
+    await lock.acquire(this.startedAt);
+    this.instanceLock = lock;
+    this.homeInode = inodeOf(this.configStore.homeDir);
+    try {
+      await this.listenOnIpc(socketPath);
+      if (this.config.daemon.httpBridge.enabled) {
+        await this.startHttpBridge();
+      }
+    } catch (err) {
+      await this.closeServers();
+      lock.release();
+      this.instanceLock = null;
+      throw err;
     }
 
-    atomicWriteFile(this.config.daemon.pidPath, String(process.pid) + '\n', 0o600);
+    clearStartClaim(lockPath);
+    // Only the daemon that won may write the configuration.
+    if (this.droppedLegacyFlag) {
+      this.changeConfig((config) => {
+        config.security.requireApprovalForDestructive = false;
+      });
+      this.auditLogger.log({
+        event: 'daemon',
+        status: 'ok',
+        message:
+          'security.requireApprovalForDestructive was saved as true by an older version that never enforced it; it is now false. Set it to true in config.json to require approval.',
+      });
+    }
+    if (this.configSignature === '') this.configSignature = this.configStore.signature();
+    if (!this.configProblem) this.configStore.rememberGood();
+    this.results.prune();
     this.pool.startIdleReaper(2_000);
     this.updater.start();
+    this.housekeeping = setInterval(
+      () => this.background(this.checkOwnership(), 'checking the daemon files'),
+      this.housekeepingMs,
+    );
+    this.housekeeping.unref();
     this.started = true;
 
     this.auditLogger.log({
       event: 'daemon',
       status: 'ok',
-      message: `Daemon started (pid=${process.pid}, ipc=${socketPath})`,
+      message: `Daemon started (pid=${process.pid}, build=${describeBuild(this.build)}, ipc=${socketPath})`,
     });
+    if (this.configProblem) {
+      this.auditLogger.log({ event: 'daemon', status: 'error', message: this.configProblem });
+    }
+  }
+
+  /** For work nobody waits for: a failure is logged instead of ending the process for every session. */
+  private background(work: Promise<unknown>, what: string): void {
+    work.catch((err: unknown) =>
+      this.auditLogger.log({
+        event: 'daemon',
+        status: 'error',
+        message: `Failed ${what}: ${err instanceof Error ? err.message : String(err)}`,
+      }),
+    );
   }
 
   private async listenOnIpc(socketPath: string): Promise<void> {
     const isPipe = isWindowsNamedPipe(socketPath);
     const maxAttempts = isPipe ? 10 : 1;
+    // Closing a server removes the path it was bound to. Binding a private name and renaming it makes
+    // sure that a daemon that goes away never removes the socket of its successor.
+    const bindPath = isPipe ? socketPath : path.join(path.dirname(socketPath), `.${crypto.randomBytes(3).toString('hex')}`);
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         await new Promise<void>((resolve, reject) => {
           const server = net.createServer((socket) => this.handleUnixConnection(socket));
           server.once('error', reject);
-          server.listen(socketPath, () => {
-            applyIpcPermissions(socketPath, this.platform);
+          server.listen(bindPath, () => {
+            try {
+              applyIpcPermissions(bindPath, this.platform);
+              if (!isPipe) {
+                const { ino } = fs.statSync(bindPath);
+                fs.renameSync(bindPath, socketPath);
+                this.publishedSocket = { path: socketPath, ino };
+              }
+            } catch (err) {
+              server.close();
+              reject(err as Error);
+              return;
+            }
+            server.removeListener('error', reject);
+            server.on('error', () => {}); // e.g. too many open files: later connections may work again
+            this.unixServer?.close(); // a server whose socket file was lost; its connections stay
             this.unixServer = server;
             resolve();
           });
@@ -242,96 +342,248 @@ export class AgenticDaemon {
     }
   }
 
-  public async stop(): Promise<void> {
-    if (!this.started) return;
-    this.started = false;
-    this.updater.stop();
-    await this.pool.closeAll();
+  private ownsSocketFile(): boolean {
+    if (!this.publishedSocket) return false;
+    try {
+      return fs.statSync(this.publishedSocket.path).ino === this.publishedSocket.ino;
+    } catch {
+      return false;
+    }
+  }
 
-    for (const session of this.sessions.values()) {
-      for (const ctrl of session.inFlightControllers.values()) {
-        ctrl.abort(new Error('Daemon shutting down'));
+  /** Runs every few seconds: a daemon that lost its lock must not live on unreachable. */
+  private async checkOwnership(): Promise<void> {
+    if (!this.started || this.stopping || !this.instanceLock) return;
+    if (inodeOf(this.configStore.homeDir) !== this.homeInode) {
+      this.auditLogger.close();
+      this.memoryStore.reload(); // drops what was not written yet
+      await this.shutdown({ reason: 'the home directory was deleted' });
+      return;
+    }
+    let mine = true;
+    try {
+      mine = this.instanceLock.keep();
+    } catch {
+      // not writable right now; nobody else can take the lock either
+    }
+    if (!mine) {
+      await this.shutdown({ reason: 'another daemon took over this home directory' });
+      return;
+    }
+    if (this.publishedSocket && !this.ownsSocketFile()) {
+      await this.listenOnIpc(this.publishedSocket.path);
+      this.auditLogger.log({ event: 'daemon', status: 'ok', message: 'The socket file was gone; published it again' });
+    }
+    this.syncExternalConfig();
+  }
+
+  private async closeServers(): Promise<void> {
+    if (this.publishedSocket && this.ownsSocketFile()) fs.rmSync(this.publishedSocket.path, { force: true });
+    this.publishedSocket = null;
+    const closing = [this.unixServer, this.httpServer].map(
+      (server) => new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve())),
+    );
+    this.httpServer?.closeAllConnections();
+    this.unixServer = null;
+    this.httpServer = null;
+    await Promise.all(closing);
+  }
+
+  /** Number of requests that were received and not answered yet. */
+  private owedReplies(): number {
+    let owed = this.httpOwed;
+    for (const session of this.sessions.values()) owed += session.owed.size;
+    return owed;
+  }
+
+  /** True when a restart would interrupt nobody. */
+  public isIdle(idleMs: number): boolean {
+    return (
+      this.started &&
+      !this.shuttingDown &&
+      this.owedReplies() === 0 &&
+      !this.approvalManager.hasOpenDecisions() &&
+      this.pool.isQuiet(idleMs)
+    );
+  }
+
+  /** Called once when the daemon stops, whoever asked for it. */
+  public onStopped(listener: (reason: string) => void): void {
+    this.stopListeners.push(listener);
+  }
+
+  /** Shown in status and doctor while a newer build cannot take over. */
+  public setHandoffProblem(problem: string | undefined): void {
+    this.handoffProblem = problem;
+  }
+
+  /**
+   * Finishes what is running, delivers the replies, then stops. Requests that arrive meanwhile are
+   * served as well; the connections close at a moment when nothing is owed on them. A second call
+   * with `now` ends the wait.
+   */
+  public shutdown({ reason }: StopReason, now = false): Promise<void> {
+    if (now) this.skipDrain = true;
+    this.shuttingDown ??= (async () => {
+      if (!this.started) return;
+      const limitMs = Math.max(0, this.config.daemon.drainTimeoutMs);
+      const start = Date.now();
+      const waiting = this.owedReplies();
+      this.auditLogger.log({
+        event: 'daemon',
+        status: 'ok',
+        message: `Stopping: ${reason}${waiting > 0 ? ` (waiting up to ${limitMs} ms for ${waiting} running request(s))` : ''}`,
+      });
+      while (!this.skipDrain && Date.now() - start < limitMs) {
+        // Later any moment without debts will do.
+        const quiet = Date.now() - this.lastMessageAt >= QUIET_BEFORE_CLOSE_MS || Date.now() - start > Math.min(limitMs / 2, MAX_WAIT_FOR_QUIET_MS);
+        if (this.owedReplies() === 0 && quiet) break;
+        await new Promise((r) => setTimeout(r, 10));
       }
+      await this.stop(reason);
+    })();
+    return this.shuttingDown;
+  }
+
+  /** Stops at once. Requests that are still running are answered with "outcome unknown". */
+  public stop(reason = 'stop requested'): Promise<void> {
+    if (!this.started) return this.stopping ?? Promise.resolve();
+    this.stopping ??= this.stopNow(reason).finally(() => {
+      this.stopping = null;
+      this.shuttingDown = null;
+      this.skipDrain = false;
+      for (const listener of this.stopListeners.splice(0)) listener(reason);
+    });
+    return this.stopping;
+  }
+
+  private async stopNow(reason: string): Promise<void> {
+    this.updater.stop();
+    if (this.housekeeping) clearInterval(this.housekeeping);
+    this.housekeeping = null;
+    this.instanceLock?.markStopping();
+
+    const unanswered = this.owedReplies();
+    const flushed: Promise<void>[] = [];
+    for (const session of this.sessions.values()) {
+      const { socket } = session;
+      // Answered before the calls are aborted, so the agent does not read "cancelled" as "did not run".
+      for (const { id } of session.owed) {
+        if (id === undefined) continue;
+        this.sendToSession(session, {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32002, message: OUTCOME_UNKNOWN, data: { outcomeUnknown: true } },
+        });
+      }
+      session.owed.clear();
+      if (socket.destroyed) continue;
+      flushed.push(new Promise((resolve) => socket.once('close', () => resolve())));
+      socket.end();
+    }
+    const serversClosed = this.closeServers();
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.all(flushed),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, FLUSH_TIMEOUT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    for (const session of this.sessions.values()) {
+      for (const ctrl of session.inFlightControllers.values()) ctrl.abort(new Error('Daemon shutting down'));
       session.socket.destroy();
     }
     this.sessions.clear();
-
-    if (this.unixServer) {
-      await new Promise<void>((resolve) => this.unixServer?.close(() => resolve()));
-      this.unixServer = null;
-    }
-    if (this.httpServer) {
-      await new Promise<void>((resolve) => this.httpServer?.close(() => resolve()));
-      this.httpServer = null;
-    }
-
-    try {
-      cleanupStaleIpcPath(this.getSocketPath());
-    } catch {
-      // ignore
-    }
-    for (const p of [this.config.daemon.pidPath, this.config.daemon.lockPath]) {
-      try {
-        if (fs.existsSync(p)) fs.unlinkSync(p);
-      } catch {
-        // ignore
-      }
-    }
+    await serversClosed;
+    await this.pool.closeAll();
+    this.memoryStore.flush();
+    this.started = false;
 
     this.auditLogger.log({
       event: 'daemon',
       status: 'ok',
-      message: 'Daemon stopped cleanly',
+      message: `Daemon stopped cleanly (${reason}${unanswered > 0 ? `; ${unanswered} request(s) did not finish` : ''})`,
     });
+    // Last: a successor waits for it.
+    this.instanceLock?.release();
+    this.instanceLock = null;
   }
 
+  /** Reads config.json again. An unreadable file changes nothing but is reported. */
   public reloadConfig(): AgenticConfig {
-    this.config = this.configStore.load();
-    this.approvalManager.setTtl(this.config.security.approvalTtlMinutes * 60_000);
-    this.pool.updateConfig(this.config);
-    this.updater.updateConfig(this.config);
-    this.router.updateConfig(this.config);
+    this.configSignature = this.configStore.signature();
+    const next = this.configStore.load();
+    this.configProblem = describeConfigProblem(this.configStore, true);
+    if (!this.configProblem) {
+      this.configStore.rememberGood();
+      this.applyConfig(next);
+    }
     this.memoryStore.reload();
     return this.config;
   }
 
-  private acquireSingleInstanceLock(): void {
-    const lockPath = this.config.daemon.lockPath;
-    const pidPath = this.config.daemon.pidPath;
+  private applyConfig(next: AgenticConfig): void {
+    // The memory store keeps using this object.
+    next.memory = Object.assign(this.config.memory, next.memory);
+    this.config = next;
+    this.approvalManager.setTtl(this.config.security.approvalTtlMinutes * 60_000);
+    this.pool.updateConfig(this.config);
+    this.updater.updateConfig(this.config);
+    this.router.updateConfig(this.config);
+  }
 
-    const readExistingPid = (): number => {
-      if (fs.existsSync(pidPath)) {
-        const pid = Number(fs.readFileSync(pidPath, 'utf8').trim());
-        if (Number.isInteger(pid) && pid > 0) return pid;
+  /** Picks up what the user or the CLI changed in config.json, the same as the `reload` action. */
+  private syncExternalConfig(): void {
+    if (this.configStore.signature() === this.configSignature) return;
+    const problemBefore = this.configProblem;
+    this.configSignature = this.configStore.signature();
+    if (this.configSignature === 'missing') return; // written again with the next change
+    const next = this.configStore.load();
+    this.configProblem = describeConfigProblem(this.configStore, true);
+    if (this.configProblem) {
+      if (this.configProblem !== problemBefore) {
+        this.auditLogger.log({ event: 'daemon', status: 'error', message: this.configProblem });
       }
-      if (fs.existsSync(lockPath)) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: number };
-          if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
-            return parsed.pid;
-          }
-        } catch {
-          // stale/corrupt lock file
-        }
-      }
-      return 0;
-    };
-
-    const existingPid = readExistingPid();
-    if (existingPid && existingPid !== process.pid && isProcessAlive(existingPid)) {
-      throw new Error(`Another meta-agentic-mcp daemon is already running (pid=${existingPid})`);
+      return;
     }
+    this.configStore.rememberGood();
+    this.applyConfig(next);
+    this.auditLogger.log({ event: 'daemon', status: 'ok', message: 'Loaded config.json after an outside change' });
+    this.broadcastNotification('notifications/tools/list_changed', {});
+  }
 
-    // Stale PID/lock cleanup
-    for (const p of [pidPath, lockPath]) {
-      try {
-        if (fs.existsSync(p)) fs.unlinkSync(p);
-      } catch {
-        // ignore
-      }
+  /** Every change goes to the file as it is now, so nothing that others wrote is lost. */
+  private changeConfig(change: (config: AgenticConfig) => void): void {
+    this.syncExternalConfig();
+    const replaced = this.configProblem;
+    const saved = this.configStore.update(change, this.config);
+    const write = this.configStore.getLastWrite();
+    if (!replaced && (write?.before === this.configSignature || this.configSignature === 'missing')) change(this.config);
+    else this.applyConfig(saved); // someone wrote between our look and our change, or the file was unreadable
+    if (replaced) {
+      this.auditLogger.log({
+        event: 'daemon',
+        status: 'ok',
+        message: `A change replaced the unreadable config.json with the last good copy. Before: ${replaced}`,
+      });
     }
+    this.configSignature = write?.after ?? this.configStore.signature();
+    this.configProblem = undefined;
+  }
 
-    atomicWriteFile(lockPath, JSON.stringify({ pid: process.pid, startedAt: this.startedAt }), 0o600);
+  /** What the user should know about the hub itself. Empty when all is well. */
+  private warnings(): string[] {
+    const audit = this.auditLogger.getFailure();
+    const memory = this.memoryStore.getWriteError();
+    const toolCache = this.configStore.getToolCacheError();
+    return [
+      this.configProblem,
+      audit && `The audit log cannot be written since ${audit.since} (${audit.count} entries lost): ${audit.error}`,
+      memory && `Usage memory cannot be saved: ${memory}`,
+      toolCache && `The tool cache cannot be saved: ${toolCache}`,
+      this.handoffProblem,
+    ].flatMap((w) => (w ? [displaySafe(this.secretStore.maskText(w), 600)] : []));
   }
 
   private async startHttpBridge(): Promise<void> {
@@ -409,9 +661,18 @@ export class AgenticDaemon {
     }
 
     const sessionId = (req.headers['x-agentic-session'] as string) || `http_${crypto.randomBytes(4).toString('hex')}`;
-    const response = await this.dispatchRpc(rpcReq, sessionId);
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify(response));
+    this.httpOwed += 1;
+    this.lastMessageAt = Date.now();
+    try {
+      const response = await this.dispatchRpc(rpcReq, sessionId);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      await new Promise<void>((resolve) => {
+        res.once('close', resolve);
+        res.end(JSON.stringify(response), () => resolve());
+      });
+    } finally {
+      this.httpOwed -= 1;
+    }
   }
 
   private handleUnixConnection(socket: net.Socket): void {
@@ -424,13 +685,18 @@ export class AgenticDaemon {
       inFlightControllers: new Map(),
       pendingReverseCalls: new Map(),
       nextReverseId: 1,
+      owed: new Set(),
     };
     this.sessions.set(session.id, session);
     socket.setEncoding('utf8');
 
     socket.on('data', (chunk: string) => {
+      // Nothing can be answered any more, so nothing may be started either.
+      if (socket.writableEnded) return;
       try {
-        for (const line of session.buffer.push(chunk)) void this.handleSessionLine(session, line);
+        for (const line of session.buffer.push(chunk)) {
+          this.background(this.handleSessionLine(session, line), 'handling a client message');
+        }
       } catch (err) {
         this.auditLogger.log({
           event: 'security',
@@ -445,6 +711,7 @@ export class AgenticDaemon {
     const cleanup = () => {
       if (!this.sessions.has(session.id)) return;
       this.sessions.delete(session.id);
+      session.owed.clear();
       for (const ctrl of session.inFlightControllers.values()) {
         ctrl.abort(new Error('Client disconnected'));
       }
@@ -455,7 +722,8 @@ export class AgenticDaemon {
       }
       session.pendingReverseCalls.clear();
       // Clean up any per-session stateful sub-MCP instances owned by this session
-      void this.pool.releaseSession(session.id);
+      this.background(this.pool.releaseSession(session.id), 'stopping the sub-MCPs of a closed session');
+      this.results.dropSession(session.id);
     };
 
     socket.on('close', cleanup);
@@ -504,14 +772,19 @@ export class AgenticDaemon {
     // Standard JSON-RPC request
     const req = msg as unknown as JsonRpcRequest;
     const ctrl = new AbortController();
+    const debt = { id: req.id ?? undefined };
+    session.owed.add(debt);
+    this.lastMessageAt = Date.now();
     if (req.id !== undefined) {
       session.inFlightControllers.set(req.id, ctrl);
     }
 
     try {
       const response = await this.dispatchRpc(req, session.id, session, ctrl.signal);
-      this.sendToSession(session, response);
+      // Already answered when the daemon had to stop meanwhile.
+      if (session.owed.has(debt)) this.sendToSession(session, response);
     } finally {
+      session.owed.delete(debt);
       if (req.id !== undefined) {
         session.inFlightControllers.delete(req.id);
       }
@@ -519,7 +792,7 @@ export class AgenticDaemon {
   }
 
   private sendToSession(session: ClientSession, payload: unknown): void {
-    if (session.socket.destroyed) return;
+    if (session.socket.destroyed || session.socket.writableEnded) return;
     session.socket.write(JSON.stringify(payload) + '\n');
   }
 
@@ -537,7 +810,8 @@ export class AgenticDaemon {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<unknown> {
-    const id = `rev_${session.nextReverseId++}`;
+    // Unique across restarts: a late answer must never land on another question.
+    const id = `rev_${session.id}_${session.nextReverseId++}`;
     return new Promise((resolve, reject) => {
       const onAbort = () => settle(() => reject(new Error('Request cancelled')));
       const settle = (finish: () => void) => {
@@ -640,7 +914,7 @@ export class AgenticDaemon {
               },
               serverInfo: {
                 name: 'meta-agentic-mcp',
-                version: this.version,
+                version: packageVersion(),
               },
             },
           };
@@ -683,9 +957,13 @@ export class AgenticDaemon {
             id,
             result: {
               pid: process.pid,
-              version: this.version,
+              version: this.build.version,
+              build: this.build.build,
+              installed: installedBuild() ?? null,
               startedAt: this.startedAt,
+              stopping: this.shuttingDown !== null,
               sessions: this.sessions.size,
+              warnings: this.warnings(),
               pool: this.pool.getStatusSnapshots(),
               readOnlyMode: this.config.security.readOnlyMode,
             },
@@ -708,9 +986,8 @@ export class AgenticDaemon {
 
         case 'daemon/shutdown': {
           if (!session) return methodNotFound(id, req.method);
-          setTimeout(() => {
-            void this.stop();
-          }, 50).unref();
+          // This request is answered first, because it is owed too.
+          this.background(this.shutdown({ reason: 'requested by the CLI' }), 'stopping');
           return { jsonrpc: '2.0', id, result: { ok: true } };
         }
 
@@ -738,19 +1015,15 @@ export class AgenticDaemon {
     const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
     const reverseHandler = this.buildReverseHandler(sessionId, session, cwd, signal);
     const requestApproval = this.destructiveApprover(session, signal);
-    const reportProgress = (progress: number, total: number | undefined, message: string, token = progressToken) => {
-      if (!session) return;
-      this.sendToSession(session, {
-        jsonrpc: '2.0',
-        method: 'notifications/progress',
-        params: { progressToken: token ?? `prog_${sessionId}`, progress, total, message },
-      });
-    };
+    const report = this.progressReporter(session, progressToken);
+    const owner = { sessionId, cwd };
+    const asked = parseMaxChars(args.maxChars);
+    const limit = asked ?? this.config.results.maxChars;
 
     switch (toolName) {
       case 'agentic_ask': {
         const query = String(args.query ?? '');
-        return this.router.ask({
+        const answer = await this.router.ask({
           query,
           context: typeof args.context === 'string' ? args.context : undefined,
           returnRaw: Boolean(args.returnRaw),
@@ -758,21 +1031,38 @@ export class AgenticDaemon {
           cwd,
           signal,
           progressToken,
-          onProgress: (ev) => reportProgress(ev.progress, ev.total, ev.message, ev.progressToken),
+          onProgress: report && ((ev) => report(ev, Number.isInteger(ev.progress))),
           requestApproval,
           reverseHandler,
         });
+        if (this.router.isPreservedRaw(answer)) return answer;
+        return fitReply(answer, limit, () => this.results.save(answer, owner));
       }
 
       case 'agentic_call': {
-        const callOne = (step: {
-          mcp?: unknown;
-          tool?: unknown;
-          memory?: unknown;
-          resource?: unknown;
-          prompt?: unknown;
-          arguments?: unknown;
-        }) => {
+        if (typeof args.result === 'string') {
+          const kept = this.results.read(args.result, owner);
+          if (!kept) {
+            return errorResult(
+              `Result "${displaySafe(args.result, 60)}" was not found. It may have expired, or it belongs to another session (pass the same \`cwd\` as in the call).`,
+            );
+          }
+          return readKept(args.result, kept, args, limit);
+        }
+        const memoryName = typeof args.memory === 'string' && !args.mcp && !args.tool ? args.memory : undefined;
+        const macro = memoryName && args.calls === undefined ? this.memoryStore.getShortcut(memoryName)?.macro : undefined;
+        let batch = args;
+        if (macro) {
+          try {
+            batch = { ...expandMacro(memoryName!, macro, parseArguments(args.arguments)), cwd };
+          } catch (err) {
+            return errorResult(err instanceof Error ? err.message : String(err));
+          }
+        }
+        const callOne = (
+          step: Partial<Record<'mcp' | 'tool' | 'memory' | 'resource' | 'prompt' | 'arguments', unknown>>,
+          onToolProgress?: (update: ProgressUpdate) => void,
+        ) => {
           const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
           return this.router.callDirect({
             mcpName: str(step.mcp),
@@ -786,27 +1076,52 @@ export class AgenticDaemon {
             signal,
             reverseHandler,
             requestApproval,
+            onToolProgress,
+            viaMacro: macro !== undefined,
           });
         };
-        if (args.calls === undefined) return callOne(args);
-        if (!Array.isArray(args.calls)) {
+        /** The user chose to see everything from this MCP, unless the call itself asks for less. */
+        const isRaw = (step: { mcp?: unknown; memory?: unknown }): boolean => {
+          if (asked !== undefined) return false;
+          const name =
+            typeof step.mcp === 'string'
+              ? step.mcp
+              : typeof step.memory === 'string'
+                ? this.memoryStore.getShortcut(step.memory)?.mcpName
+                : undefined;
+          return Boolean(name && this.pool.getEffectiveMcps(cwd)[name]?.preserveRawOutput);
+        };
+
+        if (batch.calls === undefined) {
+          const full = await callOne(args, report && ((update) => report(update, false)));
+          const save = () => this.results.save(full, owner);
+          const paths = parseSelect(args.select);
+          const selected = paths ? selectReply(full, paths, save) : full;
+          return isRaw(args) ? selected : fitReply(selected, limit, save);
+        }
+        if (!Array.isArray(batch.calls)) {
           return errorResult(`\`calls\` must be an array of up to ${MAX_BATCH_STEPS} steps.`);
         }
         let plan;
         try {
-          plan = parseBatch(args);
+          plan = parseBatch(batch);
         } catch (err) {
           return errorResult(`Batch not started: ${err instanceof Error ? err.message : String(err)}`);
         }
-        return runBatch(plan, callOne, {
+        if (session && !macro) session.lastBatch = batch;
+        const result = await runBatch(plan, callOne, {
           signal,
           // Keeps the client's timeout from firing during a long batch.
-          onStep: progressToken === undefined ? undefined : reportProgress,
+          onStep: report && ((progress, total, message) => report({ progress, total, message }, Number.isInteger(progress))),
+          budget: { maxChars: limit, isRaw, save: (full) => this.results.save(full, owner) },
         });
+        // Very many steps, or long errors: cut the list itself.
+        const wantsAll = (step: BatchStep) => step.maxChars === 0 || isRaw(step);
+        return plan.steps.some(wantsAll) ? result : fitReply(result, limit, () => this.results.save(result, owner));
       }
 
       case 'agentic_manage':
-        return this.handleManageTool(args, false, { session, signal });
+        return this.handleManageTool(args, false, { session, signal, lastBatch: session?.lastBatch });
 
       case 'agentic_status':
         return this.handleStatusTool(args, { sessionId, cwd, signal });
@@ -819,11 +1134,56 @@ export class AgenticDaemon {
     }
   }
 
+  /**
+   * Relays progress to the client that asked for it, under its own token. Values only go up, as the
+   * protocol demands. Undefined when the client gave no token.
+   */
+  private progressReporter(
+    session: ClientSession | undefined,
+    progressToken: string | number | undefined,
+  ): ((update: ProgressUpdate, always: boolean) => void) | undefined {
+    if (!session || progressToken === undefined) return undefined;
+    let last = -Infinity;
+    let sentAt = 0;
+    return ({ progress, total, message }, always) => {
+      const now = Date.now();
+      if (progress <= last || (!always && now - sentAt < PROGRESS_INTERVAL_MS)) return;
+      last = progress;
+      sentAt = now;
+      this.sendToSession(session, {
+        jsonrpc: '2.0',
+        method: 'notifications/progress',
+        params: {
+          progressToken,
+          progress,
+          total,
+          message: message && displaySafe(this.secretStore.maskText(message), 500),
+        },
+      });
+    };
+  }
+
+  /** One line about calls that keep repeating. Tool names only: arguments belong to other projects. */
+  private suggestMacro(): string | undefined {
+    if (!this.config.memory.enabled) return undefined;
+    if (Date.now() - this.suggestion.at > SUGGESTION_CACHE_MS) {
+      const found = findRepeatedSequence(this.auditLogger.tail(SUGGESTION_LOG_BYTES), this.memoryStore.listShortcuts());
+      this.suggestion = {
+        at: Date.now(),
+        text:
+          found &&
+          `repeated ${found.times}×: ${displaySafe(found.tools.join(' → '), 400)}. One call can do it: run the steps once as a batch (agentic_call with \`calls\`), then agentic_manage(action="remember", memoryName, fromLast=true, replace={...}).`,
+      };
+    }
+    return this.suggestion.text;
+  }
+
   private async handleStatusTool(
     args: Record<string, unknown>,
     opts: { sessionId: string; cwd?: string; signal?: AbortSignal },
   ): Promise<McpToolCallResult> {
     const { cwd } = opts;
+    this.syncExternalConfig();
     const mcpName = typeof args.mcp === 'string' ? args.mcp : undefined;
 
     if (args.list === 'resources' || args.list === 'prompts') {
@@ -845,10 +1205,13 @@ export class AgenticDaemon {
       untrusted: this.pool.getUntrustedProject(cwd),
       daemon: {
         pid: process.pid,
-        version: this.version,
+        version: this.build.version,
         startedAt: this.startedAt,
         connectedSessions: this.sessions.size,
+        ...this.buildDifference(),
       },
+      warnings: this.warnings(),
+      suggestion: this.suggestMacro(),
     };
 
     if (typeof args.tool === 'string') {
@@ -865,6 +1228,12 @@ export class AgenticDaemon {
       return searchTools(ctx, args.query, mcpName, cwd);
     }
     return buildStatus(ctx, args, cwd);
+  }
+
+  private buildDifference(): { build?: string; installed?: string } {
+    const installed = installedBuild();
+    if (!installed || installed.build === this.build.build) return {};
+    return { build: describeBuild(this.build), installed: describeBuild(installed) };
   }
 
   private async listFeature(
@@ -1155,8 +1524,9 @@ export class AgenticDaemon {
   public async handleManageTool(
     args: Record<string, unknown>,
     bypassApproval: boolean,
-    caller: { session?: ClientSession; signal?: AbortSignal } = {},
+    caller: { session?: ClientSession; signal?: AbortSignal; lastBatch?: Record<string, unknown> } = {},
   ): Promise<McpToolCallResult> {
+    this.syncExternalConfig();
     const action = String(args.action ?? '');
     let mcpName = typeof args.mcp === 'string' ? args.mcp : '';
     const chatMayApprove = this.config.security.approvalChannel === 'chat';
@@ -1196,6 +1566,7 @@ export class AgenticDaemon {
     if (action === 'reload') {
       this.reloadConfig();
       this.broadcastNotification('notifications/tools/list_changed', {});
+      if (this.configProblem) return errorResult(this.configProblem);
       return {
         content: [{ type: 'text', text: '설정을 다시 불러왔습니다.' }],
         structuredContent: { reloaded: true },
@@ -1298,7 +1669,7 @@ export class AgenticDaemon {
     }
 
     // 4. Direct execution (CLI or approval disabled)
-    const result = await this.applyManageMutation(action, args);
+    const result = await this.applyManageMutation(action, args, caller.lastBatch);
     return action === 'update' && !bypassApproval ? this.settleUpdateApprovals(result, caller) : result;
   }
 
@@ -1393,8 +1764,13 @@ export class AgenticDaemon {
   private async applyManageMutation(
     action: string,
     args: Record<string, unknown>,
+    lastBatch?: Record<string, unknown>,
   ): Promise<McpToolCallResult> {
     const mcpName = typeof args.mcp === 'string' ? args.mcp : '';
+    const changeMcp = (change: (mcp: SubMcpConfig) => void) =>
+      this.changeConfig((config) => {
+        if (config.mcps[mcpName]) change(config.mcps[mcpName]);
+      });
 
     switch (action) {
       case 'install': {
@@ -1417,8 +1793,9 @@ export class AgenticDaemon {
 
         // Healthcheck + Risk labeling + Hot-attach immediately without session restart
         const { metadata } = await this.pool.hotSwap(mcpName, newMcp);
-        this.config.mcps[mcpName] = newMcp;
-        this.configStore.save(this.config);
+        this.changeConfig((config) => {
+          config.mcps[mcpName] = newMcp;
+        });
         this.auditLogger.log({
           event: 'manage',
           mcpName,
@@ -1450,9 +1827,10 @@ export class AgenticDaemon {
         if (!this.config.mcps[mcpName]) {
           return { isError: true, content: [{ type: 'text', text: `MCP "${mcpName}"이(가) 존재하지 않습니다.` }] };
         }
+        this.changeConfig((config) => {
+          delete config.mcps[mcpName];
+        });
         await this.pool.stopMcp(mcpName);
-        delete this.config.mcps[mcpName];
-        this.configStore.save(this.config);
         this.memoryStore.invalidateMcp(mcpName);
         this.pool.forgetMetadata(mcpName);
         this.broadcastNotification('notifications/tools/list_changed', {});
@@ -1473,17 +1851,19 @@ export class AgenticDaemon {
         if (!target) {
           return { isError: true, content: [{ type: 'text', text: `MCP "${mcpName}"이(가) 존재하지 않습니다.` }] };
         }
-        target.autoUpdate = Boolean(args.autoUpdate);
-        this.configStore.save(this.config);
+        const autoUpdate = Boolean(args.autoUpdate);
+        changeMcp((mcp) => {
+          mcp.autoUpdate = autoUpdate;
+        });
         this.auditLogger.log({
           event: 'manage',
           mcpName,
           status: 'ok',
-          message: `Set autoUpdate=${target.autoUpdate}`,
+          message: `Set autoUpdate=${autoUpdate}`,
         });
         return {
-          content: [{ type: 'text', text: `MCP "${mcpName}"의 자동 업데이트를 ${target.autoUpdate ? 'ON' : 'OFF'}로 변경했습니다.` }],
-          structuredContent: { mcp: mcpName, autoUpdate: target.autoUpdate },
+          content: [{ type: 'text', text: `MCP "${mcpName}"의 자동 업데이트를 ${autoUpdate ? 'ON' : 'OFF'}로 변경했습니다.` }],
+          structuredContent: { mcp: mcpName, autoUpdate },
         };
       }
 
@@ -1492,11 +1872,13 @@ export class AgenticDaemon {
         if (!target) {
           return { isError: true, content: [{ type: 'text', text: `MCP "${mcpName}"이(가) 존재하지 않습니다.` }] };
         }
-        target.pinnedVersion = String(args.version ?? target.currentVersion ?? '');
-        this.configStore.save(this.config);
+        const pinnedVersion = String(args.version ?? target.currentVersion ?? '');
+        changeMcp((mcp) => {
+          mcp.pinnedVersion = pinnedVersion;
+        });
         return {
-          content: [{ type: 'text', text: `MCP "${mcpName}"을(를) 버전 ${target.pinnedVersion}에 고정했습니다.` }],
-          structuredContent: { mcp: mcpName, pinnedVersion: target.pinnedVersion },
+          content: [{ type: 'text', text: `MCP "${mcpName}"을(를) 버전 ${pinnedVersion}에 고정했습니다.` }],
+          structuredContent: { mcp: mcpName, pinnedVersion },
         };
       }
 
@@ -1505,8 +1887,9 @@ export class AgenticDaemon {
         if (!target) {
           return { isError: true, content: [{ type: 'text', text: `MCP "${mcpName}"이(가) 존재하지 않습니다.` }] };
         }
-        target.pinnedVersion = null;
-        this.configStore.save(this.config);
+        changeMcp((mcp) => {
+          mcp.pinnedVersion = null;
+        });
         return {
           content: [{ type: 'text', text: `MCP "${mcpName}"의 버전 고정을 해제했습니다.` }],
           structuredContent: { mcp: mcpName, pinnedVersion: null },
@@ -1524,8 +1907,9 @@ export class AgenticDaemon {
       }
 
       case 'set_read_only': {
-        this.config.security.readOnlyMode = Boolean(args.readOnly);
-        this.configStore.save(this.config);
+        this.changeConfig((config) => {
+          config.security.readOnlyMode = Boolean(args.readOnly);
+        });
         return {
           content: [
             {
@@ -1542,16 +1926,18 @@ export class AgenticDaemon {
         if (!target) {
           return { isError: true, content: [{ type: 'text', text: `MCP "${mcpName}"이(가) 존재하지 않습니다.` }] };
         }
-        target.preserveRawOutput = Boolean(args.preserveRawOutput);
-        this.configStore.save(this.config);
+        const preserveRawOutput = Boolean(args.preserveRawOutput);
+        changeMcp((mcp) => {
+          mcp.preserveRawOutput = preserveRawOutput;
+        });
         return {
           content: [
             {
               type: 'text',
-              text: `MCP "${mcpName}"의 preserveRawOutput을 ${target.preserveRawOutput}로 설정했습니다.`,
+              text: `MCP "${mcpName}"의 preserveRawOutput을 ${preserveRawOutput}로 설정했습니다.`,
             },
           ],
-          structuredContent: { mcp: mcpName, preserveRawOutput: target.preserveRawOutput },
+          structuredContent: { mcp: mcpName, preserveRawOutput },
         };
       }
 
@@ -1562,8 +1948,9 @@ export class AgenticDaemon {
         if (!target || !tool || !riskLevel) {
           return { isError: true, content: [{ type: 'text', text: 'mcp, tool, riskLevel이 모두 필요합니다.' }] };
         }
-        target.toolRiskOverrides = { ...(target.toolRiskOverrides ?? {}), [tool]: riskLevel };
-        this.configStore.save(this.config);
+        changeMcp((mcp) => {
+          mcp.toolRiskOverrides = { ...(mcp.toolRiskOverrides ?? {}), [tool]: riskLevel };
+        });
         const cached = this.pool.getCachedMetadata(mcpName);
         if (cached) {
           cached.riskLabels[tool] = riskLevel;
@@ -1577,10 +1964,13 @@ export class AgenticDaemon {
       case 'remember': {
         const memoryName = typeof args.memoryName === 'string' ? args.memoryName.trim() : '';
         const tool = typeof args.tool === 'string' ? args.tool.trim() : '';
+        if (memoryName && (args.calls !== undefined || args.fromLast === true)) {
+          return this.rememberMacro(memoryName, args, lastBatch);
+        }
         if (!memoryName || !mcpName || !tool) {
           return {
             isError: true,
-            content: [{ type: 'text', text: 'remember 작업에는 memoryName, mcp, tool이 모두 필요합니다.' }],
+            content: [{ type: 'text', text: 'remember 작업에는 memoryName과 함께 mcp와 tool, 또는 calls(매크로)가 필요합니다.' }],
           };
         }
         const defaultArgs = (args.arguments && typeof args.arguments === 'object'
@@ -1683,6 +2073,76 @@ export class AgenticDaemon {
         return { isError: true, content: [{ type: 'text', text: `Unsupported manage action: ${action}` }] };
     }
   }
+
+  /** Saves a list of batch steps. Saving runs nothing; every later step passes the usual gates. */
+  private rememberMacro(
+    name: string,
+    args: Record<string, unknown>,
+    lastBatch: Record<string, unknown> | undefined,
+  ): McpToolCallResult {
+    let macro;
+    try {
+      macro = buildMacro(args, lastBatch);
+      for (const step of macro.calls) {
+        if (typeof step.memory === 'string' && this.memoryStore.getShortcut(step.memory)?.macro) {
+          throw new Error(`"${displaySafe(step.memory, 100)}" is a macro itself; a macro cannot run another one.`);
+        }
+      }
+      if (JSON.stringify(this.secretStore.maskUnknown(macro)) !== JSON.stringify(macro)) {
+        throw new Error('The steps contain a secret. Use `${secret:NAME}` in the MCP configuration, or make the value a parameter.');
+      }
+    } catch (err) {
+      const reason = this.secretStore.maskText(err instanceof Error ? err.message : String(err));
+      return errorResult(`매크로를 저장하지 않았습니다: ${reason}`);
+    }
+    const description = typeof args.description === 'string' ? args.description : undefined;
+    this.memoryStore.saveShortcut({ name, mcpName: '', toolName: '', macro, description });
+    this.suggestion = { at: 0 };
+    this.auditLogger.log({
+      event: 'manage',
+      status: 'ok',
+      message: `Saved macro "${name}" (${macro.calls.length} steps)`,
+    });
+    const example = Object.fromEntries(Object.keys(macro.parameters).map((param) => [param, '...']));
+    return {
+      content: [
+        {
+          type: 'text',
+          text:
+            `매크로 "${name}"(${macro.calls.length}단계)을(를) 저장했습니다. 매개변수: ${describeParameters(macro)}.\n` +
+            `실행: agentic_call(${JSON.stringify({ memory: name, arguments: example })})`,
+        },
+      ],
+      structuredContent: {
+        remembered: true,
+        macro: { name, steps: macro.calls.length, parameters: macro.parameters, mode: macro.mode ?? 'parallel' },
+      },
+    };
+  }
+}
+
+function inodeOf(file: string): number {
+  try {
+    return fs.statSync(file).ino;
+  } catch {
+    return 0;
+  }
+}
+
+/** Why config.json is not in use and what to do about it. `running`: the daemon keeps its settings. */
+function describeConfigProblem(store: ConfigStore, running = false): string | undefined {
+  const problem = store.getProblem();
+  if (!problem) return undefined;
+  const instead = running
+    ? 'The settings loaded before stay in use'
+    : problem.source === 'last-good'
+      ? `The last good copy (${problem.lastGoodAt}) is in use`
+      : 'There is no good copy, so the strictest defaults without any sub-MCP are in use';
+  return (
+    `config.json cannot be read: ${problem.error}. ${instead}.` +
+    (problem.brokenCopy ? ` The unreadable file is kept as ${problem.brokenCopy}.` : '') +
+    ' Fix config.json, or go back to the last good copy with: meta-agentic-mcp config restore'
+  );
 }
 
 function errorResult(text: string): McpToolCallResult {
@@ -1735,13 +2195,4 @@ async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<st
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
-}
-
-export function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
-  }
 }
