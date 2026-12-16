@@ -95,6 +95,7 @@ const WINDOWS_DPAPI_DECRYPT_SCRIPT = [
 ].join('; ');
 
 export class SecretStore {
+  public readonly homeDir: string;
   private readonly envFilePath: string;
   private readonly dpapiFilePath: string;
   private readonly platform: NodeJS.Platform;
@@ -105,6 +106,7 @@ export class SecretStore {
   private cache: Map<string, string> = new Map();
 
   constructor(options: SecretStoreOptions) {
+    this.homeDir = options.homeDir;
     this.envFilePath = path.join(options.homeDir, '.env');
     this.dpapiFilePath = path.join(options.homeDir, 'secrets.dpapi.json');
     this.platform = options.platform ?? process.platform;
@@ -146,7 +148,10 @@ export class SecretStore {
       if (eq <= 0) continue;
       const key = line.slice(0, eq).trim();
       let val = line.slice(eq + 1).trim();
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      if (val.length > 1 && val.startsWith('"') && val.endsWith('"')) {
+        // Undo the escaping of persistEnvFile, or a value grows on every save
+        val = val.slice(1, -1).replace(/\\(["\\])/g, '$1');
+      } else if (val.length > 1 && val.startsWith("'") && val.endsWith("'")) {
         val = val.slice(1, -1);
       }
       this.cache.set(key, val);
@@ -486,8 +491,13 @@ export function looksLikeSecretKey(key: string): boolean {
   return /(token|secret|api[_-]?key|password|passwd|auth|credential|private[_-]?key)/i.test(key);
 }
 
+/** Only a stored-secret reference, with at most an auth scheme: `${secret:KEY}` or `Bearer ${secret:KEY}`. */
+export function isSecretReference(value: string): boolean {
+  return /^((bearer|basic|token)\s+)?\$\{secret:[A-Za-z0-9_.-]+\}$/i.test(value.trim());
+}
+
 export function looksLikeSecretValue(value: string): boolean {
-  if (!value || value.startsWith('${secret:')) return false;
+  if (!value || isSecretReference(value)) return false;
   return GENERIC_SECRET_PATTERNS.some((re) => {
     re.lastIndex = 0;
     return re.test(value);

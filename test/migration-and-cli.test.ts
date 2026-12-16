@@ -226,12 +226,16 @@ args = ["-y", "@different/github-mcp"]
       const approvalId = (pendingInstall.structuredContent as { approval: { id: string } }).approval.id;
       assert.equal(daemon.config.mcps.hot_srv, undefined, 'Must not install before explicit approval');
 
-      // Approve -> installs, healthchecks, risk-labels, and hot-attaches immediately!
-      const approvedInstall = (await client.request('tools/call', {
+      // The agent cannot approve its own request from chat
+      const selfApproved = (await client.request('tools/call', {
         name: 'agentic_manage',
         arguments: { action: 'approve', approvalId },
       })) as McpToolCallResult;
-      assert.equal(approvedInstall.isError, undefined);
+      assert.equal(selfApproved.isError, true);
+      assert.equal(daemon.config.mcps.hot_srv, undefined);
+
+      // The user approves in the CLI -> installs, healthchecks, risk-labels, and hot-attaches immediately!
+      assert.equal(await runCli(['approve', approvalId, '--home', agenticHome]), 0);
       assert.ok(daemon.config.mcps.hot_srv);
 
       // Call the newly hot-attached MCP immediately from the SAME session without restarting!

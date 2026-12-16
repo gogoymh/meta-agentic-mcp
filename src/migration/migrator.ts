@@ -15,6 +15,7 @@ import {
   replaceZedContextServersWithAgentic,
   rewriteJsoncMcpServers,
   RewriteJsoncMcpOptions,
+  WarningSink,
 } from './parsers.js';
 
 export type ClientKind =
@@ -46,7 +47,12 @@ export interface ClientAdapter {
   readonly format: ConfigFormat;
   getCandidatePaths(ctx: CandidateContext): string[];
   parseServers(raw: string): Record<string, Record<string, unknown>>;
-  rewriteWithAgentic(raw: string, agenticCommand: string, agenticArgs: string[]): string;
+  rewriteWithAgentic(
+    raw: string,
+    agenticCommand: string,
+    agenticArgs: string[],
+    onWarning?: WarningSink,
+  ): string;
 }
 
 export interface DiscoveredClientConfig {
@@ -87,6 +93,8 @@ export interface MigrationResult {
   backupsCreated: BackupEntry[];
   updatedClientFiles: string[];
   idempotentSkipped: string[];
+  /** Files where comments or formatting could not be kept. */
+  warnings: string[];
 }
 
 export interface MigratorOptions {
@@ -156,8 +164,9 @@ export function createJsoncClientAdapter(spec: JsoncAdapterSpec): ClientAdapter 
     parseServers(raw: string) {
       return parseJsoncMcpServers(raw, serverKeys);
     },
-    rewriteWithAgentic(raw: string, agenticCommand: string, agenticArgs: string[]) {
+    rewriteWithAgentic(raw, agenticCommand, agenticArgs, onWarning) {
       return rewriteJsoncMcpServers(raw, {
+        onWarning,
         serverKeys,
         preferredKey: spec.preferredKey,
         agenticCommand,
@@ -282,8 +291,8 @@ export const DEFAULT_CLIENT_ADAPTERS: readonly ClientAdapter[] = [
     parseServers(raw: string) {
       return parseZedContextServers(raw);
     },
-    rewriteWithAgentic(raw: string, agenticCommand: string, agenticArgs: string[]) {
-      return replaceZedContextServersWithAgentic(raw, agenticCommand, agenticArgs);
+    rewriteWithAgentic(raw, agenticCommand, agenticArgs, onWarning) {
+      return replaceZedContextServersWithAgentic(raw, agenticCommand, agenticArgs, onWarning);
     },
   },
   createJsoncClientAdapter({
@@ -400,6 +409,7 @@ export class ClientMigrator {
     const backupsCreated: BackupEntry[] = [];
     const updatedClientFiles: string[] = [];
     const idempotentSkipped: string[] = [];
+    const warnings: string[] = [];
 
     const seenInRun = new Map<string, { signature: string; source: string }>();
     for (const [name, existing] of Object.entries(config.mcps)) {
@@ -488,8 +498,9 @@ export class ClientMigrator {
           rawContent,
           this.agenticCommand,
           this.agenticArgs,
+          (message) => warnings.push(`${clientCfg.filePath}: ${message}`),
         );
-        atomicWriteFile(clientCfg.filePath, rewritten, 0o644);
+        atomicWriteFile(clientCfg.filePath, rewritten, fileMode(clientCfg.filePath));
         updatedClientFiles.push(clientCfg.filePath);
       } else {
         updatedClientFiles.push(clientCfg.filePath);
@@ -512,6 +523,7 @@ export class ClientMigrator {
       backupsCreated,
       updatedClientFiles,
       idempotentSkipped,
+      warnings,
     };
   }
 
@@ -529,7 +541,7 @@ export class ClientMigrator {
         continue;
       }
       const backupContent = fs.readFileSync(entry.backupPath, 'utf8');
-      atomicWriteFile(entry.originalPath, backupContent, 0o644);
+      atomicWriteFile(entry.originalPath, backupContent, fileMode(entry.backupPath));
       restored.push(entry.originalPath);
     }
     return { restored, missing };
@@ -557,6 +569,11 @@ export class ClientMigrator {
   private saveManifest(manifest: MigrationManifest): void {
     atomicWriteFile(this.manifestPath, JSON.stringify(manifest, null, 2) + '\n', 0o600);
   }
+}
+
+/** Client configs can hold tokens, so a 0600 file must not come back world-readable. */
+function fileMode(filePath: string): number {
+  return fs.statSync(filePath).mode & 0o777;
 }
 
 function mcpSignature(mcp: SubMcpConfig): string {

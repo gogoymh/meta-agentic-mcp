@@ -2,6 +2,7 @@ import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
 import { ConfigStore } from '../config/store.js';
+import { LineBuffer } from '../util/line-buffer.js';
 import { canProbeIpcPath, resolveIpcPath } from './ipc.js';
 
 export interface BridgeOptions {
@@ -31,8 +32,8 @@ export class StdioBridge {
 
   private socket: net.Socket | null = null;
   private closed = false;
-  private inputBuffer = '';
-  private socketBuffer = '';
+  private readonly inputBuffer = new LineBuffer();
+  private readonly socketBuffer = new LineBuffer();
   private readonly outboundQueue: string[] = [];
   private initHandshakeMessage: string | null = null;
   private reconnecting = false;
@@ -60,15 +61,11 @@ export class StdioBridge {
 
     this.input.setEncoding('utf8');
     this.input.on('data', (chunk: string) => {
-      this.inputBuffer += chunk;
-      let idx = this.inputBuffer.indexOf('\n');
-      while (idx !== -1) {
-        const line = this.inputBuffer.slice(0, idx).trim();
-        this.inputBuffer = this.inputBuffer.slice(idx + 1);
-        if (line) {
-          this.handleIncomingClientLine(line);
-        }
-        idx = this.inputBuffer.indexOf('\n');
+      try {
+        for (const line of this.inputBuffer.push(chunk)) this.handleIncomingClientLine(line);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        this.close();
       }
     });
 
@@ -96,9 +93,14 @@ export class StdioBridge {
 
   private handleIncomingClientLine(line: string): void {
     try {
-      const parsed = JSON.parse(line) as { method?: string };
-      if (parsed.method === 'initialize') {
+      const parsed = JSON.parse(line) as { id?: string | number; method?: string } | null;
+      if (parsed?.method === 'initialize') {
         this.initHandshakeMessage = line;
+      } else if (parsed?.method?.startsWith('daemon/')) {
+        // Control methods skip user approval; they belong to the CLI, not to an AI client.
+        const error = { code: -32601, message: `Method not found: ${parsed.method}` };
+        this.output.write(JSON.stringify({ jsonrpc: '2.0', id: parsed.id ?? null, error }) + '\n');
+        return;
       }
     } catch {
       // pass through
@@ -170,23 +172,16 @@ export class StdioBridge {
         sock.removeListener('error', onError);
         this.socket = sock;
         this.connectionGeneration += 1;
-        this.socketBuffer = '';
+        this.socketBuffer.clear();
 
         sock.on('data', (chunk: string) => {
-          this.socketBuffer += chunk;
-          let idx = this.socketBuffer.indexOf('\n');
-          while (idx !== -1) {
-            const line = this.socketBuffer.slice(0, idx).trim();
-            this.socketBuffer = this.socketBuffer.slice(idx + 1);
-            if (line) {
+          try {
+            for (const line of this.socketBuffer.push(chunk)) {
               // Suppress replayed internal initialize response on reconnect
-              if (line.includes('"__bridge_reinit__"')) {
-                idx = this.socketBuffer.indexOf('\n');
-                continue;
-              }
-              this.output.write(line + '\n');
+              if (!line.includes('"__bridge_reinit__"')) this.output.write(line + '\n');
             }
-            idx = this.socketBuffer.indexOf('\n');
+          } catch {
+            sock.destroy(); // oversized message: reconnect with a clean buffer
           }
         });
 
@@ -250,7 +245,7 @@ export function sendSingleDaemonRpc(
   return new Promise((resolve, reject) => {
     const sock = net.createConnection(socketPath);
     sock.setEncoding('utf8');
-    let buffer = '';
+    const buffer = new LineBuffer();
     const timer = setTimeout(() => {
       sock.destroy();
       reject(new Error(`Daemon RPC "${method}" timed out`));
@@ -267,23 +262,28 @@ export function sendSingleDaemonRpc(
     });
 
     sock.on('data', (chunk: string) => {
-      buffer += chunk;
-      const idx = buffer.indexOf('\n');
-      if (idx !== -1) {
-        const line = buffer.slice(0, idx).trim();
-        clearTimeout(timer);
-        sock.end();
-        try {
-          const parsed = JSON.parse(line) as { result?: unknown; error?: { message?: string } };
-          if (parsed.error) {
-            reject(new Error(parsed.error.message ?? 'Daemon RPC error'));
-          } else {
-            resolve(parsed.result);
-          }
-        } catch (err) {
-          reject(err);
+      try {
+        for (const line of buffer.push(chunk)) {
+          const parsed = JSON.parse(line) as { id?: number; result?: unknown; error?: { message?: string } };
+          // The daemon may broadcast notifications (tool list changed) before it answers
+          if (parsed.id !== 1) continue;
+          clearTimeout(timer);
+          sock.end();
+          if (parsed.error) reject(new Error(parsed.error.message ?? 'Daemon RPC error'));
+          else resolve(parsed.result);
+          return;
         }
+      } catch (err) {
+        clearTimeout(timer);
+        sock.destroy();
+        reject(err);
       }
+    });
+
+    // Without this a daemon that stops mid-request would leave the caller waiting for the timeout
+    sock.once('close', () => {
+      clearTimeout(timer);
+      reject(new Error(`Daemon closed the connection during "${method}"`));
     });
   });
 }

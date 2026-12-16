@@ -718,6 +718,8 @@ test('Mock-HTTP integration: Ollama, openai-compatible, and Gemini backends work
 
     // 5. Caller cancellation aborts slow backend immediately without falling back
     daemon.config.router.timeoutMs = 10_000;
+    daemon.config.router.backendCooldownMs = 0; // step 4 made this backend fail
+    daemon.router.updateConfig(daemon.config);
     const cancelAc = new AbortController();
     setTimeout(() => cancelAc.abort(new Error('user cancelled')), 80);
     await assert.rejects(

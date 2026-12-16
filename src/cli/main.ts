@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -13,9 +14,12 @@ import { AgenticDaemon, isProcessAlive } from '../daemon/daemon.js';
 import { sendSingleDaemonRpc, StdioBridge } from '../daemon/bridge.js';
 import { canProbeIpcPath } from '../daemon/ipc.js';
 import { ClientMigrator } from '../migration/migrator.js';
+import { collectSecretRefs, describeLaunch, displaySafe } from '../util/display.js';
 import { formatDoctorReport, runDoctor } from './doctor.js';
 
 const CLI_ENTRY_PATH = fileURLToPath(import.meta.url);
+/** An approved install downloads and starts the MCP before it answers. */
+const APPROVE_TIMEOUT_MS = 5 * 60 * 1000;
 
 export interface RunCliOptions {
   onOAuthUrl?: (url: string) => void | Promise<void>;
@@ -29,6 +33,16 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
 
   const configStore = new ConfigStore(homeDir);
   const secretStore = new SecretStore({ homeDir, useKeychain: false });
+
+  const notifyDaemonReload = async () => {
+    const { socketPath } = configStore.load().daemon;
+    if (!canProbeIpcPath(socketPath)) return;
+    try {
+      await sendSingleDaemonRpc(socketPath, 'daemon/manage', { action: 'reload' });
+    } catch {
+      // daemon not running
+    }
+  };
 
   switch (cmd) {
     case 'serve': {
@@ -133,7 +147,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         try {
           const res = await sendSingleDaemonRpc(cfg.daemon.socketPath, 'tools/call', {
             name: 'agentic_status',
-            arguments: { includeLogs: false },
+            arguments: { cwd: path.resolve(flags.cwd ?? process.cwd()) },
           });
           console.log(JSON.stringify(res, null, 2));
           return 0;
@@ -274,6 +288,13 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
 
       if (useOAuth) {
         if (!targetMcp) {
+          const untrusted = configStore.getUntrustedProject(flags.cwd ?? process.cwd());
+          if (untrusted?.mcps.includes(mcpName)) {
+            console.error(
+              `MCP "${mcpName}" comes from a project file you have not trusted. Review it with: ${untrusted.command}`,
+            );
+            return 1;
+          }
           console.error(`Unknown MCP "${mcpName}". Add it first with \`meta-agentic-mcp add ${mcpName} --url <url> --oauth\`.`);
           return 1;
         }
@@ -341,8 +362,100 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
       return 0;
     }
 
+    case 'trust': {
+      if (flags.list) {
+        console.log(JSON.stringify(configStore.trustStore.list(), null, 2));
+        return 0;
+      }
+      const target = path.resolve(flags.positional[1] ?? flags.cwd ?? process.cwd());
+      const isDir = fs.existsSync(target) && fs.statSync(target).isDirectory();
+      const project = configStore.loadProjectConfig(isDir ? target : path.dirname(target));
+      if (flags.revoke) {
+        // A file that is gone or broken must still be revocable by its path.
+        const file = isDir ? project?.filePath : target;
+        if (!file || !configStore.trustStore.revoke(file)) {
+          console.error(`Not trusted: ${displaySafe(file ?? target)}`);
+          return 1;
+        }
+        await notifyDaemonReload();
+        console.log(`Revoked trust for ${displaySafe(file)}`);
+        return 0;
+      }
+      if (!project || (!isDir && path.basename(project.filePath) !== path.basename(target))) {
+        console.error(`No usable project config at ${displaySafe(target)}`);
+        return 1;
+      }
+      console.log(`Project file: ${displaySafe(project.filePath)}\nTrusting it allows these sub-MCPs to run:`);
+      const secretNames = new Set<string>();
+      for (const [name, mcp] of Object.entries(project.mcps)) {
+        console.log(`\n${displaySafe(name)}\n  ${describeLaunch(mcp).split('\n').join('\n  ')}`);
+        for (const secret of collectSecretRefs(mcp)) secretNames.add(secret);
+      }
+      console.log(
+        `\nSecrets they would receive: ${secretNames.size > 0 ? [...secretNames].join(', ') : 'none'}\nAny later edit of the file revokes this trust.`,
+      );
+      if (flags.dryRun) return 0;
+      if (!(await confirm('Trust this file?', flags.yes))) {
+        console.log('Not trusted.');
+        return 1;
+      }
+      // The hash of what was printed, not of whatever the file holds by now.
+      configStore.trustStore.trust(project.filePath, project.sha256);
+      await notifyDaemonReload();
+      console.log(`Trusted ${displaySafe(project.filePath)}`);
+      return 0;
+    }
+
+    case 'approvals':
+    case 'approve':
+    case 'reject': {
+      const { socketPath } = configStore.load().daemon;
+      let approvals: Array<{ id: string; kind: string; summary: string; target: string; expiresAt: string }>;
+      try {
+        if (!canProbeIpcPath(socketPath)) throw new Error('no socket');
+        ({ approvals } = (await sendSingleDaemonRpc(socketPath, 'daemon/approvals')) as {
+          approvals: typeof approvals;
+        });
+      } catch {
+        console.error('The daemon is not running, so nothing is waiting for approval.');
+        return 1;
+      }
+      const show = (a: (typeof approvals)[number]) =>
+        console.log(`${a.id}  [${a.kind}]  ${a.summary}\n  ${a.target.split('\n').join('\n  ')}\n  expires ${a.expiresAt}`);
+
+      if (cmd === 'approvals') {
+        if (flags.json) console.log(JSON.stringify(approvals, null, 2));
+        else if (approvals.length === 0) console.log('Nothing is waiting for approval.');
+        else approvals.forEach(show);
+        return 0;
+      }
+      const id = flags.positional[1];
+      const item = approvals.find((a) => a.id === id);
+      if (!item) {
+        console.error(
+          id
+            ? `No pending approval "${displaySafe(id)}". It may have expired. List them: meta-agentic-mcp approvals`
+            : `Usage: meta-agentic-mcp ${cmd} <id>`,
+        );
+        return 1;
+      }
+      show(item);
+      if (cmd === 'approve' && !(await confirm('Approve?', flags.yes))) {
+        console.log('Still pending.');
+        return 1;
+      }
+      const res = (await sendSingleDaemonRpc(
+        socketPath,
+        'daemon/manage',
+        { action: cmd, approvalId: id },
+        APPROVE_TIMEOUT_MS,
+      )) as { isError?: boolean; content: Array<{ text?: string }> };
+      console.log(res.content.map((c) => c.text ?? '').join('\n'));
+      return res.isError ? 1 : 0;
+    }
+
     case 'doctor': {
-      const report = runDoctor(homeDir);
+      const report = runDoctor(homeDir, flags.cwd ?? process.cwd());
       if (flags.json) {
         console.log(JSON.stringify(report, null, 2));
       } else {
@@ -373,16 +486,6 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         secretStore,
         config: cfg.memory,
       });
-
-      const notifyDaemonReload = async () => {
-        if (canProbeIpcPath(cfg.daemon.socketPath)) {
-          try {
-            await sendSingleDaemonRpc(cfg.daemon.socketPath, 'daemon/manage', { action: 'reload' });
-          } catch {
-            // daemon not running
-          }
-        }
-      };
 
       if (sub === 'list') {
         const limit = flags.limit ? Number(flags.limit) : 10;
@@ -547,7 +650,19 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
   }
 }
 
+/** Asks on a terminal. Without one the command itself is the decision, so scripts and CI keep working. */
+async function confirm(question: string, yes: boolean): Promise<boolean> {
+  if (yes || !process.stdin.isTTY || !process.stdout.isTTY) return true;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await new Promise<string>((resolve) => rl.question(`${question} [y/N] `, resolve));
+  rl.close();
+  return /^y(es)?$/i.test(answer.trim());
+}
+
 interface ParsedFlags {
+  yes: boolean;
+  revoke: boolean;
+  list: boolean;
   positional: string[];
   home?: string;
   userHome?: string;
@@ -583,6 +698,9 @@ interface ParsedFlags {
 function parseFlags(argv: string[]): ParsedFlags {
   const out: ParsedFlags = {
     positional: [],
+    yes: false,
+    revoke: false,
+    list: false,
     dryRun: false,
     restore: false,
     json: false,
@@ -593,6 +711,9 @@ function parseFlags(argv: string[]): ParsedFlags {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') out.dryRun = true;
+    else if (a === '--yes' || a === '-y') out.yes = true;
+    else if (a === '--revoke') out.revoke = true;
+    else if (a === '--list') out.list = true;
     else if (a === '--restore') out.restore = true;
     else if (a === '--json') out.json = true;
     else if (a === '--all') out.all = true;

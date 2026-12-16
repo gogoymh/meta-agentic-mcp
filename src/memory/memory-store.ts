@@ -535,7 +535,13 @@ export class MemoryStore {
         fastPathHits: typeof parsed.fastPathHits === 'number' ? parsed.fastPathHits : 0,
         mcps: parsed.mcps ?? {},
         tools: parsed.tools ?? {},
-        routes: parsed.routes ?? {},
+        routes: Object.fromEntries(
+          Object.entries(parsed.routes ?? {}).map(([key, route]) => [
+            key,
+            // Keys written while the retired default model was part of them must keep matching.
+            { ...route, lastBackend: route.lastBackend?.replace(/:claude-3-5-haiku-latest$/, ':') },
+          ]),
+        ),
         shortcuts: parsed.shortcuts ?? {},
       };
     } catch {

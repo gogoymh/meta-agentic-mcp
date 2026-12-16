@@ -64,6 +64,11 @@ test('Lazy start, idle sleep, project cwd/.meta-agentic-mcp.json scope isolation
 
   const daemon = new AgenticDaemon({ homeDir, config: cfg, useKeychain: false });
   daemon.secretStore.set('LAZY_SECRET', 'sk-lazy-audit-secret-7777777');
+  // Project files run commands, so the user has to trust each one first
+  for (const proj of [projA, projB]) {
+    const project = daemon.configStore.loadProjectConfig(proj)!;
+    daemon.configStore.trustStore.trust(project.filePath, project.sha256);
+  }
   await daemon.start();
 
   try {

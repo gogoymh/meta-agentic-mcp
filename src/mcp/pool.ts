@@ -3,20 +3,77 @@ import {
   CachedToolMetadata,
   McpToolCallResult,
   McpToolDefinition,
+  QuarantineRecord,
   ReverseRequestHandler,
   RiskLevel,
   SubMcpConfig,
 } from '../config/types.js';
 import { SecretStore } from '../config/secrets.js';
-import { ConfigStore } from '../config/store.js';
+import { ConfigStore, UntrustedProject } from '../config/store.js';
 import { AuditLogger } from '../logging/audit.js';
-import { classifyTools, computeSchemaHash, RiskClassifierFn } from '../security/risk-labeler.js';
-import { SubMcpClient } from './client-interface.js';
+import {
+  classifyTools,
+  computeSchemaHash,
+  detectSchemaChanges,
+  findQuarantined,
+  fingerprintDefinition,
+  isPoisonedDefinition,
+  RiskClassifierFn,
+} from '../security/risk-labeler.js';
+import { displaySafe } from '../util/display.js';
+import { closestNames } from '../util/similar.js';
+import { McpFeature, McpRpcError, RequestOptions, SubMcpClient } from './client-interface.js';
 import { StdioMcpClient } from './stdio-client.js';
 import { HttpMcpClient } from './http-client.js';
 
+const FEATURE_LIST_TTL_MS = 60_000;
+const TOOLS_CHANGED_DEBOUNCE_MS = 1_000;
+const MAX_ACCEPTED_FINGERPRINTS = 500;
+
+/** A resource, resource template or prompt as listed by a sub-MCP. */
+export interface FeatureItem {
+  name?: string;
+  title?: string;
+  description?: string;
+  uri?: string;
+  uriTemplate?: string;
+  mimeType?: string;
+  arguments?: Array<{ name: string; description?: string; required?: boolean }>;
+}
+
+export interface FeatureListing {
+  items: FeatureItem[];
+  /** Keyed by URI, URI template or prompt name. */
+  quarantined: Record<string, QuarantineRecord>;
+}
+
+/**
+ * Decides whether a call may run, given the tool definitions as they are now. Returns the reply
+ * to send instead when it may not. `resend` = the call was already allowed once in this request.
+ */
+export type CallGate = (
+  meta: CachedToolMetadata,
+  stage: 'call' | 'resend',
+) => Promise<McpToolCallResult | null>;
+
+/** Global MCPs keep their plain name (the original cache layout); project MCPs never share it. */
+export function toolCacheKey(mcp: Pick<SubMcpConfig, 'name' | 'scope' | 'projectRoot'>): string {
+  return mcp.scope === 'project' && mcp.projectRoot ? `${mcp.name}@project:${mcp.projectRoot}` : mcp.name;
+}
+
+export function featureItemKey(item: FeatureItem): string {
+  return item.uri ?? item.uriTemplate ?? item.name ?? '';
+}
+
+class BlockedBeforeResend extends Error {
+  constructor(public readonly reply: McpToolCallResult) {
+    super('Call blocked after the sub-MCP reconnected');
+  }
+}
+
 export interface PoolInstance {
   key: string;
+  cacheKey: string;
   mcpName: string;
   config: SubMcpConfig;
   client: SubMcpClient;
@@ -28,10 +85,12 @@ export interface PoolInstance {
   state: 'running' | 'swapping' | 'closed' | 'error';
   lastError?: string;
   idleWaiters: Array<() => void>;
+  featureLists: Map<McpFeature, { at: number; listing: FeatureListing }>;
 }
 
 export interface PoolStatusSnapshot {
   key: string;
+  cacheKey: string;
   mcpName: string;
   transport: 'stdio' | 'http';
   sessionMode: 'shared' | 'per-session';
@@ -55,6 +114,7 @@ export class SubMcpPool {
   private idleTimer: NodeJS.Timeout | null = null;
   private agentRiskClassifier?: RiskClassifierFn;
   private onToolsChanged?: (mcpName: string) => void;
+  private onQuarantine?: (mcp: SubMcpConfig, records: Record<string, QuarantineRecord>) => void;
 
   constructor(
     config: AgenticConfig,
@@ -67,6 +127,10 @@ export class SubMcpPool {
     this.secretStore = secretStore;
     this.auditLogger = auditLogger;
     this.toolCache = configStore.loadToolCache();
+    // Caches written before quarantine existed were never scanned.
+    for (const meta of Object.values(this.toolCache)) {
+      meta.quarantined ??= findQuarantined(meta.tools ?? [], meta.acceptedFingerprints);
+    }
   }
 
   public setAgentRiskClassifier(fn: RiskClassifierFn): void {
@@ -77,8 +141,45 @@ export class SubMcpPool {
     this.onToolsChanged = fn;
   }
 
+  /** Called whenever flagged definitions are withheld, so someone can ask the user about them. */
+  public setOnQuarantine(
+    fn: (mcp: SubMcpConfig, records: Record<string, QuarantineRecord>) => void,
+  ): void {
+    this.onQuarantine = fn;
+  }
+
   public updateConfig(config: AgenticConfig): void {
     this.config = config;
+    void this.closeUntrustedInstances();
+  }
+
+  /** Stops project sub-MCPs whose file was revoked or edited after they started. */
+  public async closeUntrustedInstances(): Promise<void> {
+    for (const [key, inst] of this.instances.entries()) {
+      if (inst.config.scope !== 'project') continue;
+      const project = this.configStore.loadProjectConfig(inst.config.projectRoot);
+      if (project?.trusted && project.mcps[inst.mcpName]) continue;
+      inst.state = 'closed';
+      this.instances.delete(key);
+      await inst.client.close();
+    }
+  }
+
+  public getUntrustedProject(cwd?: string): UntrustedProject | null {
+    return this.configStore.getUntrustedProject(cwd);
+  }
+
+  /** Why a name cannot be used: unknown, or waiting for the user to trust the project file. */
+  public describeMissingMcp(mcpName: string, cwd?: string): string {
+    const untrusted = this.configStore.getUntrustedProject(cwd);
+    if (untrusted?.mcps.includes(mcpName)) {
+      return (
+        `Sub-MCP "${displaySafe(mcpName, 64)}" is defined in an untrusted project file (${displaySafe(untrusted.file)}) and was not started. ` +
+        `Ask the user to review it and run \`${untrusted.command}\`.`
+      );
+    }
+    const close = closestNames(mcpName, Object.keys(this.getEffectiveMcps(cwd)));
+    return `Unknown sub-MCP "${mcpName}".${close.length > 0 ? ` Closest names: ${close.join(', ')}.` : ''}`;
   }
 
   public startIdleReaper(intervalMs = 5_000): void {
@@ -100,8 +201,30 @@ export class SubMcpPool {
     return this.configStore.resolveEffectiveMcps(this.config, cwd);
   }
 
-  public getCachedMetadata(mcpName: string): CachedToolMetadata | undefined {
-    return this.toolCache[mcpName];
+  /** A plain name means the global MCP; pass the config to address a project one. */
+  public getCachedMetadata(mcp: string | SubMcpConfig): CachedToolMetadata | undefined {
+    return this.toolCache[typeof mcp === 'string' ? mcp : toolCacheKey(mcp)];
+  }
+
+  public forgetMetadata(mcpName: string): void {
+    if (!this.toolCache[mcpName]) return;
+    delete this.toolCache[mcpName];
+    this.configStore.saveToolCache(this.toolCache);
+  }
+
+  /** Releases definitions the user approved. Only these exact fingerprints are allowed from now on. */
+  public acceptQuarantined(cacheKey: string, fingerprints: string[]): string[] {
+    const meta = this.toolCache[cacheKey];
+    if (!meta) return [];
+    const before = Object.keys(meta.quarantined ?? {});
+    meta.acceptedFingerprints = mergeFingerprints(meta.acceptedFingerprints, fingerprints);
+    meta.quarantined = findQuarantined(meta.tools, meta.acceptedFingerprints, meta.quarantined);
+    this.configStore.saveToolCache(this.toolCache);
+    for (const inst of this.instances.values()) {
+      if (inst.cacheKey === cacheKey) inst.featureLists.clear();
+    }
+    this.onToolsChanged?.(meta.mcpName);
+    return before.filter((name) => !meta.quarantined?.[name]);
   }
 
   public getAllCachedMetadata(): Record<string, CachedToolMetadata> {
@@ -150,6 +273,7 @@ export class SubMcpPool {
   public getStatusSnapshots(): PoolStatusSnapshot[] {
     return [...this.instances.values()].map((inst) => ({
       key: inst.key,
+      cacheKey: inst.cacheKey,
       mcpName: inst.mcpName,
       transport: inst.config.transport,
       sessionMode: inst.config.sessionMode,
@@ -182,7 +306,7 @@ export class SubMcpPool {
     const mcps = this.getEffectiveMcps(opts?.cwd);
     const mcp = mcps[mcpName];
     if (!mcp) {
-      throw new Error(`Unknown sub-MCP: "${mcpName}"`);
+      throw new Error(this.describeMissingMcp(mcpName, opts?.cwd));
     }
     if (!mcp.enabled) {
       throw new Error(`Sub-MCP "${mcpName}" is disabled`);
@@ -190,7 +314,13 @@ export class SubMcpPool {
 
     const key = this.getInstanceKey(mcp, opts?.sessionId, opts?.cwd);
     const existing = this.instances.get(key);
-    if (existing && existing.client.isConnected() && existing.state === 'running') {
+    const usable = existing && existing.client.isConnected() && existing.state === 'running';
+    if (usable && mcp.scope === 'project' && existing.inFlight === 0 && !sameLaunch(existing.config, mcp)) {
+      // The project file changed and was trusted again: do not keep serving the old command.
+      existing.state = 'closed';
+      this.instances.delete(key);
+      await existing.client.close();
+    } else if (usable) {
       existing.lastUsedAt = Date.now();
       return existing;
     }
@@ -203,29 +333,18 @@ export class SubMcpPool {
     const connectPromise = (async (): Promise<PoolInstance> => {
       const client = this.createClient(mcp, opts?.cwd);
       await client.connect(mcp.callTimeoutMs ?? this.config.daemon.defaultCallTimeoutMs);
-      const now = Date.now();
-      const inst: PoolInstance = {
-        key,
-        mcpName,
-        config: mcp,
-        client,
+      try {
+        // Scan the definitions before anyone can reach the instance.
+        await this.refreshMetadataFromClient(mcp, client);
+      } catch (err) {
+        await client.close();
+        throw err;
+      }
+      const inst = this.createInstance(key, mcp, client, {
         sessionId: mcp.sessionMode === 'per-session' ? opts?.sessionId : undefined,
         cwd: opts?.cwd ?? mcp.projectRoot,
-        inFlight: 0,
-        lastUsedAt: now,
-        startedAt: now,
-        state: 'running',
-        idleWaiters: [],
-      };
-
-      client.onClose(() => {
-        if (this.instances.get(key) === inst) {
-          inst.state = 'closed';
-        }
       });
-
       this.instances.set(key, inst);
-      await this.refreshMetadataFromClient(mcp, client);
       return inst;
     })();
 
@@ -237,20 +356,87 @@ export class SubMcpPool {
     }
   }
 
+  private createInstance(
+    key: string,
+    mcp: SubMcpConfig,
+    client: SubMcpClient,
+    owner: { sessionId?: string; cwd?: string } = {},
+  ): PoolInstance {
+    const now = Date.now();
+    const inst: PoolInstance = {
+      key,
+      cacheKey: toolCacheKey(mcp),
+      mcpName: mcp.name,
+      config: mcp,
+      client,
+      ...owner,
+      inFlight: 0,
+      lastUsedAt: now,
+      startedAt: now,
+      state: 'running',
+      idleWaiters: [],
+      featureLists: new Map(),
+    };
+    client.onClose(() => {
+      if (this.instances.get(key) === inst) inst.state = 'closed';
+    });
+    let refreshQueued = false;
+    client.onToolsListChanged(() => {
+      if (refreshQueued) return;
+      refreshQueued = true;
+      setTimeout(() => {
+        refreshQueued = false;
+        if (this.instances.get(key) !== inst || inst.state !== 'running') return;
+        this.refreshMetadataFromClient(inst.config, client).catch((err) => {
+          inst.lastError = err instanceof Error ? err.message : String(err);
+        });
+      }, TOOLS_CHANGED_DEBOUNCE_MS).unref();
+    });
+    return inst;
+  }
+
+  private async fetchTools(client: SubMcpClient, timeoutMs: number): Promise<McpToolDefinition[]> {
+    try {
+      return await client.listTools(timeoutMs);
+    } catch (err) {
+      // Servers that only offer resources or prompts do not implement tools/list.
+      if (err instanceof McpRpcError && err.code === -32601 && client.getFeatures().length > 0) return [];
+      throw err;
+    }
+  }
+
   public async refreshMetadataFromClient(
     mcp: SubMcpConfig,
     client: SubMcpClient,
   ): Promise<CachedToolMetadata> {
-    const tools = await client.listTools(mcp.callTimeoutMs ?? 15_000);
-    const schemaHash = computeSchemaHash(tools);
-    const existing = this.toolCache[mcp.name];
-    let riskLabels: Record<string, RiskLevel>;
+    const tools = await this.fetchTools(client, mcp.callTimeoutMs ?? 15_000);
+    return this.storeMetadata(mcp, tools, client.getFeatures());
+  }
 
-    if (existing && existing.schemaHash === schemaHash && !mcp.toolRiskOverrides) {
-      riskLabels = existing.riskLabels;
-    } else {
-      riskLabels = await classifyTools(tools, mcp.toolRiskOverrides, this.agentRiskClassifier);
-    }
+  /**
+   * The single place tool definitions enter the hub: every start, refresh, install and update.
+   * Labels risk, compares with the last known definitions and withholds poisoned ones.
+   */
+  private async storeMetadata(
+    mcp: SubMcpConfig,
+    tools: McpToolDefinition[],
+    features: string[],
+    options?: { accept?: string[] },
+  ): Promise<CachedToolMetadata> {
+    const cacheKey = toolCacheKey(mcp);
+    const schemaHash = computeSchemaHash(tools);
+    const known = this.toolCache[cacheKey];
+    const riskLabels: Record<string, RiskLevel> =
+      known && known.schemaHash === schemaHash && !mcp.toolRiskOverrides
+        ? known.riskLabels
+        : await classifyTools(tools, mcp.toolRiskOverrides, this.agentRiskClassifier);
+
+    // Read again: another refresh may have finished while the classifier ran.
+    const existing = this.toolCache[cacheKey];
+    const changed = !existing || existing.schemaHash !== schemaHash;
+    const acceptedFingerprints = mergeFingerprints(existing?.acceptedFingerprints, options?.accept ?? []);
+    const quarantined = findQuarantined(tools, acceptedFingerprints, existing?.quarantined);
+    const diff = existing && changed ? detectSchemaChanges(existing.tools, tools, riskLabels) : undefined;
 
     const metadata: CachedToolMetadata = {
       mcpName: mcp.name,
@@ -259,16 +445,53 @@ export class SubMcpPool {
       updatedAt: new Date().toISOString(),
       tools,
       riskLabels,
+      scope: mcp.scope ?? 'global',
+      projectRoot: mcp.projectRoot,
+      features,
+      quarantined,
+      acceptedFingerprints,
+      lastChange: diff?.changed
+        ? {
+            at: new Date().toISOString(),
+            added: diff.addedTools,
+            removed: diff.removedTools,
+            modified: diff.modifiedTools,
+            newHighRisk: diff.newHighRiskTools,
+          }
+        : existing?.lastChange,
     };
-
-    const changed = !existing || existing.schemaHash !== schemaHash;
-    this.toolCache[mcp.name] = metadata;
+    this.toolCache[cacheKey] = metadata;
     this.configStore.saveToolCache(this.toolCache);
 
-    if (changed && this.onToolsChanged) {
-      this.onToolsChanged(mcp.name);
+    if (diff?.changed) {
+      this.auditLogger.log({
+        event: 'security',
+        mcpName: mcp.name,
+        status: 'ok',
+        message:
+          `Tool list changed: +${diff.addedTools.length} -${diff.removedTools.length} ~${diff.modifiedTools.length}` +
+          (diff.newHighRiskTools.length > 0 ? `; new high-risk tools: ${diff.newHighRiskTools.join(', ')}` : ''),
+        details: { added: diff.addedTools, removed: diff.removedTools, modified: diff.modifiedTools },
+      });
     }
+    const fresh = Object.fromEntries(
+      Object.entries(quarantined).filter(
+        ([name, rec]) => existing?.quarantined?.[name]?.fingerprint !== rec.fingerprint,
+      ),
+    );
+    if (Object.keys(fresh).length > 0) this.reportQuarantine(mcp, fresh);
+    if (changed) this.onToolsChanged?.(mcp.name);
     return metadata;
+  }
+
+  private reportQuarantine(mcp: SubMcpConfig, records: Record<string, QuarantineRecord>): void {
+    this.auditLogger.log({
+      event: 'security',
+      mcpName: mcp.name,
+      status: 'blocked',
+      message: `Quarantined poisoned definitions: ${Object.keys(records).join(', ')}`,
+    });
+    this.onQuarantine?.(mcp, records);
   }
 
   public async ensureToolsKnown(
@@ -278,20 +501,19 @@ export class SubMcpPool {
     const mcps = this.getEffectiveMcps(opts?.cwd);
     const mcp = mcps[mcpName];
     if (!mcp) {
-      throw new Error(`Unknown sub-MCP: "${mcpName}"`);
+      throw new Error(this.describeMissingMcp(mcpName, opts?.cwd));
     }
-    if (!opts?.forceRefresh && this.toolCache[mcpName]) {
+    const cached = this.toolCache[toolCacheKey(mcp)];
+    if (!opts?.forceRefresh && cached) {
       // Apply any fresh user overrides immediately
       if (mcp.toolRiskOverrides) {
-        this.toolCache[mcpName].riskLabels = {
-          ...this.toolCache[mcpName].riskLabels,
-          ...mcp.toolRiskOverrides,
-        };
+        cached.riskLabels = { ...cached.riskLabels, ...mcp.toolRiskOverrides };
       }
-      return this.toolCache[mcpName];
+      return cached;
     }
     const inst = await this.getOrStartInstance(mcpName, opts);
-    return this.refreshMetadataFromClient(mcp, inst.client);
+    if (opts?.forceRefresh) return this.refreshMetadataFromClient(mcp, inst.client);
+    return this.toolCache[inst.cacheKey];
   }
 
   public async callTool(
@@ -304,9 +526,10 @@ export class SubMcpPool {
       signal?: AbortSignal;
       timeoutMs?: number;
       reverseHandler?: ReverseRequestHandler;
+      gate?: CallGate;
     },
   ): Promise<McpToolCallResult> {
-    const start = Date.now();
+    let start = Date.now();
     const inst = await this.getOrStartInstance(mcpName, {
       sessionId: opts?.sessionId,
       cwd: opts?.cwd,
@@ -314,14 +537,32 @@ export class SubMcpPool {
 
     inst.inFlight += 1;
     inst.lastUsedAt = Date.now();
+    // Checked against the definitions of the running instance, not the ones cached before it started.
+    const check = async (stage: 'call' | 'resend'): Promise<McpToolCallResult | null> => {
+      const meta = this.toolCache[inst.cacheKey];
+      const blocked = opts?.gate ? await opts.gate(meta, stage) : null;
+      if (!blocked && meta.quarantined?.[toolName]) {
+        throw new Error(`Tool "${mcpName}.${toolName}" is quarantined`);
+      }
+      return blocked;
+    };
     try {
+      const gateStart = Date.now();
+      const blocked = await check('call');
+      if (blocked) return blocked;
+      start += Date.now() - gateStart; // time a person spent deciding is not tool latency
       const result = await inst.client.callTool(toolName, args, {
+        revalidate: async () => {
+          await this.refreshMetadataFromClient(inst.config, inst.client);
+          const nowBlocked = await check('resend');
+          if (nowBlocked) throw new BlockedBeforeResend(nowBlocked);
+        },
         signal: opts?.signal,
         timeoutMs: opts?.timeoutMs ?? inst.config.callTimeoutMs ?? this.config.daemon.defaultCallTimeoutMs,
         reverseHandler: opts?.reverseHandler,
       });
       inst.lastUsedAt = Date.now();
-      const riskLevel = this.toolCache[mcpName]?.riskLabels[toolName];
+      const riskLevel = this.toolCache[inst.cacheKey]?.riskLabels[toolName];
       this.auditLogger.log({
         event: 'tool_call',
         sessionId: opts?.sessionId,
@@ -334,6 +575,7 @@ export class SubMcpPool {
       });
       return result;
     } catch (err) {
+      if (err instanceof BlockedBeforeResend) return err.reply;
       const message = err instanceof Error ? err.message : String(err);
       inst.lastError = message;
       const isCancelled = /cancelled/i.test(message);
@@ -349,12 +591,97 @@ export class SubMcpPool {
       });
       throw err;
     } finally {
-      inst.inFlight = Math.max(0, inst.inFlight - 1);
-      if (inst.inFlight === 0 && inst.idleWaiters.length > 0) {
-        const waiters = inst.idleWaiters.splice(0);
-        for (const w of waiters) w();
-      }
+      this.releaseInFlight(inst);
     }
+  }
+
+  private releaseInFlight(inst: PoolInstance): void {
+    inst.inFlight = Math.max(0, inst.inFlight - 1);
+    if (inst.inFlight === 0 && inst.idleWaiters.length > 0) {
+      for (const w of inst.idleWaiters.splice(0)) w();
+    }
+  }
+
+  /**
+   * Runs a resources/prompts request on a sub-MCP that declares the feature. The listing is passed
+   * along so the caller can refuse entries whose description is poisoned.
+   */
+  public async useFeature<T>(
+    mcpName: string,
+    feature: McpFeature,
+    label: string,
+    run: (client: SubMcpClient, listing: FeatureListing, options: RequestOptions) => Promise<T>,
+    opts?: { sessionId?: string; cwd?: string; signal?: AbortSignal },
+  ): Promise<T> {
+    const start = Date.now();
+    const inst = await this.getOrStartInstance(mcpName, opts);
+    const options: RequestOptions = {
+      signal: opts?.signal,
+      timeoutMs: inst.config.callTimeoutMs ?? this.config.daemon.defaultCallTimeoutMs,
+    };
+    const log = (status: 'ok' | 'error', message?: string) =>
+      this.auditLogger.log({
+        event: 'tool_call',
+        sessionId: opts?.sessionId,
+        cwd: opts?.cwd,
+        mcpName,
+        toolName: label,
+        riskLevel: 'read',
+        status,
+        durationMs: Date.now() - start,
+        message,
+      });
+    inst.inFlight += 1;
+    inst.lastUsedAt = Date.now();
+    try {
+      if (!inst.client.getFeatures().includes(feature)) {
+        throw new Error(`Sub-MCP "${mcpName}" does not offer ${feature}.`);
+      }
+      const result = await run(inst.client, await this.listFeature(inst, feature, options), options);
+      inst.lastUsedAt = Date.now();
+      log('ok');
+      return result;
+    } catch (err) {
+      log('error', err instanceof Error ? err.message : String(err));
+      throw err;
+    } finally {
+      this.releaseInFlight(inst);
+    }
+  }
+
+  private async listFeature(
+    inst: PoolInstance,
+    feature: McpFeature,
+    options: RequestOptions,
+  ): Promise<FeatureListing> {
+    const cached = inst.featureLists.get(feature);
+    if (cached && Date.now() - cached.at < FEATURE_LIST_TTL_MS) return cached.listing;
+    const items = await inst.client.listAll<FeatureItem>(`${feature}/list`, feature, options);
+    if (feature === 'resources') {
+      // Optional method: many servers only have fixed resources.
+      items.push(
+        ...(await inst.client
+          .listAll<FeatureItem>('resources/templates/list', 'resourceTemplates', options)
+          .catch(() => [])),
+      );
+    }
+    const accepted = this.toolCache[inst.cacheKey]?.acceptedFingerprints ?? [];
+    const quarantined: Record<string, QuarantineRecord> = {};
+    for (const item of items) {
+      if (!isPoisonedDefinition({ description: JSON.stringify(item) })) continue;
+      const fingerprint = fingerprintDefinition(item);
+      if (accepted.includes(fingerprint)) continue;
+      quarantined[featureItemKey(item)] = {
+        reason: 'Definition contains instructions aimed at the model',
+        fingerprint,
+        since: new Date().toISOString(),
+        excerpt: displaySafe(item.description ?? '', 300),
+      };
+    }
+    const listing = { items, quarantined };
+    inst.featureLists.set(feature, { at: Date.now(), listing });
+    if (Object.keys(quarantined).length > 0) this.reportQuarantine(inst.config, quarantined);
+    return listing;
   }
 
   /**
@@ -389,7 +716,7 @@ export class SubMcpPool {
   public async hotSwap(
     mcpName: string,
     newConfig: SubMcpConfig,
-    options?: { maxWaitIdleMs?: number },
+    options?: { maxWaitIdleMs?: number; acceptFingerprints?: string[] },
   ): Promise<{ tools: McpToolDefinition[]; metadata: CachedToolMetadata }> {
     const idle = await this.waitForIdle(mcpName, options?.maxWaitIdleMs ?? 15_000);
     if (!idle) {
@@ -400,43 +727,15 @@ export class SubMcpPool {
     const stagedClient = this.createClient(newConfig);
     try {
       await stagedClient.connect(newConfig.callTimeoutMs ?? 15_000);
-      const tools = await stagedClient.listTools(newConfig.callTimeoutMs ?? 15_000);
-      const schemaHash = computeSchemaHash(tools);
-      const riskLabels = await classifyTools(tools, newConfig.toolRiskOverrides, this.agentRiskClassifier);
-
-      const metadata: CachedToolMetadata = {
-        mcpName,
-        version: newConfig.currentVersion,
-        schemaHash,
-        updatedAt: new Date().toISOString(),
-        tools,
-        riskLabels,
-      };
+      const tools = await this.fetchTools(stagedClient, newConfig.callTimeoutMs ?? 15_000);
+      const metadata = await this.storeMetadata(newConfig, tools, stagedClient.getFeatures(), {
+        accept: options?.acceptFingerprints,
+      });
 
       // 2. Swap active shared instance atomically
       const key = this.getInstanceKey(newConfig);
       const oldInst = this.instances.get(key);
-      const now = Date.now();
-      const nextInst: PoolInstance = {
-        key,
-        mcpName,
-        config: newConfig,
-        client: stagedClient,
-        inFlight: 0,
-        lastUsedAt: now,
-        startedAt: now,
-        state: 'running',
-        idleWaiters: [],
-      };
-      stagedClient.onClose(() => {
-        if (this.instances.get(key) === nextInst) {
-          nextInst.state = 'closed';
-        }
-      });
-
-      this.instances.set(key, nextInst);
-      this.toolCache[mcpName] = metadata;
-      this.configStore.saveToolCache(this.toolCache);
+      this.instances.set(key, this.createInstance(key, newConfig, stagedClient));
 
       // 3. Retire old instance cleanly
       if (oldInst) {
@@ -444,9 +743,7 @@ export class SubMcpPool {
         await oldInst.client.close();
       }
 
-      if (this.onToolsChanged) {
-        this.onToolsChanged(mcpName);
-      }
+      this.onToolsChanged?.(mcpName);
       return { tools, metadata };
     } catch (err) {
       await stagedClient.close();
@@ -503,4 +800,14 @@ export class SubMcpPool {
     this.instances.clear();
     await Promise.all(all.map((inst) => inst.client.close()));
   }
+}
+
+function mergeFingerprints(existing: string[] | undefined, added: string[]): string[] {
+  return [...new Set([...(existing ?? []), ...added])].slice(-MAX_ACCEPTED_FINGERPRINTS);
+}
+
+function sameLaunch(a: SubMcpConfig, b: SubMcpConfig): boolean {
+  const key = (m: SubMcpConfig) =>
+    JSON.stringify([m.transport, m.command, m.args, m.cwd, m.env, m.url, m.headers, m.authType, m.oauth]);
+  return key(a) === key(b);
 }

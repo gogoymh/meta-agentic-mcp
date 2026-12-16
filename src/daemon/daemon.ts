@@ -7,7 +7,10 @@ import {
   AgenticConfig,
   JsonRpcRequest,
   JsonRpcResponse,
+  CachedToolMetadata,
   McpToolCallResult,
+  PendingApproval,
+  QuarantineRecord,
   ReverseRequestHandler,
   RiskLevel,
   SubMcpConfig,
@@ -15,11 +18,18 @@ import {
 import { atomicWriteFile, ConfigStore, normalizeSubMcpConfig } from '../config/store.js';
 import { SecretStore } from '../config/secrets.js';
 import { AuditLogger } from '../logging/audit.js';
-import { SubMcpPool } from '../mcp/pool.js';
+import { FeatureItem, featureItemKey, SubMcpPool, toolCacheKey } from '../mcp/pool.js';
 import { MemoryStore } from '../memory/memory-store.js';
 import { AutoUpdater, VersionResolver } from '../updater/updater.js';
-import { InternalRouter } from '../router/router.js';
-import { ApprovalManager, detectInlineSecretsInManageArgs } from '../security/approval.js';
+import { InternalRouter, RequestApproval } from '../router/router.js';
+import { MAX_BATCH_STEPS, parseArguments, parseBatch, runBatch } from '../router/batch.js';
+import { rankTools } from '../router/shortlist.js';
+import { localNameFor, RegistryClient } from '../discovery/registry.js';
+import { ApprovalManager, detectInlineSecretsInManageArgs, fingerprintCall } from '../security/approval.js';
+import { wrapUntrustedData } from '../security/prompt-guard.js';
+import { describeLaunch, displaySafe, shellQuote } from '../util/display.js';
+import { DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MAX_LINE_CHARS, LineBuffer } from '../util/line-buffer.js';
+import { buildStatus, describeTool, searchTools, StatusContext, summarizeApproval } from './status.js';
 import { META_TOOLS } from './meta-tools.js';
 import {
   applyIpcPermissions,
@@ -28,10 +38,32 @@ import {
   resolveIpcPath,
 } from './ipc.js';
 
+/** Long enough for a person to notice, read and decide. */
+const ELICITATION_TIMEOUT_MS = 10 * 60 * 1000;
+const ROOTS_TIMEOUT_MS = 15_000;
+const MAX_SHOWN_ARGUMENT_CHARS = 4_000;
+const MAX_LISTED_ITEMS = 100;
+const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+const PROTOCOL_VERSIONS = new Set([DEFAULT_PROTOCOL_VERSION, '2024-11-05', '2025-06-18', '2025-11-25']);
+
+/** Manage actions that change what runs or what is allowed, so the user decides. */
+const APPROVAL_ACTIONS = new Set([
+  'install',
+  'remove',
+  'set_auto_update',
+  'pin',
+  'unpin',
+  'set_read_only',
+  'set_preserve_raw',
+  'set_risk_override',
+]);
+
 interface ClientSession {
   id: string;
   socket: net.Socket;
-  buffer: string;
+  buffer: LineBuffer;
+  /** Approval questions are asked one at a time. */
+  approvalQueue: Promise<unknown>;
   capabilities: Record<string, unknown>;
   inFlightControllers: Map<string | number, AbortController>;
   pendingReverseCalls: Map<
@@ -47,6 +79,9 @@ export interface DaemonOptions {
   versionResolver?: VersionResolver;
   useKeychain?: boolean;
   platform?: NodeJS.Platform;
+  maxIpcLineChars?: number;
+  maxHttpBodyBytes?: number;
+  elicitationTimeoutMs?: number;
 }
 
 export class AgenticDaemon {
@@ -67,15 +102,22 @@ export class AgenticDaemon {
   private readonly platform: NodeJS.Platform;
   private readonly sessions: Map<string, ClientSession> = new Map();
   private started = false;
+  private readonly maxIpcLineChars: number;
+  private readonly maxHttpBodyBytes: number;
+  private readonly elicitationTimeoutMs: number;
   private readonly startedAt = new Date().toISOString();
   private readonly version = '0.1.0';
 
   constructor(options: DaemonOptions = {}) {
     this.platform = options.platform ?? process.platform;
+    this.maxIpcLineChars = options.maxIpcLineChars ?? DEFAULT_MAX_LINE_CHARS;
+    this.maxHttpBodyBytes = options.maxHttpBodyBytes ?? DEFAULT_MAX_HTTP_BODY_BYTES;
+    this.elicitationTimeoutMs = options.elicitationTimeoutMs ?? ELICITATION_TIMEOUT_MS;
     this.configStore = new ConfigStore(options.homeDir);
     this.configStore.ensureDirs();
     this.config = options.config ?? this.configStore.load();
-    if (!this.configStore.exists()) {
+    const droppedLegacyFlag = !options.config && this.configStore.hasLegacyDestructiveFlag();
+    if (!this.configStore.exists() || droppedLegacyFlag) {
       this.configStore.save(this.config);
     }
 
@@ -91,7 +133,15 @@ export class AgenticDaemon {
       retentionDays: this.config.security.logRetentionDays,
       maskSecrets: this.config.security.maskSecretsInLogs,
     });
-    this.approvalManager = new ApprovalManager();
+    if (droppedLegacyFlag) {
+      this.auditLogger.log({
+        event: 'daemon',
+        status: 'ok',
+        message:
+          'security.requireApprovalForDestructive was saved as true by an older version that never enforced it; it is now false. Set it to true in config.json to require approval.',
+      });
+    }
+    this.approvalManager = new ApprovalManager(this.config.security.approvalTtlMinutes * 60_000);
     this.memoryStore = new MemoryStore({
       cacheDir: this.config.daemon.cacheDir,
       secretStore: this.secretStore,
@@ -114,6 +164,8 @@ export class AgenticDaemon {
       this.memoryStore,
     );
 
+    this.pool.setOnQuarantine((mcp, records) => this.requestQuarantineRelease(mcp, records));
+    this.router.setQuarantineHint((mcp, meta) => this.describeQuarantineRelease(mcp, meta));
     this.pool.setOnToolsChanged(() => {
       this.broadcastNotification('notifications/tools/list_changed', {});
     });
@@ -235,6 +287,7 @@ export class AgenticDaemon {
 
   public reloadConfig(): AgenticConfig {
     this.config = this.configStore.load();
+    this.approvalManager.setTtl(this.config.security.approvalTtlMinutes * 60_000);
     this.pool.updateConfig(this.config);
     this.updater.updateConfig(this.config);
     this.router.updateConfig(this.config);
@@ -292,7 +345,15 @@ export class AgenticDaemon {
 
     await new Promise<void>((resolve, reject) => {
       const server = http.createServer((req, res) => {
-        void this.handleHttpRequest(req, res);
+        this.handleHttpRequest(req, res).catch((err) => {
+          this.auditLogger.log({
+            event: 'daemon',
+            status: 'error',
+            message: `HTTP bridge request failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+          if (!res.headersSent) res.writeHead(500);
+          res.end();
+        });
       });
       server.once('error', reject);
       server.listen(this.config.daemon.httpBridge.port, '127.0.0.1', () => {
@@ -306,13 +367,7 @@ export class AgenticDaemon {
 
   private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     // 1. DNS Rebinding protection via Host header validation
-    const hostHeader = (req.headers.host ?? '').toLowerCase();
-    if (
-      hostHeader &&
-      !hostHeader.startsWith('127.0.0.1') &&
-      !hostHeader.startsWith('localhost') &&
-      !hostHeader.startsWith('[::1]')
-    ) {
+    if (!isLoopbackHostHeader(req.headers.host)) {
       res.writeHead(403, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: 'Forbidden host header (DNS rebinding blocked)' }));
       return;
@@ -327,8 +382,7 @@ export class AgenticDaemon {
     }
 
     // 3. Local bearer token verification
-    const auth = req.headers.authorization;
-    if (!this.httpToken || auth !== `Bearer ${this.httpToken}`) {
+    if (!this.httpToken || !constantTimeEquals(req.headers.authorization ?? '', `Bearer ${this.httpToken}`)) {
       res.writeHead(401, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: 'Unauthorized: invalid or missing local daemon token' }));
       return;
@@ -340,19 +394,15 @@ export class AgenticDaemon {
       return;
     }
 
-    const body = await new Promise<string>((resolve) => {
-      let acc = '';
-      req.setEncoding('utf8');
-      req.on('data', (chunk) => {
-        acc += chunk;
-      });
-      req.on('end', () => resolve(acc));
-    });
+    const body = await readBody(req, this.maxHttpBodyBytes);
+    if (body === null) {
+      res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+      res.end(JSON.stringify({ error: `Request body exceeds ${this.maxHttpBodyBytes} bytes` }));
+      return;
+    }
 
-    let rpcReq: JsonRpcRequest;
-    try {
-      rpcReq = JSON.parse(body) as JsonRpcRequest;
-    } catch {
+    const rpcReq = parseRpcObject(body) as JsonRpcRequest | null;
+    if (!rpcReq) {
       res.writeHead(400, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
       return;
@@ -368,7 +418,8 @@ export class AgenticDaemon {
     const session: ClientSession = {
       id: `sess_${crypto.randomBytes(6).toString('hex')}`,
       socket,
-      buffer: '',
+      buffer: new LineBuffer(this.maxIpcLineChars),
+      approvalQueue: Promise.resolve(),
       capabilities: {},
       inFlightControllers: new Map(),
       pendingReverseCalls: new Map(),
@@ -378,15 +429,16 @@ export class AgenticDaemon {
     socket.setEncoding('utf8');
 
     socket.on('data', (chunk: string) => {
-      session.buffer += chunk;
-      let idx = session.buffer.indexOf('\n');
-      while (idx !== -1) {
-        const line = session.buffer.slice(0, idx).trim();
-        session.buffer = session.buffer.slice(idx + 1);
-        if (line) {
-          void this.handleSessionLine(session, line);
-        }
-        idx = session.buffer.indexOf('\n');
+      try {
+        for (const line of session.buffer.push(chunk)) void this.handleSessionLine(session, line);
+      } catch (err) {
+        this.auditLogger.log({
+          event: 'security',
+          sessionId: session.id,
+          status: 'blocked',
+          message: `Closed client connection: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        socket.destroy();
       }
     });
 
@@ -411,12 +463,8 @@ export class AgenticDaemon {
   }
 
   private async handleSessionLine(session: ClientSession, line: string): Promise<void> {
-    let msg: Record<string, unknown>;
-    try {
-      msg = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      return;
-    }
+    const msg = parseRpcObject(line);
+    if (!msg) return;
 
     // Response to a reverse request we sent (roots/list, elicitation/create)
     if (
@@ -486,26 +534,46 @@ export class AgenticDaemon {
     session: ClientSession,
     method: string,
     params: Record<string, unknown>,
-    timeoutMs = 15_000,
+    timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<unknown> {
     const id = `rev_${session.nextReverseId++}`;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const onAbort = () => settle(() => reject(new Error('Request cancelled')));
+      const settle = (finish: () => void) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         session.pendingReverseCalls.delete(id);
-        reject(new Error(`Reverse request ${method} timed out`));
-      }, timeoutMs);
+        finish();
+      };
+      const timer = setTimeout(
+        () => settle(() => reject(new Error(`Reverse request ${method} timed out`))),
+        timeoutMs,
+      );
       timer.unref();
-      session.pendingReverseCalls.set(id, { resolve, reject, timer });
+      if (signal?.aborted) return onAbort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      session.pendingReverseCalls.set(id, {
+        resolve: (val) => settle(() => resolve(val)),
+        reject: (err) => settle(() => reject(err)),
+        timer,
+      });
       this.sendToSession(session, { jsonrpc: '2.0', id, method, params });
     });
   }
 
-  private buildReverseHandler(session?: ClientSession, cwd?: string): ReverseRequestHandler {
+  private buildReverseHandler(
+    sessionId: string,
+    session?: ClientSession,
+    cwd?: string,
+    signal?: AbortSignal,
+  ): ReverseRequestHandler {
     return {
+      ownerId: sessionId,
       listRoots: async () => {
         if (session && session.capabilities.roots) {
           try {
-            const res = (await this.sendReverseRequest(session, 'roots/list', {})) as {
+            const res = (await this.sendReverseRequest(session, 'roots/list', {}, ROOTS_TIMEOUT_MS)) as {
               roots?: Array<{ uri: string; name?: string }>;
             };
             if (Array.isArray(res?.roots)) return res.roots;
@@ -518,7 +586,13 @@ export class AgenticDaemon {
       elicit: async (params) => {
         if (session && session.capabilities.elicitation) {
           try {
-            const res = (await this.sendReverseRequest(session, 'elicitation/create', params)) as {
+            const res = (await this.sendReverseRequest(
+              session,
+              'elicitation/create',
+              params,
+              this.elicitationTimeoutMs,
+              signal,
+            )) as {
               action: 'accept' | 'decline' | 'cancel';
               content?: Record<string, unknown>;
             };
@@ -547,7 +621,10 @@ export class AgenticDaemon {
     try {
       switch (req.method) {
         case 'initialize': {
-          const params = (req.params ?? {}) as { capabilities?: Record<string, unknown> };
+          const params = (req.params ?? {}) as {
+            protocolVersion?: string;
+            capabilities?: Record<string, unknown>;
+          };
           if (session && params.capabilities) {
             session.capabilities = params.capabilities;
           }
@@ -555,7 +632,9 @@ export class AgenticDaemon {
             jsonrpc: '2.0',
             id,
             result: {
-              protocolVersion: '2025-03-26',
+              protocolVersion: PROTOCOL_VERSIONS.has(params.protocolVersion ?? '')
+                ? params.protocolVersion
+                : DEFAULT_PROTOCOL_VERSION,
               capabilities: {
                 tools: { listChanged: true },
               },
@@ -597,7 +676,7 @@ export class AgenticDaemon {
           return { jsonrpc: '2.0', id, result };
         }
 
-        // Internal daemon control RPCs used by CLI
+        // Internal daemon control RPCs used by CLI. Those that approve or stop things need the IPC socket.
         case 'daemon/health':
           return {
             jsonrpc: '2.0',
@@ -612,13 +691,23 @@ export class AgenticDaemon {
             },
           };
 
+        case 'daemon/approvals': {
+          if (!session) return methodNotFound(id, req.method);
+          const approvals = this.approvalManager
+            .list('pending')
+            .map((a) => ({ ...summarizeApproval(a), target: this.secretStore.maskText(a.target ?? '') }));
+          return { jsonrpc: '2.0', id, result: { approvals } };
+        }
+
         case 'daemon/manage': {
+          if (!session) return methodNotFound(id, req.method);
           const args = (req.params ?? {}) as Record<string, unknown>;
           const result = await this.handleManageTool(args, true);
           return { jsonrpc: '2.0', id, result };
         }
 
         case 'daemon/shutdown': {
+          if (!session) return methodNotFound(id, req.method);
           setTimeout(() => {
             void this.stop();
           }, 50).unref();
@@ -626,11 +715,7 @@ export class AgenticDaemon {
         }
 
         default:
-          return {
-            jsonrpc: '2.0',
-            id,
-            error: { code: -32601, message: `Method not found: ${req.method}` },
-          };
+          return methodNotFound(id, req.method);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -651,7 +736,16 @@ export class AgenticDaemon {
     progressToken?: string | number,
   ): Promise<McpToolCallResult> {
     const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
-    const reverseHandler = this.buildReverseHandler(session, cwd);
+    const reverseHandler = this.buildReverseHandler(sessionId, session, cwd, signal);
+    const requestApproval = this.destructiveApprover(session, signal);
+    const reportProgress = (progress: number, total: number | undefined, message: string, token = progressToken) => {
+      if (!session) return;
+      this.sendToSession(session, {
+        jsonrpc: '2.0',
+        method: 'notifications/progress',
+        params: { progressToken: token ?? `prog_${sessionId}`, progress, total, message },
+      });
+    };
 
     switch (toolName) {
       case 'agentic_ask': {
@@ -664,48 +758,58 @@ export class AgenticDaemon {
           cwd,
           signal,
           progressToken,
-          onProgress: (ev) => {
-            if (session) {
-              this.sendToSession(session, {
-                jsonrpc: '2.0',
-                method: 'notifications/progress',
-                params: {
-                  progressToken: ev.progressToken ?? progressToken ?? `prog_${sessionId}`,
-                  progress: ev.progress,
-                  total: ev.total,
-                  message: ev.message,
-                },
-              });
-            }
-          },
+          onProgress: (ev) => reportProgress(ev.progress, ev.total, ev.message, ev.progressToken),
+          requestApproval,
           reverseHandler,
         });
       }
 
       case 'agentic_call': {
-        const mcpName = typeof args.mcp === 'string' ? args.mcp : undefined;
-        const subTool = typeof args.tool === 'string' ? args.tool : undefined;
-        const memoryName = typeof args.memory === 'string' ? args.memory : undefined;
-        const subArgs = (args.arguments && typeof args.arguments === 'object'
-          ? args.arguments
-          : {}) as Record<string, unknown>;
-        return this.router.callDirect({
-          mcpName,
-          toolName: subTool,
-          memoryName,
-          arguments: subArgs,
-          sessionId,
-          cwd,
+        const callOne = (step: {
+          mcp?: unknown;
+          tool?: unknown;
+          memory?: unknown;
+          resource?: unknown;
+          prompt?: unknown;
+          arguments?: unknown;
+        }) => {
+          const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+          return this.router.callDirect({
+            mcpName: str(step.mcp),
+            toolName: str(step.tool),
+            memoryName: str(step.memory),
+            resourceUri: str(step.resource),
+            promptName: str(step.prompt),
+            arguments: parseArguments(step.arguments),
+            sessionId,
+            cwd,
+            signal,
+            reverseHandler,
+            requestApproval,
+          });
+        };
+        if (args.calls === undefined) return callOne(args);
+        if (!Array.isArray(args.calls)) {
+          return errorResult(`\`calls\` must be an array of up to ${MAX_BATCH_STEPS} steps.`);
+        }
+        let plan;
+        try {
+          plan = parseBatch(args);
+        } catch (err) {
+          return errorResult(`Batch not started: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return runBatch(plan, callOne, {
           signal,
-          reverseHandler,
+          // Keeps the client's timeout from firing during a long batch.
+          onStep: progressToken === undefined ? undefined : reportProgress,
         });
       }
 
       case 'agentic_manage':
-        return this.handleManageTool(args, false);
+        return this.handleManageTool(args, false, { session, signal });
 
       case 'agentic_status':
-        return this.handleStatusTool(args, cwd);
+        return this.handleStatusTool(args, { sessionId, cwd, signal });
 
       default:
         return {
@@ -717,119 +821,376 @@ export class AgenticDaemon {
 
   private async handleStatusTool(
     args: Record<string, unknown>,
-    cwd?: string,
+    opts: { sessionId: string; cwd?: string; signal?: AbortSignal },
   ): Promise<McpToolCallResult> {
-    const filterMcp = typeof args.mcp === 'string' ? args.mcp : undefined;
-    const includeLogs = args.includeLogs !== false;
-    const includeMemory = args.includeMemory !== false;
-    const logLimit = typeof args.logLimit === 'number' ? args.logLimit : 20;
+    const { cwd } = opts;
+    const mcpName = typeof args.mcp === 'string' ? args.mcp : undefined;
 
-    const effectiveMcps = this.pool.getEffectiveMcps(cwd);
-    const snapshots = this.pool.getStatusSnapshots();
-    const cache = this.pool.getAllCachedMetadata();
+    if (args.list === 'resources' || args.list === 'prompts') {
+      if (!mcpName) return errorResult('list에는 mcp 이름이 필요합니다.');
+      return this.listFeature(mcpName, args.list, typeof args.query === 'string' ? args.query : undefined, opts);
+    }
 
-    const mcpList = Object.entries(effectiveMcps)
-      .filter(([name]) => !filterMcp || name === filterMcp)
-      .map(([name, m]) => {
-        const running = snapshots.filter((s) => s.mcpName === name);
-        const meta = cache[name];
-        // Never spawn idle MCPs here: live when an instance runs, else last persisted tool list.
-        const toolsSource: 'live' | 'cache' | 'none' = !meta ? 'none' : running.length > 0 ? 'live' : 'cache';
-        // Whitelisted fields only: headers, env, url credentials and args are never exposed.
-        return {
-          name,
-          alias: m.alias,
-          purpose: m.purpose,
-          transport: m.transport,
-          scope: m.scope ?? 'global',
-          enabled: m.enabled,
-          autoUpdate: m.autoUpdate,
-          pinnedVersion: m.pinnedVersion ?? null,
-          currentVersion: m.currentVersion ?? null,
-          sessionMode: m.sessionMode,
-          preserveRawOutput: m.preserveRawOutput ?? false,
-          state: running.length > 0 ? running[0].state : 'idle',
-          activeInstances: running.length,
-          inFlight: this.pool.getInFlightCount(m.name),
-          toolsSource,
-          toolsUpdatedAt: meta?.updatedAt ?? null,
-          tools: meta?.tools.map((t) => ({
-            name: t.name,
-            description: t.description,
-            risk: m.toolRiskOverrides?.[t.name] ?? meta.riskLabels[t.name] ?? 'write',
-          })) ?? [],
-        };
-      });
-    this.auditLogger.log({
-      event: 'daemon',
-      status: 'ok',
-      message: `agentic_status listed ${mcpList.length} sub-MCP(s): ${mcpList
-        .map((m) => `${m.name}[${m.state}, ${m.tools.length} tools from ${m.toolsSource}]`)
-        .join(', ')}`,
-    });
-
-    const payload = {
+    // Anything withheld keeps an open request, also after a restart or when the last one expired.
+    for (const mcp of Object.values(this.pool.getEffectiveMcps(cwd))) {
+      const records = this.pool.getCachedMetadata(mcp)?.quarantined ?? {};
+      if (Object.keys(records).length > 0) this.requestQuarantineRelease(mcp, records);
+    }
+    const ctx: StatusContext = {
+      config: this.config,
+      pool: this.pool,
+      memoryStore: this.memoryStore,
+      auditLogger: this.auditLogger,
+      pendingApprovals: this.approvalManager.list('pending'),
+      untrusted: this.pool.getUntrustedProject(cwd),
       daemon: {
         pid: process.pid,
         version: this.version,
         startedAt: this.startedAt,
         connectedSessions: this.sessions.size,
-        readOnlyMode: this.config.security.readOnlyMode,
-        routerPrimary: this.config.router.primary,
       },
-      mcps: mcpList,
-      memory: includeMemory ? this.memoryStore.getSummary() : undefined,
-      pendingApprovals: this.approvalManager.list('pending'),
-      recentLogs: includeLogs
-        ? this.auditLogger.query({ mcpName: filterMcp, limit: logLimit })
-        : undefined,
     };
 
-    return {
-      content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-      structuredContent: payload,
-    };
+    if (typeof args.tool === 'string') {
+      if (mcpName) {
+        if (!this.pool.getEffectiveMcps(cwd)[mcpName]) {
+          return errorResult(this.pool.describeMissingMcp(mcpName, cwd));
+        }
+        // Asking for one tool of an MCP that was never listed is a reason to start it.
+        await this.pool.ensureToolsKnown(mcpName, opts);
+      }
+      return describeTool(ctx, args.tool, mcpName, cwd);
+    }
+    if (typeof args.query === 'string' && args.query.trim()) {
+      return searchTools(ctx, args.query, mcpName, cwd);
+    }
+    return buildStatus(ctx, args, cwd);
   }
 
-  public async handleManageTool(
-    args: Record<string, unknown>,
-    bypassApproval: boolean,
+  private async listFeature(
+    mcpName: string,
+    feature: 'resources' | 'prompts',
+    query: string | undefined,
+    opts: { sessionId: string; cwd?: string; signal?: AbortSignal },
   ): Promise<McpToolCallResult> {
-    const action = String(args.action ?? '');
-    const mcpName = typeof args.mcp === 'string' ? args.mcp : '';
-
-    // 1. Approve / Reject pending changes
-    if (action === 'approve') {
-      const approvalId = String(args.approvalId ?? '');
-      const item = this.approvalManager.approve(approvalId);
-      if (!item) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: `Pending approval "${approvalId}" not found.` }],
-        };
-      }
-      return this.executeApprovedAction(item.kind, item.mcpName, item.details);
+    if (!this.pool.getEffectiveMcps(opts.cwd)[mcpName]) {
+      return errorResult(this.pool.describeMissingMcp(mcpName, opts.cwd));
     }
+    let listing;
+    try {
+      listing = await this.pool.useFeature(mcpName, feature, `${feature}/list`, async (_c, l) => l, opts);
+    } catch (err) {
+      if (opts.signal?.aborted) throw err;
+      return errorResult(this.secretStore.maskText(err instanceof Error ? err.message : String(err)));
+    }
+    const allowed = listing.items.filter((item) => !listing.quarantined[featureItemKey(item)]);
+    const matching = query
+      ? rankTools(
+          query,
+          allowed.map((item) => ({
+            mcpName: '',
+            tool: { name: item.name ?? featureItemKey(item), description: `${item.description ?? ''} ${featureItemKey(item)}` },
+            risk: 'read' as const,
+            item,
+          })),
+        )
+          .filter((r) => r.score > 0)
+          .map((r) => (r.entry as unknown as { item: FeatureItem }).item)
+      : allowed;
+    const items = matching.slice(0, MAX_LISTED_ITEMS).map((item) => ({
+      name: item.name,
+      uri: item.uri,
+      uriTemplate: item.uriTemplate,
+      mimeType: item.mimeType,
+      description: item.description ? displaySafe(item.description, 200) : undefined,
+      arguments: item.arguments?.map((a) => ({ name: a.name, required: a.required })),
+    }));
+    const quarantined = Object.keys(listing.quarantined).map((k) => displaySafe(k, 200));
+    const payload = this.secretStore.maskUnknown({
+      mcp: mcpName,
+      total: matching.length,
+      [feature]: items,
+      ...(quarantined.length > 0 ? { quarantined } : {}),
+    });
+    return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+  }
 
-    if (action === 'reject') {
-      const approvalId = String(args.approvalId ?? '');
-      const item = this.approvalManager.reject(approvalId);
-      if (!item) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: `Pending approval "${approvalId}" not found.` }],
-        };
+  /** The user can answer in their client right now. URL-only elicitation cannot show a yes/no question. */
+  private canAskUser(session?: ClientSession): session is ClientSession {
+    const elicitation = session?.capabilities.elicitation as Record<string, unknown> | undefined;
+    return Boolean(elicitation) && (!('url' in elicitation!) || 'form' in elicitation!);
+  }
+
+  /**
+   * Gets the user's decision on an open request: through the client when it supports elicitation,
+   * otherwise the request stays pending for the CLI. Nothing an agent sends can approve it.
+   */
+  private async askUser(
+    approval: PendingApproval,
+    session?: ClientSession,
+    signal?: AbortSignal,
+  ): Promise<PendingApproval['status']> {
+    if (this.config.security.approvalChannel !== 'user' || !this.canAskUser(session)) return approval.status;
+    const ask = async () => {
+      if (approval.status !== 'pending') return; // decided in the CLI meanwhile
+      let action: string | undefined;
+      try {
+        const answer = (await this.sendReverseRequest(
+          session,
+          'elicitation/create',
+          {
+            message: this.secretStore.maskText(
+              `[meta-agentic-mcp] ${approval.summary}\n\n${approval.target ?? ''}\n\n허용하시겠습니까?`,
+            ),
+            requestedSchema: { type: 'object', properties: {} },
+          },
+          this.elicitationTimeoutMs,
+          signal,
+        )) as { action?: string } | undefined;
+        action = answer?.action;
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        return; // no answer: the request stays open for the CLI
       }
+      if (action === 'accept') this.approve(approval.id, 'elicitation');
+      else if (action === 'decline') this.reject(approval.id, 'elicitation');
+    };
+    const turn = session.approvalQueue.then(ask, ask);
+    session.approvalQueue = turn.catch(() => {});
+    await turn;
+    return approval.status;
+  }
+
+  private approve(id: string, channel: 'elicitation' | 'cli' | 'chat'): PendingApproval | undefined {
+    const item = this.approvalManager.approve(id);
+    if (item) {
+      this.auditLogger.log({
+        event: 'approval',
+        mcpName: item.mcpName,
+        status: 'ok',
+        message: `Approved ${item.kind} (${id}) via ${channel}`,
+      });
+    }
+    return item;
+  }
+
+  private reject(id: string, channel: 'elicitation' | 'cli' | 'chat'): PendingApproval | undefined {
+    const item = this.approvalManager.reject(id);
+    if (item) {
       this.auditLogger.log({
         event: 'approval',
         mcpName: item.mcpName,
         status: 'blocked',
-        message: `User rejected ${item.kind} (${approvalId})`,
+        message: `User rejected ${item.kind} (${id}) via ${channel}`,
       });
+    }
+    return item;
+  }
+
+  private approvalPendingResult(approval: PendingApproval, extra = ''): McpToolCallResult {
+    const how =
+      this.config.security.approvalChannel === 'chat'
+        ? `진행하려면 사용자 확인 후 \`agentic_manage(action="approve", approvalId="${approval.id}")\`를 호출하세요.`
+        : `사용자가 터미널에서 \`meta-agentic-mcp approve ${approval.id}\`를 실행해야 진행됩니다. 에이전트가 대신 승인할 수 없습니다.`;
+    const target = this.secretStore.maskText(approval.target ?? '');
+    return {
+      content: [
+        {
+          type: 'text',
+          text: [approval.summary, target, extra, `승인 ID: ${approval.id}`, how].filter(Boolean).join('\n'),
+        },
+      ],
+      structuredContent: { approvalRequired: true, approval: { ...summarizeApproval(approval), target } },
+    };
+  }
+
+  private rejectedResult(approvalId: string): McpToolCallResult {
+    return {
+      content: [{ type: 'text', text: `승인 요청(${approvalId})을 거절했습니다.` }],
+      structuredContent: { rejected: true, approvalId },
+    };
+  }
+
+  /** One-time permission for one destructive call with exactly these arguments. */
+  private destructiveApprover(session?: ClientSession, signal?: AbortSignal): RequestApproval {
+    return async ({ mcp, toolName, arguments: callArgs }) => {
+      const fingerprint = fingerprintCall('destructive', toolCacheKey(mcp), describeLaunch(mcp), toolName, callArgs);
+      if (this.approvalManager.consume(fingerprint)) return null;
+
+      const shown = displaySafe(JSON.stringify(callArgs));
+      const approval = this.approvalManager.create(
+        'destructive',
+        mcp.name,
+        `되돌릴 수 없는 도구 실행 승인 필요: ${mcp.name}.${displaySafe(toolName, 100)}`,
+        {},
+        {
+          target:
+            `arguments: ${shown.slice(0, MAX_SHOWN_ARGUMENT_CHARS)}` +
+            (shown.length > MAX_SHOWN_ARGUMENT_CHARS ? `… (전체 ${shown.length}자 중 앞부분)` : ''),
+          fingerprint,
+        },
+      );
+      const status = await this.askUser(approval, session, signal);
+      if (status === 'approved' && this.approvalManager.consume(fingerprint)) return null;
+      if (status === 'rejected') return { ...this.rejectedResult(approval.id), isError: true };
+      this.auditLogger.log({
+        event: 'approval',
+        mcpName: mcp.name,
+        toolName,
+        riskLevel: 'destructive',
+        status: 'pending',
+        message: approval.summary,
+        details: { approvalId: approval.id },
+      });
+      const pending = this.approvalPendingResult(
+        approval,
+        '승인되면 같은 인자로 agentic_call을 다시 호출하세요. 1회만 실행됩니다.',
+      );
       return {
-        content: [{ type: 'text', text: `승인 요청(${approvalId})을 거절했습니다.` }],
-        structuredContent: { rejected: true, approvalId },
+        ...pending,
+        isError: true,
+        structuredContent: {
+          ...(pending.structuredContent as object),
+          retry: { mcp: mcp.name, tool: toolName, arguments: callArgs },
+        },
       };
+    };
+  }
+
+  /** Opens (or finds) the request to release these exact flagged definitions. */
+  private requestQuarantineRelease(
+    mcp: SubMcpConfig,
+    records: Record<string, QuarantineRecord>,
+  ): PendingApproval {
+    const cacheKey = toolCacheKey(mcp);
+    const entries = Object.entries(records).sort(([a], [b]) => (a < b ? -1 : 1));
+    const fingerprints = entries.map(([, rec]) => rec.fingerprint);
+    return this.approvalManager.create(
+      'rug_pull',
+      mcp.name,
+      `의심스러운 도구 설명 격리: ${mcp.name} (${entries.length}개)`,
+      { quarantine: true, cacheKey, fingerprints },
+      {
+        target: entries.map(([name, rec]) => `${displaySafe(name, 100)}: ${rec.excerpt ?? rec.reason}`).join('\n'),
+        fingerprint: fingerprintCall('quarantine', cacheKey, fingerprints),
+      },
+    );
+  }
+
+  private describeQuarantineRelease(mcp: SubMcpConfig, meta: CachedToolMetadata): string {
+    const approval = this.requestQuarantineRelease(mcp, meta.quarantined ?? {});
+    return `사용자가 \`meta-agentic-mcp approvals\`로 내용을 확인하고 \`meta-agentic-mcp approve ${approval.id}\`를 실행해야 사용할 수 있습니다.`;
+  }
+
+  private async discover(args: Record<string, unknown>): Promise<McpToolCallResult> {
+    const query = typeof args.query === 'string' ? args.query : '';
+    if (!query.trim()) return errorResult('discover 작업에는 query가 필요합니다.');
+    try {
+      const results = await new RegistryClient(this.config.discovery.registryUrl).search(
+        query,
+        typeof args.limit === 'number' ? args.limit : 10,
+      );
+      this.auditLogger.log({ event: 'manage', status: 'ok', message: `Registry search: ${results.length} result(s)` });
+      return {
+        content: [
+          {
+            type: 'text',
+            text:
+              results.length === 0
+                ? 'MCP Registry에서 찾지 못했습니다. 이름에 들어갈 만한 영어 단어 하나로 다시 검색해 보세요.'
+                : `${wrapUntrustedData('mcp_registry', JSON.stringify(results))}\n` +
+                  '누구나 등록할 수 있는 목록입니다. 설치하려면 agentic_manage(action="install", registry="<name>")를 호출하세요. 사용자가 승인해야 설치됩니다.',
+          },
+        ],
+        structuredContent: { source: 'mcp_registry', untrusted: true, results },
+      };
+    } catch (err) {
+      return errorResult(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Replaces a registry name with the exact command or URL, which is then what the user approves. */
+  private async resolveFromRegistry(
+    registryName: string,
+    args: Record<string, unknown>,
+  ): Promise<{ args: Record<string, unknown>; requiredSecrets: string[] }> {
+    const given = typeof args.mcp === 'string' && !args.mcp.includes('/') ? args.mcp : undefined;
+    const localName = given ?? localNameFor(registryName);
+    if (!given && this.config.mcps[localName]) {
+      throw new Error(`MCP "${localName}"이(가) 이미 있습니다. mcp에 다른 이름을 지정하세요.`);
+    }
+    const resolved = await new RegistryClient(this.config.discovery.registryUrl).resolve(registryName, localName, {
+      preferRemote: args.transport === 'http',
+    });
+    const { config } = resolved;
+    if (typeof args.version === 'string' && args.version !== config.pinnedVersion) {
+      throw new Error(`레지스트리의 최신 버전은 ${config.pinnedVersion ?? '원격 URL'}입니다. 다른 버전은 command와 args로 설치하세요.`);
+    }
+    const extraArgs = Array.isArray(args.args) ? args.args.map(String) : [];
+    const env = { ...config.env, ...(args.env as Record<string, string> | undefined) };
+    const headers = { ...config.headers, ...(args.headers as Record<string, string> | undefined) };
+    const missing = resolved.missingInputs.filter((name) =>
+      name.startsWith('args:')
+        ? extraArgs.length === 0
+        : !(name.replace(/^env\./, '') in env) && !(name.replace(/^headers\./, '') in headers),
+    );
+    if (missing.length > 0) {
+      throw new Error(`"${displaySafe(registryName, 200)}" 설치에 필요한 값이 빠졌습니다: ${missing.join(', ')}`);
+    }
+    const { registry: _registry, transport: _transport, command: _command, url: _url, ...rest } = args;
+    return {
+      args: {
+        ...rest,
+        ...config,
+        mcp: localName,
+        args: config.args ? [...config.args, ...extraArgs] : undefined,
+        env: Object.keys(env).length > 0 ? env : undefined,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+      },
+      requiredSecrets: resolved.requiredSecrets,
+    };
+  }
+
+  /** `bypassApproval` is for the CLI, where the user typed the command. */
+  public async handleManageTool(
+    args: Record<string, unknown>,
+    bypassApproval: boolean,
+    caller: { session?: ClientSession; signal?: AbortSignal } = {},
+  ): Promise<McpToolCallResult> {
+    const action = String(args.action ?? '');
+    let mcpName = typeof args.mcp === 'string' ? args.mcp : '';
+    const chatMayApprove = this.config.security.approvalChannel === 'chat';
+
+    // 1. Approve / Reject pending changes
+    if (action === 'approve') {
+      const item = this.approvalManager.get(String(args.approvalId ?? ''));
+      if (!item || item.status !== 'pending') {
+        return errorResult(`Pending approval "${displaySafe(String(args.approvalId ?? ''), 60)}" not found.`);
+      }
+      if (bypassApproval || chatMayApprove) {
+        this.approve(item.id, bypassApproval ? 'cli' : 'chat');
+      } else {
+        const status = await this.askUser(item, caller.session, caller.signal);
+        if (status === 'rejected') return this.rejectedResult(item.id);
+        if (status !== 'approved') {
+          this.auditLogger.log({
+            event: 'security',
+            mcpName: item.mcpName,
+            status: 'blocked',
+            message: `Refused approval from chat for ${item.kind} (${item.id})`,
+          });
+          return { ...this.approvalPendingResult(item), isError: true };
+        }
+      }
+      return this.executeApprovedAction(item);
+    }
+
+    if (action === 'reject') {
+      const approvalId = String(args.approvalId ?? '');
+      if (!this.reject(approvalId, bypassApproval ? 'cli' : 'chat')) {
+        return errorResult(`Pending approval "${displaySafe(approvalId, 60)}" not found.`);
+      }
+      return this.rejectedResult(approvalId);
     }
 
     if (action === 'reload') {
@@ -841,10 +1202,32 @@ export class AgenticDaemon {
       };
     }
 
+    if (action === 'discover') {
+      return this.discover(args);
+    }
+
     // 2. Out-of-band secret protection on install
+    let requiredSecrets: string[] = [];
     if (action === 'install') {
+      const registryName =
+        typeof args.registry === 'string'
+          ? args.registry
+          : mcpName.includes('/') && !args.command && !args.url
+            ? mcpName
+            : undefined;
+      if (registryName) {
+        try {
+          ({ args, requiredSecrets } = await this.resolveFromRegistry(registryName, args));
+        } catch (err) {
+          return errorResult(err instanceof Error ? err.message : String(err));
+        }
+        mcpName = String(args.mcp);
+      }
       if (!mcpName) {
         return { isError: true, content: [{ type: 'text', text: 'mcp 이름이 필요합니다.' }] };
+      }
+      if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u.test(mcpName)) {
+        return errorResult('mcp 이름에는 글자, 숫자, 공백, `.`, `_`, `-`만 64자까지 쓸 수 있습니다.');
       }
       const env = (args.env && typeof args.env === 'object' ? args.env : undefined) as
         | Record<string, string>
@@ -852,7 +1235,11 @@ export class AgenticDaemon {
       const headers = (args.headers && typeof args.headers === 'object' ? args.headers : undefined) as
         | Record<string, string>
         | undefined;
-      const secretCheck = detectInlineSecretsInManageArgs(mcpName, env, headers);
+      const secretCheck = detectInlineSecretsInManageArgs(mcpName, env, headers, {
+        command: args.command,
+        args: args.args,
+        url: args.url,
+      });
       if (secretCheck.hasInlineSecrets) {
         this.auditLogger.log({
           event: 'security',
@@ -872,29 +1259,28 @@ export class AgenticDaemon {
       }
     }
 
-    // 3. Approval gate for sensitive management actions from chat
-    const requiresApproval =
-      !bypassApproval &&
-      this.config.security.requireApprovalForManage &&
-      [
-        'install',
-        'remove',
-        'set_auto_update',
-        'pin',
-        'unpin',
-        'set_read_only',
-        'set_preserve_raw',
-        'set_risk_override',
-      ].includes(action);
+    const missingSecrets = requiredSecrets.filter((key) => this.secretStore.get(key) === undefined);
+    const secretNote =
+      missingSecrets.length > 0
+        ? `먼저 터미널에서 비밀 값을 저장하세요(채팅에 입력하지 마세요): ${missingSecrets
+            .map((key) => `\`meta-agentic-mcp auth ${shellQuote(mcpName)} --key ${key}\``)
+            .join(', ')}`
+        : '';
 
-    if (requiresApproval) {
-      const kind =
-        action === 'install' ? 'install' : action === 'remove' ? 'remove' : 'policy';
-      const summary = `관리 작업 승인 필요: action=${action}${mcpName ? `, mcp=${mcpName}` : ''}`;
-      const approval = this.approvalManager.create(kind, mcpName || 'global', summary, {
-        action,
-        args,
-      });
+    // 3. Approval gate for sensitive management actions from chat
+    if (!bypassApproval && this.config.security.requireApprovalForManage && APPROVAL_ACTIONS.has(action)) {
+      const kind = action === 'install' ? 'install' : action === 'remove' ? 'remove' : 'policy';
+      const summary = `관리 작업 승인 필요: action=${action}${mcpName ? `, mcp=${displaySafe(mcpName, 64)}` : ''}`;
+      const approval = this.approvalManager.create(
+        kind,
+        mcpName || 'global',
+        summary,
+        { action, args },
+        {
+          target: this.describeManageTarget(action, mcpName, args),
+          fingerprint: fingerprintCall('manage', action, args),
+        },
+      );
       this.auditLogger.log({
         event: 'approval',
         mcpName: mcpName || 'global',
@@ -902,38 +1288,106 @@ export class AgenticDaemon {
         message: summary,
         details: { approvalId: approval.id, action },
       });
-      return {
-        content: [
-          {
-            type: 'text',
-            text:
-              `${summary}\n승인 ID: ${approval.id}\n` +
-              `진행하려면 사용자 확인 후 \`agentic_manage(action="approve", approvalId="${approval.id}")\`를 호출하세요.`,
-          },
-        ],
-        structuredContent: { approvalRequired: true, approval },
-      };
+      const status = await this.askUser(approval, caller.session, caller.signal);
+      if (status === 'approved') return this.executeApprovedAction(approval);
+      if (status === 'rejected') return this.rejectedResult(approval.id);
+      const pending = this.approvalPendingResult(approval, secretNote);
+      return missingSecrets.length === 0
+        ? pending
+        : { ...pending, structuredContent: { ...(pending.structuredContent as object), missingSecrets } };
     }
 
     // 4. Direct execution (CLI or approval disabled)
-    return this.applyManageMutation(action, args);
+    const result = await this.applyManageMutation(action, args);
+    return action === 'update' && !bypassApproval ? this.settleUpdateApprovals(result, caller) : result;
   }
 
-  private async executeApprovedAction(
-    kind: string,
-    mcpName: string,
-    details: Record<string, unknown>,
+  /** Updates that stopped for approval are put to the user right away when their client allows it. */
+  private async settleUpdateApprovals(
+    result: McpToolCallResult,
+    caller: { session?: ClientSession; signal?: AbortSignal },
   ): Promise<McpToolCallResult> {
-    if (kind === 'major_update' || kind === 'rug_pull') {
-      const outcome = await this.updater.checkAndUpdate(mcpName, { approved: true, force: true });
+    const { outcomes } = result.structuredContent as { outcomes: Array<{ approval?: PendingApproval }> };
+    const replies: McpToolCallResult[] = [];
+    for (const { approval } of outcomes) {
+      if (!approval) continue;
+      const status = await this.askUser(approval, caller.session, caller.signal);
+      replies.push(
+        status === 'approved'
+          ? await this.executeApprovedAction(approval)
+          : status === 'rejected'
+            ? this.rejectedResult(approval.id)
+            : this.approvalPendingResult(approval),
+      );
+    }
+    if (replies.length === 0) return result;
+    const visible = outcomes.map((o) => (o.approval ? { ...o, approval: summarizeApproval(o.approval) } : o));
+    return {
+      content: [{ type: 'text', text: JSON.stringify(visible, null, 2) }, ...replies.flatMap((r) => r.content)],
+      structuredContent: { outcomes: visible },
+    };
+  }
+
+  private describeManageTarget(action: string, mcpName: string, args: Record<string, unknown>): string {
+    const current = this.config.mcps[mcpName];
+    if (action === 'install') {
+      return [
+        describeLaunch(args as Partial<SubMcpConfig>),
+        typeof args.source === 'string' ? `source: ${displaySafe(args.source, 200)}` : '',
+        current ? `replaces: ${describeLaunch(current)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    }
+    if (action === 'remove') return current ? describeLaunch(current) : '';
+    return Object.entries(args)
+      .filter(([k]) => k !== 'action')
+      .map(([k, v]) => `${displaySafe(k, 60)}: ${displaySafe(JSON.stringify(v) ?? '', 300)}`)
+      .join('\n');
+  }
+
+  private async executeApprovedAction(item: PendingApproval): Promise<McpToolCallResult> {
+    const { kind, mcpName, details } = item;
+    if (kind === 'destructive') {
       return {
-        content: [{ type: 'text', text: JSON.stringify(outcome, null, 2) }],
-        structuredContent: outcome,
+        content: [
+          { type: 'text', text: '승인했습니다. 에이전트가 같은 인자로 다시 호출하면 1회 실행됩니다.' },
+        ],
+        structuredContent: { approved: true, approvalId: item.id },
       };
     }
-    const action = String(details.action ?? '');
-    const args = (details.args ?? {}) as Record<string, unknown>;
-    return this.applyManageMutation(action, args);
+    if (details.quarantine === true) {
+      const released = this.pool.acceptQuarantined(String(details.cacheKey), details.fingerprints as string[]);
+      return {
+        content: [
+          { type: 'text', text: `격리를 해제했습니다: ${released.map((n) => displaySafe(n, 100)).join(', ') || mcpName}` },
+        ],
+        structuredContent: { released },
+      };
+    }
+    if (kind === 'major_update' || kind === 'rug_pull') {
+      const outcome = await this.updater.checkAndUpdate(mcpName, {
+        approved: true,
+        force: true,
+        approvedVersion: details.toVersion as string | undefined,
+        acceptFingerprints: details.fingerprints as string[] | undefined,
+      });
+      const visible = outcome.approval ? { ...outcome, approval: summarizeApproval(outcome.approval) } : outcome;
+      return {
+        content: [{ type: 'text', text: JSON.stringify(visible, null, 2) }],
+        structuredContent: visible,
+      };
+    }
+    try {
+      return await this.applyManageMutation(String(details.action ?? ''), details.args as Record<string, unknown>);
+    } catch (err) {
+      // Usually a missing secret or a typo in the environment: keep the request so the user can retry.
+      this.approvalManager.reopen(item.id);
+      const reason = this.secretStore.maskText(err instanceof Error ? err.message : String(err));
+      return errorResult(
+        `적용하지 못했습니다: ${reason}\n원인을 고친 뒤 터미널에서 \`meta-agentic-mcp approve ${item.id}\`를 다시 실행하면 됩니다.`,
+      );
+    }
   }
 
   private async applyManageMutation(
@@ -956,6 +1410,8 @@ export class AgenticDaemon {
           sessionMode: (args.sessionMode as SubMcpConfig['sessionMode']) ?? 'shared',
           autoUpdate: typeof args.autoUpdate === 'boolean' ? args.autoUpdate : undefined,
           preserveRawOutput: typeof args.preserveRawOutput === 'boolean' ? args.preserveRawOutput : false,
+          pinnedVersion: typeof args.pinnedVersion === 'string' ? args.pinnedVersion : undefined,
+          source: typeof args.source === 'string' ? args.source : undefined,
           enabled: true,
         });
 
@@ -969,17 +1425,23 @@ export class AgenticDaemon {
           status: 'ok',
           message: `Installed and hot-attached ${mcpName} (${metadata.tools.length} tools)`,
         });
+        const quarantined = Object.keys(metadata.quarantined ?? {});
         return {
           content: [
             {
               type: 'text',
-              text: `MCP "${mcpName}" 설치·헬스체크·위험도 라벨링·핫어태치가 완료되었습니다 (도구 ${metadata.tools.length}개). 세션을 재시작하지 않고 바로 사용할 수 있습니다.`,
+              text: `MCP "${mcpName}" 설치·헬스체크·위험도 라벨링·핫어태치가 완료되었습니다 (도구 ${metadata.tools.length}개). 세션을 재시작하지 않고 바로 사용할 수 있습니다.${
+                quarantined.length > 0
+                  ? ` 설명에 모델을 조종하려는 지시문이 있는 도구 ${quarantined.length}개는 격리했습니다: ${quarantined.map((n) => displaySafe(n, 100)).join(', ')}`
+                  : ''
+              }`,
             },
           ],
           structuredContent: {
             installed: true,
             mcp: mcpName,
-            tools: metadata.tools.map((t) => ({ name: t.name, risk: metadata.riskLabels[t.name] })),
+            ...(quarantined.length > 0 ? { quarantined } : {}),
+            tools: metadata.tools.filter((t) => !metadata.quarantined?.[t.name]).map((t) => ({ name: t.name, risk: metadata.riskLabels[t.name] })),
           },
         };
       }
@@ -992,6 +1454,7 @@ export class AgenticDaemon {
         delete this.config.mcps[mcpName];
         this.configStore.save(this.config);
         this.memoryStore.invalidateMcp(mcpName);
+        this.pool.forgetMetadata(mcpName);
         this.broadcastNotification('notifications/tools/list_changed', {});
         this.auditLogger.log({
           event: 'manage',
@@ -1220,6 +1683,58 @@ export class AgenticDaemon {
         return { isError: true, content: [{ type: 'text', text: `Unsupported manage action: ${action}` }] };
     }
   }
+}
+
+function errorResult(text: string): McpToolCallResult {
+  return { isError: true, content: [{ type: 'text', text }] };
+}
+
+function methodNotFound(id: string | number | null, method: string): JsonRpcResponse {
+  return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
+}
+
+/** Parses one message. Valid JSON that is not an object (`null`, `1`, `[]`) is no message either. */
+function parseRpcObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Exact match on the host name: `127.0.0.1.evil.com` is not loopback. */
+export function isLoopbackHostHeader(header: string | undefined): boolean {
+  const match = (header ?? '').toLowerCase().match(/^(\[[0-9a-f:]+\]|[^:[\]]+)(?::\d{1,5})?$/);
+  return match !== null && ['127.0.0.1', 'localhost', '[::1]'].includes(match[1]);
+}
+
+/** Hashing first makes both sides equally long, so neither length nor content leaks through timing. */
+function constantTimeEquals(a: string, b: string): boolean {
+  const digest = (v: string) => crypto.createHash('sha256').update(v).digest();
+  return crypto.timingSafeEqual(digest(a), digest(b));
+}
+
+/** The request body, or null when it is larger than allowed. */
+async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<string | null> {
+  if (Number(req.headers['content-length'] ?? 0) > maxBytes) return null;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  return new Promise((resolve, reject) => {
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        req.pause();
+        resolve(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
 }
 
 export function isProcessAlive(pid: number): boolean {
