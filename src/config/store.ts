@@ -6,8 +6,13 @@ import {
   AgenticConfig,
   CachedToolMetadata,
   ProjectMcpFile,
+  RouterBackendConfig,
+  SecurityConfig,
   SubMcpConfig,
 } from './types.js';
+import { isSecretReference } from './secrets.js';
+import { shellQuote } from '../util/display.js';
+import { hashContent, TrustStore } from './trust.js';
 import { resolveDefaultIpcPath, resolveIpcPath } from '../daemon/ipc.js';
 
 export const HOME_DIR_NAME = '.meta-agentic-mcp';
@@ -15,6 +20,40 @@ export const PROJECT_FILE_NAME = '.meta-agentic-mcp.json';
 /** Pre-rename names, still honored so existing installs keep working. */
 export const LEGACY_HOME_DIR_NAME = '.agentic-mcp';
 export const LEGACY_PROJECT_FILE_NAME = '.agentic-mcp.json';
+
+/** Config file format. 2 = `requireApprovalForDestructive` is enforced. */
+export const CONFIG_VERSION = 2;
+export const DEFAULT_REGISTRY_URL = 'https://registry.modelcontextprotocol.io';
+
+/** Model ids older daemons wrote into config.json as a default and that no longer exist. */
+const RETIRED_MODEL_IDS = new Set(['claude-3-5-haiku-latest']);
+
+/** The configured model, or undefined when it is unset or a retired auto-written default. */
+export function configuredModel(backend: Pick<RouterBackendConfig, 'model'>): string | undefined {
+  return backend.model && !RETIRED_MODEL_IDS.has(backend.model) ? backend.model : undefined;
+}
+
+function withoutRetiredModel(backend: RouterBackendConfig): RouterBackendConfig {
+  const copy = { ...backend };
+  if (configuredModel(copy) === undefined) delete copy.model;
+  return copy;
+}
+
+/**
+ * Daemons before config version 2 saved `requireApprovalForDestructive: true` on first start although
+ * nothing enforced it. Such an auto-written value is not a choice, so it must not change anyone's flow.
+ */
+function isAutoWrittenDestructiveFlag(parsed: Partial<AgenticConfig>): boolean {
+  const sec = parsed.security as Partial<SecurityConfig> | undefined;
+  return (
+    parsed.version === 1 &&
+    sec?.requireApprovalForDestructive === true &&
+    sec.approvalChannel === undefined &&
+    sec.maskSecretsInLogs !== undefined &&
+    sec.logRetentionDays !== undefined &&
+    sec.maxLogSizeBytes !== undefined
+  );
+}
 
 export function getDefaultHomeDir(): string {
   // Legacy AGENTIC_MCP_HOME is still read as a fallback.
@@ -31,7 +70,7 @@ export function createDefaultConfig(
   platform: NodeJS.Platform = process.platform,
 ): AgenticConfig {
   return {
-    version: 1,
+    version: CONFIG_VERSION,
     daemon: {
       homeDir,
       socketPath: resolveDefaultIpcPath(homeDir, platform),
@@ -52,22 +91,22 @@ export function createDefaultConfig(
       },
     },
     router: {
-      primary: {
-        type: 'heuristic',
-        model: 'claude-3-5-haiku-latest',
-      },
+      primary: { type: 'heuristic' },
       fallbacks: [{ type: 'heuristic' }],
       maxSteps: 10,
       maxRetries: 2,
       maxTokens: 4096,
       timeoutMs: 30_000,
       summaryCharThreshold: 2000,
+      backendCooldownMs: 120_000,
     },
     security: {
       readOnlyMode: false,
       requireApprovalForManage: true,
       requireApprovalForMajorUpdate: true,
-      requireApprovalForDestructive: true,
+      requireApprovalForDestructive: false,
+      approvalChannel: 'user',
+      approvalTtlMinutes: 60,
       maskSecretsInLogs: true,
       logRetentionDays: 14,
       maxLogSizeBytes: 10 * 1024 * 1024,
@@ -80,6 +119,7 @@ export function createDefaultConfig(
       maxLearnedRoutes: 200,
       maxToolStats: 500,
     },
+    discovery: { registryUrl: DEFAULT_REGISTRY_URL },
     mcps: {},
   };
 }
@@ -96,14 +136,31 @@ export function atomicWriteFile(filePath: string, content: string, mode = 0o600)
   fs.renameSync(tmpPath, filePath);
 }
 
+export interface ProjectConfig {
+  projectRoot: string;
+  filePath: string;
+  sha256: string;
+  trusted: boolean;
+  mcps: Record<string, SubMcpConfig>;
+}
+
+export interface UntrustedProject {
+  file: string;
+  mcps: string[];
+  /** What the user runs to allow it. */
+  command: string;
+}
+
 export class ConfigStore {
   public readonly homeDir: string;
   public readonly configPath: string;
+  public readonly trustStore: TrustStore;
   private readonly toolCachePath: string;
 
   constructor(homeDir = getDefaultHomeDir()) {
     this.homeDir = homeDir;
     this.configPath = path.join(homeDir, 'config.json');
+    this.trustStore = new TrustStore(homeDir);
     this.toolCachePath = path.join(homeDir, 'cache', 'tools-cache.json');
   }
 
@@ -131,8 +188,10 @@ export class ConfigStore {
     }
     const raw = fs.readFileSync(this.configPath, 'utf8');
     const parsed = JSON.parse(raw) as Partial<AgenticConfig>;
+    const security = { ...defaults.security, ...(parsed.security ?? {}) };
+    if (isAutoWrittenDestructiveFlag(parsed)) security.requireApprovalForDestructive = false;
     return {
-      version: parsed.version ?? defaults.version,
+      version: CONFIG_VERSION,
       daemon: {
         ...defaults.daemon,
         ...(parsed.daemon ?? {}),
@@ -145,20 +204,16 @@ export class ConfigStore {
       router: {
         ...defaults.router,
         ...(parsed.router ?? {}),
-        primary: {
-          ...defaults.router.primary,
-          ...(parsed.router?.primary ?? {}),
-        },
-        fallbacks: parsed.router?.fallbacks ?? defaults.router.fallbacks,
+        // Never merge defaults into a backend of another type: each type has its own default model.
+        primary: withoutRetiredModel(parsed.router?.primary?.type ? parsed.router.primary : { ...defaults.router.primary, ...(parsed.router?.primary ?? {}) }),
+        fallbacks: (parsed.router?.fallbacks ?? defaults.router.fallbacks).map(withoutRetiredModel),
       },
-      security: {
-        ...defaults.security,
-        ...(parsed.security ?? {}),
-      },
+      security,
       memory: {
         ...defaults.memory,
         ...(parsed.memory ?? {}),
       },
+      discovery: { ...defaults.discovery, ...(parsed.discovery ?? {}) },
       // The config key is the canonical sub-MCP name; hand-edited configs often omit `name`.
       mcps: Object.fromEntries(
         Object.entries(parsed.mcps ?? {}).map(([name, mcp]) => [name, { ...mcp, name }]),
@@ -187,11 +242,21 @@ export class ConfigStore {
     atomicWriteFile(this.toolCachePath, JSON.stringify(cache, null, 2) + '\n', 0o600);
   }
 
+  /** True when the file on disk predates version 2 and carries the never-enforced auto-written flag. */
+  public hasLegacyDestructiveFlag(): boolean {
+    try {
+      return isAutoWrittenDestructiveFlag(JSON.parse(fs.readFileSync(this.configPath, 'utf8')));
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Discover project-level .meta-agentic-mcp.json (or legacy .agentic-mcp.json) by walking up from cwd.
    * Project MCPs are strictly scoped to that project and never merged into global config.
+   * This only reads the file. Nothing in it may run unless `trusted` is true.
    */
-  public loadProjectConfig(cwd?: string): { projectRoot: string; mcps: Record<string, SubMcpConfig> } | null {
+  public loadProjectConfig(cwd?: string): ProjectConfig | null {
     if (!cwd) return null;
     let dir = path.resolve(cwd);
     const root = path.parse(dir).root;
@@ -201,7 +266,10 @@ export class ConfigStore {
         .find((p) => fs.existsSync(p));
       if (candidate) {
         try {
-          const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as ProjectMcpFile;
+          // Hash and parse the same bytes, so the file cannot change between check and use.
+          const content = fs.readFileSync(candidate, 'utf8');
+          const sha256 = hashContent(content);
+          const parsed = JSON.parse(content) as ProjectMcpFile;
           const mcps: Record<string, SubMcpConfig> = {};
           const sourceMap = parsed.mcps ?? {};
           for (const [name, partial] of Object.entries(sourceMap)) {
@@ -214,7 +282,13 @@ export class ConfigStore {
               }
             }
           }
-          return { projectRoot: dir, mcps };
+          return {
+            projectRoot: dir,
+            filePath: candidate,
+            sha256,
+            trusted: this.trustStore.isTrusted(candidate, sha256),
+            mcps,
+          };
         } catch {
           return null;
         }
@@ -227,7 +301,8 @@ export class ConfigStore {
 
   /**
    * Resolve effective MCP registry for a given cwd (global + project-scoped).
-   * Project MCPs override global MCPs of the same name only for requests in that project.
+   * Project MCPs override global MCPs of the same name only for requests in that project,
+   * and only once the user trusted that exact file: an untrusted one is inert and shadows nothing.
    */
   public resolveEffectiveMcps(config: AgenticConfig, cwd?: string): Record<string, SubMcpConfig> {
     const merged: Record<string, SubMcpConfig> = {};
@@ -235,12 +310,23 @@ export class ConfigStore {
       merged[name] = { ...mcp, name, scope: 'global' };
     }
     const project = this.loadProjectConfig(cwd);
-    if (project) {
+    if (project?.trusted) {
       for (const [name, mcp] of Object.entries(project.mcps)) {
         merged[name] = { ...mcp, name, scope: 'project', projectRoot: project.projectRoot };
       }
     }
     return merged;
+  }
+
+  /** The project file that applies to cwd when the user has not trusted its current content. */
+  public getUntrustedProject(cwd?: string): UntrustedProject | null {
+    const project = this.loadProjectConfig(cwd);
+    if (!project || project.trusted || Object.keys(project.mcps).length === 0) return null;
+    return {
+      file: project.filePath,
+      mcps: Object.keys(project.mcps),
+      command: `meta-agentic-mcp trust ${shellQuote(project.filePath)}`,
+    };
   }
 
   /**
@@ -252,14 +338,14 @@ export class ConfigStore {
       const copy: SubMcpConfig = JSON.parse(JSON.stringify(mcp));
       if (copy.env) {
         for (const [k, v] of Object.entries(copy.env)) {
-          if (!v.startsWith('${secret:') && /(token|secret|key|pass|auth)/i.test(k)) {
+          if (!isSecretReference(v) && /(token|secret|key|pass|auth)/i.test(k)) {
             copy.env[k] = `\${secret:${name.toUpperCase()}_${k}}`;
           }
         }
       }
       if (copy.headers) {
         for (const [k, v] of Object.entries(copy.headers)) {
-          if (!v.startsWith('${secret:') && /(authorization|token|api-key|x-api-key)/i.test(k)) {
+          if (!isSecretReference(v) && /(authorization|token|api-key|x-api-key)/i.test(k)) {
             copy.headers[k] = `\${secret:${name.toUpperCase()}_${k.toUpperCase().replace(/[^A-Z0-9]/g, '_')}}`;
           }
         }

@@ -85,6 +85,8 @@ export interface RouterConfig {
   maxTokens: number;
   timeoutMs: number;
   summaryCharThreshold: number;
+  /** How long a backend that failed is skipped before it is tried again. */
+  backendCooldownMs: number;
 }
 
 export interface SecurityConfig {
@@ -92,6 +94,9 @@ export interface SecurityConfig {
   requireApprovalForManage: boolean;
   requireApprovalForMajorUpdate: boolean;
   requireApprovalForDestructive: boolean;
+  /** 'user': only the person approves (elicitation or CLI). 'chat': the agent may relay it. Never settable from chat. */
+  approvalChannel: 'user' | 'chat';
+  approvalTtlMinutes: number;
   maskSecretsInLogs: boolean;
   logRetentionDays: number;
   maxLogSizeBytes: number;
@@ -128,12 +133,18 @@ export interface DaemonConfig {
   httpBridge: HttpBridgeConfig;
 }
 
+export interface DiscoveryConfig {
+  /** Base URL of the MCP Registry searched by agentic_manage(action="discover"). */
+  registryUrl: string;
+}
+
 export interface AgenticConfig {
   version: number;
   daemon: DaemonConfig;
   router: RouterConfig;
   security: SecurityConfig;
   memory: MemoryConfig;
+  discovery: DiscoveryConfig;
   mcps: Record<string, SubMcpConfig>;
 }
 
@@ -158,6 +169,23 @@ export interface McpToolDefinition {
   annotations?: McpToolAnnotations;
 }
 
+export interface QuarantineRecord {
+  reason: string;
+  /** Hash of the exact definition that was blocked; approval only covers this one. */
+  fingerprint: string;
+  since: string;
+  /** Start of the flagged text. Shown to the user when deciding, never to an agent. */
+  excerpt?: string;
+}
+
+export interface SchemaChangeSummary {
+  at: string;
+  added: string[];
+  removed: string[];
+  modified: string[];
+  newHighRisk: string[];
+}
+
 export interface CachedToolMetadata {
   mcpName: string;
   version?: string;
@@ -165,6 +193,15 @@ export interface CachedToolMetadata {
   updatedAt: string;
   tools: McpToolDefinition[];
   riskLabels: Record<string, RiskLevel>;
+  scope?: 'global' | 'project';
+  projectRoot?: string;
+  /** Server features from initialize: 'resources', 'prompts'. */
+  features?: string[];
+  /** Tools withheld because their definition carries instructions aimed at the model. */
+  quarantined?: Record<string, QuarantineRecord>;
+  /** Fingerprints of flagged definitions the user approved. */
+  acceptedFingerprints?: string[];
+  lastChange?: SchemaChangeSummary;
 }
 
 export interface McpContentBlock {
@@ -215,6 +252,8 @@ export interface ProgressEvent {
 }
 
 export interface ReverseRequestHandler {
+  /** Session that owns the call; a shared sub-MCP must never ask another session. */
+  ownerId?: string;
   listRoots?: () => Promise<Array<{ uri: string; name?: string }>>;
   elicit?: (params: {
     message: string;
@@ -228,8 +267,12 @@ export interface PendingApproval {
   mcpName: string;
   summary: string;
   details: Record<string, unknown>;
+  /** The exact command, URL or call being approved. */
+  target?: string;
+  fingerprint?: string;
   createdAt: string;
-  status: 'pending' | 'approved' | 'rejected';
+  expiresAt: string;
+  status: 'pending' | 'approved' | 'rejected' | 'used';
 }
 
 export interface McpUsageMemory {

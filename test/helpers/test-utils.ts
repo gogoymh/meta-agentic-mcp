@@ -108,12 +108,17 @@ export interface TestSocketClient {
   close(): void;
 }
 
+export interface ElicitAnswer {
+  action: 'accept' | 'decline' | 'cancel';
+  content?: Record<string, unknown>;
+}
+
 export async function connectTestClient(
   socketPath: string,
   options?: {
     capabilities?: Record<string, unknown>;
     onRootsList?: () => Array<{ uri: string; name?: string }>;
-    onElicit?: (params: Record<string, unknown>) => { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> };
+    onElicit?: (params: Record<string, unknown>) => ElicitAnswer | Promise<ElicitAnswer>;
   },
 ): Promise<TestSocketClient> {
   const socket = net.createConnection(socketPath);
@@ -145,7 +150,9 @@ export async function connectTestClient(
             const ans = options?.onElicit
               ? options.onElicit((msg.params ?? {}) as Record<string, unknown>)
               : { action: 'decline' as const };
-            socket.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: ans }) + '\n');
+            void Promise.resolve(ans).then((result) =>
+              socket.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n'),
+            );
           }
         } else if (typeof msg.method === 'string' && msg.id === undefined) {
           notifications.push(msg as unknown as JsonRpcNotification);

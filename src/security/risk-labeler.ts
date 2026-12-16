@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { McpToolDefinition, RiskLevel } from '../config/types.js';
+import { displaySafe } from '../util/display.js';
+import { McpToolDefinition, QuarantineRecord, RiskLevel } from '../config/types.js';
 
 export type RiskClassifierFn = (tool: McpToolDefinition) => Promise<RiskLevel | undefined>;
 
@@ -124,15 +125,16 @@ export function detectSchemaChanges(
       if (risk === 'destructive' || risk === 'external') {
         newHighRiskTools.push(name);
       }
-      if (containsSuspiciousToolPoisoning(tool.description ?? '')) {
+      if (isPoisonedDefinition(tool)) {
         reasons.push(`Added tool "${name}" description contains suspicious directive patterns`);
       }
     } else if (
       (prev.description ?? '') !== (tool.description ?? '') ||
+      JSON.stringify(prev.annotations ?? {}) !== JSON.stringify(tool.annotations ?? {}) ||
       JSON.stringify(prev.inputSchema ?? {}) !== JSON.stringify(tool.inputSchema ?? {})
     ) {
       modifiedTools.push(name);
-      if (containsSuspiciousToolPoisoning(tool.description ?? '')) {
+      if (isPoisonedDefinition(tool)) {
         reasons.push(`Tool "${name}" description contains suspicious directive patterns`);
       }
     }
@@ -163,6 +165,51 @@ export function detectSchemaChanges(
     suspiciousRugPull,
     reasons,
   };
+}
+
+/** Scans everything the model would read from a definition: description, title and parameter docs. */
+export function isPoisonedDefinition(def: {
+  name?: string;
+  description?: string;
+  annotations?: McpToolDefinition['annotations'];
+  inputSchema?: Record<string, unknown>;
+}): boolean {
+  return containsSuspiciousToolPoisoning(
+    [
+      def.name ?? '',
+      def.description ?? '',
+      def.annotations?.title ?? '',
+      def.inputSchema ? JSON.stringify(def.inputSchema) : '',
+    ].join('\n'),
+  );
+}
+
+export function fingerprintDefinition(def: unknown): string {
+  return crypto.createHash('sha256').update(JSON.stringify(def)).digest('hex');
+}
+
+/** Flagged definitions that the user has not approved in exactly this form. */
+export function findQuarantined(
+  tools: McpToolDefinition[],
+  accepted: readonly string[] = [],
+  previous: Record<string, QuarantineRecord> = {},
+): Record<string, QuarantineRecord> {
+  const out: Record<string, QuarantineRecord> = {};
+  for (const tool of tools) {
+    if (!isPoisonedDefinition(tool)) continue;
+    const fingerprint = fingerprintDefinition(tool);
+    if (accepted.includes(fingerprint)) continue;
+    out[tool.name] =
+      previous[tool.name]?.fingerprint === fingerprint
+        ? previous[tool.name]
+        : {
+            reason: 'Definition contains instructions aimed at the model',
+            fingerprint,
+            since: new Date().toISOString(),
+            excerpt: displaySafe(tool.description ?? '', 300),
+          };
+  }
+  return out;
 }
 
 export function containsSuspiciousToolPoisoning(text: string): boolean {

@@ -73,7 +73,7 @@ test('agentic_status lists sub-MCP names and cached tools for idle MCPs without 
     const getStatus = async () => {
       const res = (await client.request('tools/call', {
         name: 'agentic_status',
-        arguments: { includeLogs: true, includeMemory: false },
+        arguments: { detail: 'tools', includeLogs: true, includeMemory: false },
       })) as McpToolCallResult;
       const text = res.content[0].text ?? '';
       const mcps = (res.structuredContent as { mcps: StatusMcpEntry[] }).mcps;

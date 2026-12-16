@@ -1,51 +1,129 @@
 import crypto from 'node:crypto';
 import { PendingApproval } from '../config/types.js';
-import { looksLikeSecretKey, looksLikeSecretValue } from '../config/secrets.js';
+import { isSecretReference, looksLikeSecretKey, looksLikeSecretValue } from '../config/secrets.js';
+
+const MAX_OPEN_APPROVALS = 100;
+export const DEFAULT_APPROVAL_TTL_MS = 60 * 60 * 1000;
+
+export interface CreateApprovalOptions {
+  /** Exact command, URL or call shown to the person. */
+  target?: string;
+  /** Same fingerprint = same request: reuses the open approval instead of piling up duplicates. */
+  fingerprint?: string;
+}
+
+/** Order-independent hash, so the same arguments match whatever order the keys came in. */
+export function fingerprintCall(...parts: unknown[]): string {
+  return crypto.createHash('sha256').update(JSON.stringify(parts.map(canonicalize))).digest('hex');
+}
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => [k, canonicalize(v)]);
+  }
+  return value;
+}
 
 export class ApprovalManager {
   private readonly items: Map<string, PendingApproval> = new Map();
+
+  constructor(private ttlMs = DEFAULT_APPROVAL_TTL_MS) {}
+
+  public setTtl(ttlMs: number): void {
+    this.ttlMs = ttlMs > 0 ? ttlMs : DEFAULT_APPROVAL_TTL_MS;
+  }
 
   public create(
     kind: PendingApproval['kind'],
     mcpName: string,
     summary: string,
     details: Record<string, unknown>,
+    options: CreateApprovalOptions = {},
   ): PendingApproval {
-    const id = `apr_${crypto.randomBytes(6).toString('hex')}`;
+    this.prune();
+    if (options.fingerprint) {
+      const open = this.findByFingerprint(options.fingerprint, 'pending');
+      if (open) return open;
+    }
+    const now = Date.now();
     const approval: PendingApproval = {
-      id,
+      id: `apr_${crypto.randomBytes(6).toString('hex')}`,
       kind,
       mcpName,
       summary,
-      details,
-      createdAt: new Date().toISOString(),
+      // Snapshot: what runs later is exactly what was shown.
+      details: structuredClone(details),
+      target: options.target,
+      fingerprint: options.fingerprint,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + this.ttlMs).toISOString(),
       status: 'pending',
     };
-    this.items.set(id, approval);
+    this.items.set(approval.id, approval);
     return approval;
   }
 
   public get(id: string): PendingApproval | undefined {
+    this.prune();
     return this.items.get(id);
   }
 
   public list(status?: PendingApproval['status']): PendingApproval[] {
+    this.prune();
     const all = [...this.items.values()];
     return status ? all.filter((i) => i.status === status) : all;
   }
 
+  public findByFingerprint(
+    fingerprint: string,
+    status: PendingApproval['status'],
+  ): PendingApproval | undefined {
+    return this.list(status).find((i) => i.fingerprint === fingerprint);
+  }
+
   public approve(id: string): PendingApproval | undefined {
-    const item = this.items.get(id);
+    const item = this.get(id);
     if (!item || item.status !== 'pending') return undefined;
     item.status = 'approved';
+    item.expiresAt = new Date(Date.now() + this.ttlMs).toISOString();
     return item;
   }
 
-  public reject(id: string): PendingApproval | undefined {
+  /** Spends a one-time permit for an approved call. */
+  public consume(fingerprint: string): PendingApproval | undefined {
+    const item = this.findByFingerprint(fingerprint, 'approved');
+    if (!item) return undefined;
+    item.status = 'used';
+    return item;
+  }
+
+  /** Puts an approval back when applying it failed, so the user can fix the cause and retry. */
+  public reopen(id: string): void {
     const item = this.items.get(id);
+    if (item?.status === 'approved') item.status = 'pending';
+  }
+
+  public reject(id: string): PendingApproval | undefined {
+    const item = this.get(id);
     if (!item || item.status !== 'pending') return undefined;
     item.status = 'rejected';
     return item;
+  }
+
+  private prune(): void {
+    const now = Date.now();
+    for (const [id, item] of this.items) {
+      if (Date.parse(item.expiresAt) <= now) this.items.delete(id);
+    }
+    // Oldest first: a flood of requests cannot grow memory without bound.
+    for (const id of this.items.keys()) {
+      if (this.items.size < MAX_OPEN_APPROVALS) break;
+      this.items.delete(id);
+    }
   }
 }
 
@@ -58,12 +136,19 @@ export function detectInlineSecretsInManageArgs(
   mcpName: string,
   env?: Record<string, string>,
   headers?: Record<string, string>,
+  launch?: { command?: unknown; args?: unknown; url?: unknown },
 ): { hasInlineSecrets: boolean; offendingKeys: string[]; guidance?: string } {
   const offendingKeys: string[] = [];
 
+  for (const [key, value] of Object.entries(launch ?? {})) {
+    const texts = Array.isArray(value) ? value.map(String) : [String(value ?? '')];
+    if (texts.some((t) => looksLikeSecretValue(t))) offendingKeys.push(key);
+  }
+
   if (env) {
-    for (const [k, v] of Object.entries(env)) {
-      if (v.startsWith('${secret:')) continue;
+    for (const [k, raw] of Object.entries(env)) {
+      const v = String(raw);
+      if (isSecretReference(v)) continue;
       if (looksLikeSecretKey(k) || looksLikeSecretValue(v)) {
         offendingKeys.push(`env.${k}`);
       }
@@ -71,8 +156,9 @@ export function detectInlineSecretsInManageArgs(
   }
 
   if (headers) {
-    for (const [k, v] of Object.entries(headers)) {
-      if (v.startsWith('${secret:')) continue;
+    for (const [k, raw] of Object.entries(headers)) {
+      const v = String(raw);
+      if (isSecretReference(v)) continue;
       if (looksLikeSecretKey(k) || looksLikeSecretValue(v)) {
         offendingKeys.push(`headers.${k}`);
       }

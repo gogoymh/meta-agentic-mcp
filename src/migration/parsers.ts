@@ -11,6 +11,8 @@ export function stripJsoncComments(raw: string): string {
   let out = '';
   let inString = false;
   let escaped = false;
+  /** Position in `out` of a comma followed only by whitespace so far. */
+  let pendingComma = -1;
   let i = 0;
 
   while (i < raw.length) {
@@ -32,6 +34,7 @@ export function stripJsoncComments(raw: string): string {
 
     if (ch === '"') {
       inString = true;
+      pendingComma = -1;
       out += ch;
       i += 1;
       continue;
@@ -50,12 +53,20 @@ export function stripJsoncComments(raw: string): string {
       continue;
     }
 
+    // Trailing commas are dropped here, where strings are known, so "a,]" inside one stays intact
+    if (ch === ',') {
+      pendingComma = out.length;
+    } else if (!/\s/.test(ch)) {
+      if ((ch === '}' || ch === ']') && pendingComma >= 0) {
+        out = out.slice(0, pendingComma) + out.slice(pendingComma + 1);
+      }
+      pendingComma = -1;
+    }
+
     out += ch;
     i += 1;
   }
-
-  // Remove trailing commas before } or ]
-  return out.replace(/,\s*([}\]])/g, '$1');
+  return out;
 }
 
 export function parseJsonc<T = Record<string, unknown>>(raw: string): T {
@@ -67,6 +78,24 @@ export function parseJsonc<T = Record<string, unknown>>(raw: string): T {
 /**
  * Preserves leading header comments when replacing mcpServers in a JSONC file.
  */
+export type WarningSink = (message: string) => void;
+
+const BOM = String.fromCharCode(0xfeff);
+
+function rewriteWhole(
+  raw: string,
+  updated: Record<string, unknown>,
+  propertyName: string,
+  onWarning?: WarningSink,
+): string {
+  if (raw.trim()) {
+    onWarning?.(
+      `"${propertyName}" could not be edited in place, so the whole file was rewritten. Comments below the header were lost; the original is in the backup.`,
+    );
+  }
+  return writeJsoncWithPreservedHeader(raw, updated);
+}
+
 export function writeJsoncWithPreservedHeader(
   originalRaw: string,
   updatedObj: Record<string, unknown>,
@@ -81,7 +110,8 @@ export function writeJsoncWithPreservedHeader(
       break;
     }
   }
-  const header = headerComments.length > 0 ? headerComments.join('\n') + '\n' : '';
+  let header = headerComments.length > 0 ? headerComments.join('\n') + '\n' : '';
+  if (originalRaw.startsWith(BOM) && !header.startsWith(BOM)) header = BOM + header;
   return header + JSON.stringify(updatedObj, null, 2) + '\n';
 }
 
@@ -195,7 +225,8 @@ function skipJsoncValue(raw: string, start: number): number {
 }
 
 function findRootJsoncProperty(raw: string, propertyName: string): JsoncPropertyLocation | null {
-  let i = skipJsoncWhitespaceAndComments(raw, 0);
+  // Windows editors put a byte order mark first; it is not part of the document
+  let i = skipJsoncWhitespaceAndComments(raw, raw.startsWith(BOM) ? 1 : 0);
   if (raw[i] !== '{') return null;
   i += 1;
 
@@ -240,6 +271,7 @@ export function replaceJsoncProperty(
   raw: string,
   propertyName: string,
   replacementValue: unknown,
+  onWarning?: WarningSink,
 ): string {
   const loc = findRootJsoncProperty(raw, propertyName);
   if (loc) {
@@ -251,14 +283,14 @@ export function replaceJsoncProperty(
   }
   const parsed = parseJsonc<Record<string, unknown>>(raw);
   parsed[propertyName] = replacementValue;
-  return writeJsoncWithPreservedHeader(raw, parsed);
+  return rewriteWhole(raw, parsed, propertyName, onWarning);
 }
 
 /**
  * Surgically removes a top-level property from a JSONC document while preserving
  * surrounding comments and other settings. Falls back safely if JSONC structure is unusual.
  */
-export function removeJsoncProperty(raw: string, propertyName: string): string {
+export function removeJsoncProperty(raw: string, propertyName: string, onWarning?: WarningSink): string {
   const loc = findRootJsoncProperty(raw, propertyName);
   if (!loc) return raw;
 
@@ -288,7 +320,7 @@ export function removeJsoncProperty(raw: string, propertyName: string): string {
   } catch {
     const parsed = parseJsonc<Record<string, unknown>>(raw);
     delete parsed[propertyName];
-    return writeJsoncWithPreservedHeader(raw, parsed);
+    return rewriteWhole(raw, parsed, propertyName, onWarning);
   }
 }
 
@@ -323,6 +355,7 @@ export interface RewriteJsoncMcpOptions {
   agenticCommand?: string;
   agenticArgs?: string[];
   buildEntry?: (targetKey: string, command: string, args: string[]) => Record<string, unknown>;
+  onWarning?: WarningSink;
 }
 
 /**
@@ -346,13 +379,11 @@ export function rewriteJsoncMcpServers(raw: string, options: RewriteJsoncMcpOpti
     ? options.buildEntry(targetKey, agenticCommand, agenticArgs)
     : { command: agenticCommand, args: agenticArgs };
 
-  let updated = replaceJsoncProperty(raw, targetKey, {
-    'meta-agentic-mcp': entry,
-  });
+  let updated = replaceJsoncProperty(raw, targetKey, { 'meta-agentic-mcp': entry }, options.onWarning);
 
   for (const extraKey of presentKeys) {
     if (extraKey !== targetKey) {
-      updated = removeJsoncProperty(updated, extraKey);
+      updated = removeJsoncProperty(updated, extraKey, options.onWarning);
     }
   }
 
@@ -408,13 +439,14 @@ export function replaceZedContextServersWithAgentic(
   raw: string,
   agenticCommand = 'npx',
   agenticArgs = ['-y', 'meta-agentic-mcp'],
+  onWarning?: WarningSink,
 ): string {
-  return replaceJsoncProperty(raw, 'context_servers', {
-    'meta-agentic-mcp': {
-      command: agenticCommand,
-      args: agenticArgs,
-    },
-  });
+  return replaceJsoncProperty(
+    raw,
+    'context_servers',
+    { 'meta-agentic-mcp': { command: agenticCommand, args: agenticArgs } },
+    onWarning,
+  );
 }
 
 export interface ParsedTomlMcpServer {

@@ -35,7 +35,7 @@ export const META_TOOLS: McpToolDefinition[] = [
   {
     name: 'agentic_call',
     description:
-      'Directly invoke a known sub-MCP tool or a saved feature memory shortcut (pass-through) without invoking the internal routing LLM. Fastest path when the exact MCP+tool or a saved `memory` shortcut name is known.',
+      'Directly invoke a known sub-MCP tool or a saved feature memory shortcut (pass-through) without invoking the internal routing LLM. Fastest path when the exact MCP+tool or a saved `memory` shortcut name is known. Unsure about the arguments? Read the schema first with agentic_status(mcp, tool). Two or more calls: send them together in `calls` (one round trip, parallel by default) instead of one by one. Also reads a resource (`mcp` + `resource`) or gets a prompt (`mcp` + `prompt`).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -49,6 +49,33 @@ export const META_TOOLS: McpToolDefinition[] = [
           type: 'object',
           description: 'Arguments object to pass directly to the sub-MCP tool (merged over shortcut defaults when `memory` is used).',
         },
+        resource: { type: 'string', description: 'Resource URI to read from `mcp` instead of calling a tool.' },
+        prompt: { type: 'string', description: 'Prompt name to get from `mcp` instead of calling a tool.' },
+        calls: {
+          type: 'array',
+          maxItems: 50,
+          description:
+            'Batch: up to 50 steps in one request. Any argument value may be {"$from": "<earlier step id>", "path": "items[0].id"} to use that step\'s result (its structuredContent or JSON text); without `path` it is the whole text. A step waits for the steps it refers to and is skipped if one failed.',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: 'Step name for references (default: its position, "1", "2", ...).' },
+              mcp: { type: 'string' },
+              tool: { type: 'string' },
+              memory: { type: 'string' },
+              resource: { type: 'string' },
+              prompt: { type: 'string' },
+              arguments: { type: 'object' },
+            },
+          },
+        },
+        mode: {
+          type: 'string',
+          enum: ['parallel', 'sequential'],
+          description: 'Batch order (default parallel). Use sequential when steps change shared state.',
+        },
+        concurrency: { type: 'number', description: 'Parallel steps at a time, 1-16 (default 8).' },
+        stopOnError: { type: 'boolean', description: 'Sequential batch: skip the rest after a failure (default true).' },
         cwd: {
           type: 'string',
           description: 'Current project working directory for project-scoped MCP resolution.',
@@ -62,7 +89,7 @@ export const META_TOOLS: McpToolDefinition[] = [
   {
     name: 'agentic_manage',
     description:
-      'Manage sub-MCP servers inside meta-agentic-mcp: install/attach new local or remote MCPs, remove MCPs, toggle autoUpdate, pin/unpin versions, toggle read-only safety mode, set preserveRawOutput or tool risk overrides, trigger updates, or approve/reject pending changes. IMPORTANT: External agents MUST use this tool for all MCP installation/configuration requests instead of editing client MCP config files directly. Sensitive changes require explicit user approval, and secrets (API keys/tokens) must never be passed in chat—use `meta-agentic-mcp auth <mcp>` instead.',
+      'Manage sub-MCP servers inside meta-agentic-mcp: install/attach new local or remote MCPs, remove MCPs, toggle autoUpdate, pin/unpin versions, toggle read-only safety mode, set preserveRawOutput or tool risk overrides, trigger updates, or search the official MCP Registry (action="discover" with `query`, then action="install" with `registry`). IMPORTANT: External agents MUST use this tool for all MCP installation/configuration requests instead of editing client MCP config files directly. Sensitive changes are approved by the user, never by you: the user answers a prompt in the client or runs the `meta-agentic-mcp approve <id>` command from the reply. Secrets (API keys/tokens) must never be passed in chat—use `meta-agentic-mcp auth <mcp>` instead.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -84,10 +111,17 @@ export const META_TOOLS: McpToolDefinition[] = [
             'remember',
             'forget',
             'pin_mcp',
+            'discover',
           ],
           description: 'Management operation to perform (including saving/forgetting feature memory shortcuts and pinning frequent MCPs).',
         },
         mcp: { type: 'string', description: 'Target sub-MCP name.' },
+        query: { type: 'string', description: 'Search words for action="discover". Only these words are sent to the registry.' },
+        limit: { type: 'number', description: 'Maximum number of discover results (default 10).' },
+        registry: {
+          type: 'string',
+          description: 'Registry name from discover, e.g. "io.github.acme/files". Install resolves it to a pinned package or URL.',
+        },
         approvalId: { type: 'string', description: 'Pending approval ID for approve/reject actions.' },
         memoryName: { type: 'string', description: 'Feature memory shortcut name for remember/forget actions.' },
         arguments: { type: 'object', description: 'Default arguments to store with a feature memory shortcut.' },
@@ -126,13 +160,25 @@ export const META_TOOLS: McpToolDefinition[] = [
   {
     name: 'agentic_status',
     description:
-      'List every connected sub-MCP by `name` (its config key) with its tools, and inspect versions, runtime states (idle/running/error), tool risk labels, frequently used MCPs/tools & saved feature memory shortcuts, pending approvals, and recent routing/update/rollback audit logs. Use this to answer "which MCPs are connected and what can they do?". Idle sub-MCPs are not started: their last known tools are returned with `toolsSource: "cache"` (`"live"` when running, `"none"` when never listed). Secrets such as headers and env values are never included.',
+      'See what is connected and how to call it. Without parameters: every sub-MCP by `name` with its state and tool names grouped by risk. To find a tool, pass `query` (words, any language; searches all sub-MCPs). To get the exact arguments of one tool before calling it, pass `mcp` and `tool`: the full `inputSchema` is returned. `mcp` alone lists its tools with arguments. Idle sub-MCPs are not started: their last known tools are returned (`toolsSource: "cache"`). Secrets and past arguments are never included.',
     inputSchema: {
       type: 'object',
       properties: {
-        mcp: { type: 'string', description: 'Optional filter for a specific sub-MCP.' },
-        includeLogs: { type: 'boolean', description: 'Include recent audit/update/rollback log entries.' },
-        includeMemory: { type: 'boolean', description: 'Include frequent MCP/tool usage memory and saved feature shortcuts (default true).' },
+        mcp: { type: 'string', description: 'Sub-MCP to look at.' },
+        tool: { type: 'string', description: 'Tool whose full definition and inputSchema to return.' },
+        query: { type: 'string', description: 'Words to search for in tool names, arguments and descriptions.' },
+        detail: {
+          type: 'string',
+          enum: ['names', 'tools', 'full'],
+          description: 'names (default), tools (arguments and one-line descriptions) or full (everything; can be very large).',
+        },
+        list: {
+          type: 'string',
+          enum: ['resources', 'prompts'],
+          description: 'With `mcp`: list its resources or prompts (starts it if needed). Use them with agentic_call.',
+        },
+        includeLogs: { type: 'boolean', description: 'Include recent audit/update/rollback log entries (default false).' },
+        includeMemory: { type: 'boolean', description: 'true: more usage memory and shortcuts. false: none. Default: a short summary.' },
         logLimit: { type: 'number', description: 'Maximum number of log entries to return (default 20).' },
         cwd: { type: 'string', description: 'Optional project working directory to include project-scoped MCPs.' },
       },

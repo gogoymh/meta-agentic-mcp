@@ -1,16 +1,23 @@
 import {
   AgenticConfig,
+  CachedToolMetadata,
   McpContentBlock,
   McpToolCallResult,
   ProgressEvent,
   ReverseRequestHandler,
   RiskLevel,
+  SubMcpConfig,
 } from '../config/types.js';
 import { SecretStore } from '../config/secrets.js';
 import { AuditLogger } from '../logging/audit.js';
-import { SubMcpPool } from '../mcp/pool.js';
+import { configuredModel } from '../config/store.js';
+import { CallGate, FeatureItem, featureItemKey, FeatureListing, SubMcpPool } from '../mcp/pool.js';
 import { MemoryStore } from '../memory/memory-store.js';
 import { sanitizeToolResultForRouter } from '../security/prompt-guard.js';
+import { displaySafe } from '../util/display.js';
+import { schemaMismatches } from '../util/schema.js';
+import { describeCallFailure } from './call-hints.js';
+import { buildShortlist, toolKey } from './shortlist.js';
 import {
   createRouterBackend,
   detectSimilarMcpAmbiguity,
@@ -22,6 +29,33 @@ import {
   ToolCatalogEntry,
 } from './backends.js';
 
+const MAX_EXPANSIONS = 3;
+const MAX_EXPANDED_TOOLS = 8;
+
+export interface DestructiveCall {
+  mcp: SubMcpConfig;
+  toolName: string;
+  arguments: Record<string, unknown>;
+}
+
+/** Returns null when the user approved this exact call, otherwise the reply to send instead. */
+export type RequestApproval = (call: DestructiveCall) => Promise<McpToolCallResult | null>;
+
+interface GuardedCall {
+  mcp: SubMcpConfig;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  opts: {
+    sessionId?: string;
+    cwd?: string;
+    signal?: AbortSignal;
+    reverseHandler?: ReverseRequestHandler;
+    requestApproval?: RequestApproval;
+  };
+  readOnlyReply: (risk: RiskLevel) => McpToolCallResult;
+  logNote?: string;
+}
+
 export interface AskOptions {
   query: string;
   context?: string;
@@ -32,17 +66,23 @@ export interface AskOptions {
   progressToken?: string | number;
   onProgress?: (event: ProgressEvent) => void;
   reverseHandler?: ReverseRequestHandler;
+  requestApproval?: RequestApproval;
 }
 
 export interface DirectCallOptions {
   mcpName?: string;
   toolName?: string;
   memoryName?: string;
+  /** Read this resource URI instead of calling a tool. */
+  resourceUri?: string;
+  /** Get this prompt instead of calling a tool. */
+  promptName?: string;
   arguments: Record<string, unknown>;
   sessionId?: string;
   cwd?: string;
   signal?: AbortSignal;
   reverseHandler?: ReverseRequestHandler;
+  requestApproval?: RequestApproval;
 }
 
 export class InternalRouter {
@@ -52,6 +92,9 @@ export class InternalRouter {
   private readonly auditLogger: AuditLogger;
   private readonly memoryStore: MemoryStore;
   private customBackends?: RouterBackend[];
+  /** Backend name -> time until which it is skipped after a failure. */
+  private readonly coolingUntil: Map<string, number> = new Map();
+  private quarantineHint?: (mcp: SubMcpConfig, meta: CachedToolMetadata) => string;
 
   constructor(
     config: AgenticConfig,
@@ -75,11 +118,17 @@ export class InternalRouter {
 
   public updateConfig(config: AgenticConfig): void {
     this.config = config;
+    this.coolingUntil.clear();
     this.memoryStore.updateConfig(config.memory);
   }
 
   public getMemoryStore(): MemoryStore {
     return this.memoryStore;
+  }
+
+  /** Tells the agent how the user can release a quarantined tool. */
+  public setQuarantineHint(fn: (mcp: SubMcpConfig, meta: CachedToolMetadata) => string): void {
+    this.quarantineHint = fn;
   }
 
   public setCustomBackends(backends: RouterBackend[]): void {
@@ -106,7 +155,147 @@ export class InternalRouter {
       return `custom:${this.customBackends[0].name}`;
     }
     const primary = this.config.router.primary;
-    return `${primary.type}:${primary.model ?? primary.cliCommand ?? ''}`;
+    return `${primary.type}:${configuredModel(primary) ?? primary.cliCommand ?? ''}`;
+  }
+
+  /**
+   * Every tool call of the hub goes through here: direct, natural-language, memory and batch steps.
+   * The checks run against the definitions of the running instance, after it (re)started.
+   */
+  private async executeGuarded(call: GuardedCall): Promise<{ result: McpToolCallResult; blocked: boolean }> {
+    const { mcp, toolName, opts } = call;
+    let blocked = false;
+    let approved = false;
+    const gate: CallGate = async (meta) => {
+      let reply = this.checkStatic(call, meta);
+      if (!reply && !approved && this.riskOf(mcp, toolName, meta) === 'destructive') {
+        reply = await this.checkDestructive(call);
+        approved = reply === null;
+      }
+      blocked = reply !== null;
+      return reply;
+    };
+    const result = await this.pool.callTool(mcp.name, toolName, call.arguments, {
+      sessionId: opts.sessionId,
+      cwd: opts.cwd,
+      signal: opts.signal,
+      reverseHandler: opts.reverseHandler,
+      gate,
+    });
+    return { result, blocked };
+  }
+
+  private riskOf(mcp: SubMcpConfig, toolName: string, meta: CachedToolMetadata): RiskLevel {
+    return mcp.toolRiskOverrides?.[toolName] ?? meta.riskLabels[toolName] ?? 'write';
+  }
+
+  /** Checks that need no one's answer. Also used on cached definitions, so blocked calls start nothing. */
+  private checkStatic(call: GuardedCall, meta: CachedToolMetadata): McpToolCallResult | null {
+    const { mcp, toolName, opts } = call;
+    const log = { sessionId: opts.sessionId, cwd: opts.cwd, mcpName: mcp.name, toolName };
+    if (meta.quarantined?.[toolName]) {
+      this.auditLogger.log({ event: 'security', ...log, status: 'blocked', message: 'Blocked quarantined tool' });
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text:
+              `\`${mcp.name}.${displaySafe(toolName, 100)}\`은(는) 설명에 모델을 조종하려는 지시문이 있어 격리되었습니다. ` +
+              (this.quarantineHint?.(mcp, meta) ?? ''),
+          },
+        ],
+        _meta: { quarantined: true },
+      };
+    }
+    const risk = this.riskOf(mcp, toolName, meta);
+    if (this.config.security.readOnlyMode && risk !== 'read') {
+      this.auditLogger.log({
+        event: 'security',
+        ...log,
+        riskLevel: risk,
+        status: 'blocked',
+        message: `Blocked ${risk} tool in read-only mode${call.logNote ?? ''}`,
+      });
+      return call.readOnlyReply(risk);
+    }
+    return null;
+  }
+
+  private async checkDestructive(call: GuardedCall): Promise<McpToolCallResult | null> {
+    if (!this.config.security.requireApprovalForDestructive) return null;
+    if (call.opts.requestApproval) {
+      return call.opts.requestApproval({ mcp: call.mcp, toolName: call.toolName, arguments: call.arguments });
+    }
+    return {
+      isError: true,
+      content: [{ type: 'text', text: `\`${call.mcp.name}.${call.toolName}\`은(는) 사용자 승인이 필요합니다.` }],
+      _meta: { approvalRequired: true },
+    };
+  }
+
+  /** `resources/read` and `prompts/get` for `agentic_call`. */
+  private async callFeature(mcpName: string, opts: DirectCallOptions): Promise<McpToolCallResult> {
+    const refuse = (mcp: SubMcpConfig, listing: FeatureListing, key: string): McpToolCallResult => {
+      const meta = this.pool.getCachedMetadata(mcp);
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text:
+              `\`${displaySafe(key, 200)}\`은(는) 설명에 모델을 조종하려는 지시문이 있어 격리되었습니다. ` +
+              (meta ? (this.quarantineHint?.(mcp, { ...meta, quarantined: listing.quarantined }) ?? '') : ''),
+          },
+        ],
+        _meta: { quarantined: true },
+      };
+    };
+    const mcp = this.pool.getEffectiveMcps(opts.cwd)[mcpName];
+    if (opts.resourceUri !== undefined) {
+      const uri = opts.resourceUri;
+      return this.pool.useFeature(
+        mcpName,
+        'resources',
+        `resource:${uri}`,
+        async (client, listing, options) => {
+          const flagged = listing.items.find(
+            (item) => listing.quarantined[featureItemKey(item)] && coversUri(item, uri),
+          );
+          if (flagged) return refuse(mcp, listing, featureItemKey(flagged));
+          const res = (await client.request('resources/read', { uri }, options)) as {
+            contents?: Array<Record<string, unknown>>;
+          };
+          return this.maskResult({
+            content: (res?.contents ?? []).map((resource) => ({ type: 'resource', resource })),
+          });
+        },
+        opts,
+      );
+    }
+    const name = opts.promptName!;
+    return this.pool.useFeature(
+      mcpName,
+      'prompts',
+      `prompt:${name}`,
+      async (client, listing, options) => {
+        if (listing.quarantined[name]) return refuse(mcp, listing, name);
+        // The protocol only allows string values here.
+        const args = Object.fromEntries(
+          Object.entries(opts.arguments).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]),
+        );
+        const res = (await client.request('prompts/get', { name, arguments: args }, options)) as {
+          messages?: Array<{ role: string; content: McpContentBlock | McpContentBlock[] }>;
+        };
+        const content = (res?.messages ?? []).flatMap((m) =>
+          [m.content].flat().map((block) =>
+            block?.type === 'text' ? { ...block, text: `${m.role}: ${block.text ?? ''}` } : block,
+          ),
+        );
+        return this.maskResult({ content });
+      },
+      opts,
+    );
   }
 
   /**
@@ -134,6 +323,13 @@ export class InternalRouter {
       usedShortcut = sc.name;
     }
 
+    if (mcpName && (opts.resourceUri !== undefined || opts.promptName !== undefined)) {
+      if (!this.pool.getEffectiveMcps(opts.cwd)[mcpName]) {
+        return { isError: true, content: [{ type: 'text', text: this.pool.describeMissingMcp(mcpName, opts.cwd) }] };
+      }
+      return this.callFeature(mcpName, opts);
+    }
+
     if (!mcpName || !toolName) {
       return {
         isError: true,
@@ -151,7 +347,7 @@ export class InternalRouter {
     if (!mcp) {
       return {
         isError: true,
-        content: [{ type: 'text', text: `Unknown sub-MCP "${mcpName}".` }],
+        content: [{ type: 'text', text: this.pool.describeMissingMcp(mcpName, opts.cwd) }],
       };
     }
 
@@ -159,21 +355,12 @@ export class InternalRouter {
       sessionId: opts.sessionId,
       cwd: opts.cwd,
     });
-    const risk: RiskLevel =
-      mcp.toolRiskOverrides?.[toolName] ?? meta.riskLabels[toolName] ?? 'write';
-
-    if (this.config.security.readOnlyMode && risk !== 'read') {
-      this.auditLogger.log({
-        event: 'security',
-        sessionId: opts.sessionId,
-        cwd: opts.cwd,
-        mcpName,
-        toolName,
-        riskLevel: risk,
-        status: 'blocked',
-        message: `Blocked ${risk} tool in read-only mode`,
-      });
-      return {
+    const call: GuardedCall = {
+      mcp,
+      toolName,
+      arguments: effectiveArgs,
+      opts,
+      readOnlyReply: (risk) => ({
         isError: true,
         content: [
           {
@@ -181,15 +368,35 @@ export class InternalRouter {
             text: `Read-only 안전 모드가 활성화되어 있어 \`${mcpName}.${toolName}\` (위험도: ${risk}) 실행이 차단되었습니다.`,
           },
         ],
-      };
-    }
+      }),
+    };
+    const early = this.checkStatic(call, meta);
+    if (early) return early;
 
-    const rawResult = await this.pool.callTool(mcpName, toolName, effectiveArgs, {
-      sessionId: opts.sessionId,
-      cwd: opts.cwd,
-      signal: opts.signal,
-      reverseHandler: opts.reverseHandler,
-    });
+    const explain = (errorText: string) =>
+      describeCallFailure(mcpName, toolName, effectiveArgs, errorText, this.pool.getCachedMetadata(mcp));
+
+    let rawResult: McpToolCallResult;
+    try {
+      const { result, blocked } = await this.executeGuarded(call);
+      if (blocked) return this.maskResult(result);
+      rawResult = result;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const hint = opts.signal?.aborted ? undefined : explain(message);
+      if (!hint) throw err;
+      return this.maskResult({
+        isError: true,
+        content: [
+          { type: 'text', text: message },
+          { type: 'text', text: hint },
+        ],
+      });
+    }
+    if (rawResult.isError) {
+      const hint = explain(rawResult.content.map((b) => b.text ?? '').join('\n'));
+      if (hint) rawResult = { ...rawResult, content: [...rawResult.content, { type: 'text', text: hint }] };
+    }
 
     if (!rawResult.isError) {
       this.memoryStore.recordToolUsage(mcpName, toolName, {
@@ -264,8 +471,8 @@ export class InternalRouter {
         });
         const mcpMem = this.memoryStore.getMcpUsage(mcpName);
         for (const tool of meta.tools) {
-          const risk: RiskLevel =
-            mcp.toolRiskOverrides?.[tool.name] ?? meta.riskLabels[tool.name] ?? 'write';
+          if (meta.quarantined?.[tool.name]) continue;
+          const risk = this.riskOf(mcp, tool.name, meta);
           const toolMem = this.memoryStore.getToolUsage(mcpName, tool.name);
           catalog.push({
             mcpName,
@@ -288,10 +495,16 @@ export class InternalRouter {
       return (b.usageCount ?? 0) - (a.usageCount ?? 0);
     });
 
+    const untrusted = this.pool.getUntrustedProject(opts.cwd);
+    const untrustedNote = untrusted
+      ? `신뢰하지 않은 프로젝트 파일(${displaySafe(untrusted.file)})의 MCP는 제외했습니다. 사용자가 내용을 확인하고 \`${untrusted.command}\`를 실행해야 사용할 수 있습니다.`
+      : undefined;
     if (catalog.length === 0) {
       return {
         isError: true,
-        content: [{ type: 'text', text: '사용 가능한 하위 MCP 도구가 없습니다.' }],
+        content: [
+          { type: 'text', text: ['사용 가능한 하위 MCP 도구가 없습니다.', untrustedNote].filter(Boolean).join(' ') },
+        ],
       };
     }
 
@@ -325,6 +538,19 @@ export class InternalRouter {
     let preservedStructured: unknown = undefined;
     const preservedFormats: string[] = [];
 
+    const searchText = `${opts.query} ${opts.context ?? ''}`;
+    const expanded = new Set<string>();
+    let expansions = 0;
+    let shortlist = buildShortlist(searchText, catalog);
+    const expand = (keys: string[]): boolean => {
+      const known = keys.filter((k) => !expanded.has(k) && catalog.some((c) => toolKey(c) === k));
+      if (known.length === 0 || expansions >= MAX_EXPANSIONS) return false;
+      expansions += 1;
+      for (const k of known.slice(0, MAX_EXPANDED_TOOLS)) expanded.add(k);
+      shortlist = buildShortlist(searchText, catalog, expanded);
+      return true;
+    };
+
     const maxSteps = Math.max(1, this.config.router.maxSteps);
     for (let step = 0; step < maxSteps; step++) {
       if (opts.signal?.aborted) {
@@ -337,6 +563,7 @@ export class InternalRouter {
           query: opts.query,
           context: opts.context,
           catalog,
+          shortlist,
           memoryHints,
           history,
         },
@@ -386,6 +613,19 @@ export class InternalRouter {
         );
       }
 
+      if (decision.action === 'expand') {
+        if (!expand(decision.tools)) {
+          history.push({
+            mcpName: '',
+            toolName: '',
+            arguments: {},
+            resultText: `No further definitions for: ${decision.tools.join(', ')}. Decide with the tools listed.`,
+            isError: true,
+          });
+        }
+        continue;
+      }
+
       // Action: call_tool
       const chosenMcp = mcps[decision.mcpName];
       const catalogEntry = catalog.find(
@@ -402,29 +642,35 @@ export class InternalRouter {
         continue;
       }
 
-      // 1. Read-only safety mode check
-      if (this.config.security.readOnlyMode && catalogEntry.risk !== 'read') {
-        this.auditLogger.log({
-          event: 'security',
-          sessionId: opts.sessionId,
-          cwd: opts.cwd,
-          mcpName: decision.mcpName,
-          toolName: decision.toolName,
-          riskLevel: catalogEntry.risk,
-          status: 'blocked',
-          message: `Blocked ${catalogEntry.risk} tool in read-only mode`,
-        });
-        return {
+      // Picked from the name index with arguments that do not fit: show the schema before running it.
+      if (
+        !shortlist.tools.includes(catalogEntry) &&
+        schemaMismatches(catalogEntry.tool.inputSchema, decision.arguments).length > 0 &&
+        expand([toolKey(catalogEntry)])
+      ) {
+        continue;
+      }
+
+      // 1. Quarantine and read-only checks before anything starts
+      const guarded: GuardedCall = {
+        mcp: chosenMcp,
+        toolName: decision.toolName,
+        arguments: decision.arguments,
+        opts,
+        readOnlyReply: (risk) => ({
           isError: true,
           content: [
             {
               type: 'text',
-              text: `Read-only 안전 모드에서는 \`${decision.mcpName}.${decision.toolName}\` (위험도: ${catalogEntry.risk}) 도구를 실행할 수 없습니다.`,
+              text: `Read-only 안전 모드에서는 \`${decision.mcpName}.${decision.toolName}\` (위험도: ${risk}) 도구를 실행할 수 없습니다.`,
             },
           ],
-          _meta: { blockedByReadOnly: true, risk: catalogEntry.risk },
-        };
-      }
+          _meta: { blockedByReadOnly: true, risk },
+        }),
+      };
+      const knownMeta = this.pool.getCachedMetadata(chosenMcp);
+      const early = knownMeta && this.checkStatic(guarded, knownMeta);
+      if (early) return early;
 
       // 2. Similar MCP disambiguation check for non-read actions
       const ambiguity = detectSimilarMcpAmbiguity(opts.query, chosenMcp, catalogEntry.risk, mcps);
@@ -453,12 +699,9 @@ export class InternalRouter {
 
       let callResult: McpToolCallResult;
       try {
-        callResult = await this.pool.callTool(decision.mcpName, decision.toolName, decision.arguments, {
-          sessionId: opts.sessionId,
-          cwd: opts.cwd,
-          signal: opts.signal,
-          reverseHandler: opts.reverseHandler,
-        });
+        const { result, blocked } = await this.executeGuarded(guarded);
+        if (blocked) return this.maskResult(result);
+        callResult = result;
       } catch (err) {
         if (opts.signal?.aborted) throw err;
         const msg = err instanceof Error ? err.message : String(err);
@@ -614,9 +857,8 @@ export class InternalRouter {
     input: Parameters<RouterBackend['planStep']>[0],
     signal?: AbortSignal,
   ): Promise<{ decision: RouterDecision; backendUsed: string }> {
-    const backends = this.getActiveBackends();
     let lastErr: unknown;
-    for (const backend of backends) {
+    for (const backend of this.getReadyBackends()) {
       const { signal: callSignal, cleanup } = createBackendCallSignal(signal, this.config.router.timeoutMs);
       try {
         const decision = await backend.planStep(input, callSignal);
@@ -624,18 +866,32 @@ export class InternalRouter {
       } catch (err) {
         if (signal?.aborted) throw err;
         lastErr = err;
-        this.auditLogger.log({
-          event: 'routing',
-          status: 'error',
-          message: `Router backend ${backend.name} failed, trying fallback: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        });
+        this.coolDown(backend, err);
       } finally {
         cleanup();
       }
     }
     throw lastErr instanceof Error ? lastErr : new Error('All router backends failed');
+  }
+
+  /** Backends worth trying now. When all of them failed recently, waiting helps nobody: try them all. */
+  private getReadyBackends(): RouterBackend[] {
+    const all = this.getActiveBackends();
+    const now = Date.now();
+    const ready = all.filter((b) => (this.coolingUntil.get(b.name) ?? 0) <= now);
+    return ready.length > 0 ? ready : all;
+  }
+
+  private coolDown(backend: RouterBackend, err: unknown): void {
+    const cooldownMs = this.config.router.backendCooldownMs ?? 0;
+    this.coolingUntil.set(backend.name, Date.now() + cooldownMs);
+    this.auditLogger.log({
+      event: 'routing',
+      status: 'error',
+      message:
+        `Router backend ${backend.name} failed, trying fallback (skipped for ${Math.round(cooldownMs / 1000)}s): ` +
+        (err instanceof Error ? err.message : String(err)),
+    });
   }
 
   private async summarizeWithFallback(
@@ -644,13 +900,13 @@ export class InternalRouter {
     preservedFormatInstructions: string[],
     signal?: AbortSignal,
   ): Promise<{ text: string; tokensUsed?: number }> {
-    const backends = this.getActiveBackends();
-    for (const backend of backends) {
+    for (const backend of this.getReadyBackends()) {
       const { signal: callSignal, cleanup } = createBackendCallSignal(signal, this.config.router.timeoutMs);
       try {
         return await backend.summarize({ query, rawText, preservedFormatInstructions }, callSignal);
       } catch (err) {
         if (signal?.aborted) throw err;
+        this.coolDown(backend, err);
       } finally {
         cleanup();
       }
@@ -723,32 +979,28 @@ export class InternalRouter {
       return null;
     }
 
-    const risk: RiskLevel =
-      targetMcp.toolRiskOverrides?.[match.toolName] ?? meta.riskLabels[match.toolName] ?? 'write';
+    const risk = this.riskOf(targetMcp, match.toolName, meta);
 
-    // 1. Read-only safety mode check
-    if (this.config.security.readOnlyMode && risk !== 'read') {
-      this.auditLogger.log({
-        event: 'security',
-        sessionId: opts.sessionId,
-        cwd: opts.cwd,
-        mcpName: match.mcpName,
-        toolName: match.toolName,
-        riskLevel: risk,
-        status: 'blocked',
-        message: `Blocked ${risk} tool in read-only mode (memory fast-path)`,
-      });
-      return {
+    // 1. Quarantine and read-only checks before anything starts
+    const guarded: GuardedCall = {
+      mcp: targetMcp,
+      toolName: match.toolName,
+      arguments: {},
+      opts,
+      logNote: ' (memory fast-path)',
+      readOnlyReply: (blockedRisk) => ({
         isError: true,
         content: [
           {
             type: 'text',
-            text: `Read-only 안전 모드에서는 \`${match.mcpName}.${match.toolName}\` (위험도: ${risk}) 도구를 실행할 수 없습니다.`,
+            text: `Read-only 안전 모드에서는 \`${match.mcpName}.${match.toolName}\` (위험도: ${blockedRisk}) 도구를 실행할 수 없습니다.`,
           },
         ],
-        _meta: { blockedByReadOnly: true, risk, fastPath: true },
-      };
-    }
+        _meta: { blockedByReadOnly: true, risk: blockedRisk, fastPath: true },
+      }),
+    };
+    const early = this.checkStatic(guarded, meta);
+    if (early) return early;
 
     // 2. Similar MCP disambiguation check for learned non-read routes (explicit shortcuts are already disambiguated)
     if (match.source !== 'shortcut') {
@@ -783,12 +1035,9 @@ export class InternalRouter {
 
     let callResult: McpToolCallResult;
     try {
-      callResult = await this.pool.callTool(match.mcpName, match.toolName, callArgs, {
-        sessionId: opts.sessionId,
-        cwd: opts.cwd,
-        signal: opts.signal,
-        reverseHandler: opts.reverseHandler,
-      });
+      const { result, blocked } = await this.executeGuarded({ ...guarded, arguments: callArgs });
+      if (blocked) return this.maskResult(result);
+      callResult = result;
     } catch (err) {
       if (opts.signal?.aborted) throw err;
       const msg = err instanceof Error ? err.message : String(err);
@@ -917,6 +1166,9 @@ export class InternalRouter {
       if (block.type === 'text' && typeof block.text === 'string') {
         return { ...block, text: this.secretStore.maskText(block.text) };
       }
+      if (block.type === 'resource' && block.resource) {
+        return { ...block, resource: this.secretStore.maskUnknown(block.resource) };
+      }
       return block;
     });
     return {
@@ -928,6 +1180,17 @@ export class InternalRouter {
           : undefined,
     };
   }
+}
+
+/** True when the listed resource, or a URI template, describes this URI. */
+function coversUri(item: FeatureItem, uri: string): boolean {
+  if (item.uri !== undefined) return item.uri === uri;
+  if (!item.uriTemplate) return false;
+  const pattern = item.uriTemplate
+    .split(/\{[^}]*\}/)
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('.*');
+  return new RegExp(`^${pattern}$`).test(uri);
 }
 
 function createBackendCallSignal(

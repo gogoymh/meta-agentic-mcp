@@ -5,14 +5,32 @@ import {
   SubMcpConfig,
 } from '../config/types.js';
 import { SecretStore } from '../config/secrets.js';
-import { SubMcpClient, ToolCallOptions } from './client-interface.js';
+import { DEFAULT_MAX_LINE_CHARS } from '../util/line-buffer.js';
+import {
+  collectPages,
+  McpFeature,
+  McpRpcError,
+  parseFeatures,
+  RequestOptions,
+  SubMcpClient,
+  ToolCallOptions,
+} from './client-interface.js';
 import { OAuthClient, OAuthReauthError, parseWwwAuthenticate } from './oauth.js';
+
+const REQUESTED_PROTOCOL_VERSION = '2025-03-26';
+const CLOSE_TIMEOUT_MS = 1_500;
 
 export interface HttpMcpClientOptions {
   secretStore?: SecretStore;
   oauthClient?: OAuthClient;
 }
 
+/** The server no longer knows our session, so it refused the request without running it. */
+class SessionExpiredError extends Error {}
+
+type RpcMessage = JsonRpcResponse & { method?: string };
+
+/** MCP Streamable HTTP client: sessions, SSE replies, pagination, OAuth. */
 export class HttpMcpClient implements SubMcpClient {
   public readonly mcpName: string;
   public readonly transport = 'http' as const;
@@ -20,10 +38,15 @@ export class HttpMcpClient implements SubMcpClient {
   private readonly headers: Record<string, string>;
   private readonly oauthClient?: OAuthClient;
   private connected = false;
+  private connecting: Promise<void> | null = null;
+  private sessionId: string | undefined;
+  private protocolVersion: string | undefined;
+  private features: McpFeature[] = [];
   private nextId = 1;
   private lastActiveAt = 0;
   private readonly debugLogs: string[] = [];
   private readonly closeListeners: Array<() => void> = [];
+  private readonly toolsChangedListeners: Array<() => void> = [];
   private readonly sleepCheckIdleMs = 60_000;
 
   constructor(
@@ -45,6 +68,10 @@ export class HttpMcpClient implements SubMcpClient {
     return this.connected;
   }
 
+  public getFeatures(): McpFeature[] {
+    return [...this.features];
+  }
+
   public getDebugLogs(): string[] {
     return [...this.debugLogs];
   }
@@ -53,25 +80,61 @@ export class HttpMcpClient implements SubMcpClient {
     this.closeListeners.push(listener);
   }
 
-  public async connect(timeoutMs = 10_000): Promise<void> {
+  public onToolsListChanged(listener: () => void): void {
+    this.toolsChangedListeners.push(listener);
+  }
+
+  public connect(timeoutMs = 10_000): Promise<void> {
     if (!this.config.url) {
-      throw new Error(`HTTP sub-MCP "${this.mcpName}" has no url configured`);
+      return Promise.reject(new Error(`HTTP sub-MCP "${this.mcpName}" has no url configured`));
     }
-    await this.rpc('initialize', {
-      protocolVersion: '2025-03-26',
-      capabilities: {},
-      clientInfo: { name: 'meta-agentic-mcp', version: '0.1.0' },
-    }, timeoutMs);
+    // Concurrent callers share one handshake, so no server session is left orphaned.
+    this.connecting ??= this.initialize(timeoutMs).finally(() => {
+      this.connecting = null;
+    });
+    return this.connecting;
+  }
+
+  private async initialize(timeoutMs: number): Promise<void> {
+    this.connected = false;
+    this.sessionId = undefined;
+    this.protocolVersion = undefined;
+    const result = (await this.exchange(
+      'initialize',
+      {
+        protocolVersion: REQUESTED_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: 'meta-agentic-mcp', version: '0.1.0' },
+      },
+      timeoutMs,
+    )) as { protocolVersion?: string } | undefined;
+    this.protocolVersion = result?.protocolVersion ?? REQUESTED_PROTOCOL_VERSION;
+    this.features = parseFeatures(result);
+    await this.sendOneWay({ jsonrpc: '2.0', method: 'notifications/initialized' }, timeoutMs);
     this.connected = true;
     this.lastActiveAt = Date.now();
   }
 
   public async listTools(timeoutMs = 10_000): Promise<McpToolDefinition[]> {
+    return this.listAll<McpToolDefinition>('tools/list', 'tools', { timeoutMs });
+  }
+
+  public async listAll<T extends object>(
+    method: string,
+    key: string,
+    options?: RequestOptions,
+  ): Promise<T[]> {
+    return collectPages<T>((params) => this.request(method, params, options), key);
+  }
+
+  public async request(
+    method: string,
+    params: Record<string, unknown>,
+    options?: RequestOptions,
+  ): Promise<unknown> {
+    const timeoutMs = options?.timeoutMs ?? this.config.callTimeoutMs ?? 30_000;
     await this.ensureHealthyConnection(timeoutMs);
-    const res = (await this.rpc('tools/list', {}, timeoutMs)) as {
-      tools?: McpToolDefinition[];
-    };
-    return res?.tools ?? [];
+    return this.rpc(method, params, timeoutMs, options);
   }
 
   public async callTool(
@@ -80,12 +143,14 @@ export class HttpMcpClient implements SubMcpClient {
     options?: ToolCallOptions,
   ): Promise<McpToolCallResult> {
     const timeoutMs = options?.timeoutMs ?? this.config.callTimeoutMs ?? 30_000;
-    await this.ensureHealthyConnection(Math.min(timeoutMs, 5_000));
+    if (await this.ensureHealthyConnection(Math.min(timeoutMs, 5_000))) {
+      await options?.revalidate?.();
+    }
     const res = (await this.rpc(
       'tools/call',
       { name: toolName, arguments: args },
       timeoutMs,
-      options?.signal,
+      options,
     )) as McpToolCallResult;
     return {
       content: Array.isArray(res?.content) ? res.content : [],
@@ -107,6 +172,23 @@ export class HttpMcpClient implements SubMcpClient {
 
   public async close(): Promise<void> {
     this.connected = false;
+    const sessionId = this.sessionId;
+    if (sessionId) {
+      const headers = await this.buildHeaders().catch(() => undefined);
+      this.sessionId = undefined;
+      if (headers) {
+        try {
+          const res = await fetch(this.config.url!, {
+            method: 'DELETE',
+            headers,
+            signal: AbortSignal.timeout(CLOSE_TIMEOUT_MS),
+          });
+          await res.body?.cancel();
+        } catch {
+          // best effort: servers may not support DELETE or may be gone
+        }
+      }
+    }
     for (const listener of this.closeListeners) {
       try {
         listener();
@@ -118,22 +200,76 @@ export class HttpMcpClient implements SubMcpClient {
 
   /**
    * Guards against half-open connections after laptop sleep/wake or long idle periods.
+   * Returns true when a new server session had to be opened.
    */
-  private async ensureHealthyConnection(timeoutMs: number): Promise<void> {
+  private async ensureHealthyConnection(timeoutMs: number): Promise<boolean> {
     if (!this.connected) {
       await this.connect(timeoutMs);
-      return;
+      return true;
     }
     if (Date.now() - this.lastActiveAt > this.sleepCheckIdleMs) {
+      const before = this.sessionId;
       const ok = await this.ping(Math.min(timeoutMs, 3_000));
-      if (!ok) {
-        this.connected = false;
-        await this.connect(timeoutMs);
-      }
+      if (!ok) await this.connect(timeoutMs);
+      return !ok || this.sessionId !== before;
+    }
+    return false;
+  }
+
+  /**
+   * Sends one request. It is sent a second time only when the server answered that the session is
+   * unknown, which proves the first one never ran. Timeouts and broken streams are never retried.
+   */
+  private async rpc(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    options?: ToolCallOptions,
+  ): Promise<unknown> {
+    const usedSession = this.sessionId;
+    try {
+      return await this.exchange(method, params, timeoutMs, options?.signal);
+    } catch (err) {
+      if (!(err instanceof SessionExpiredError)) throw err;
+      if (this.sessionId === usedSession) await this.connect(timeoutMs);
+      else if (this.connecting) await this.connecting;
+      await options?.revalidate?.();
+      return this.exchange(method, params, timeoutMs, options?.signal);
     }
   }
 
-  private async rpc(
+  private async buildHeaders(bearerToken?: string): Promise<Record<string, string>> {
+    const token = bearerToken ?? (this.oauthClient ? await this.oauthClient.getValidAccessToken({}) : undefined);
+    const merged: Record<string, string> = {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    };
+    for (const [k, v] of Object.entries(this.headers)) {
+      if (token && k.toLowerCase() === 'authorization') continue;
+      merged[k] = v;
+    }
+    if (token) merged.authorization = `Bearer ${token}`;
+    if (this.sessionId) merged['mcp-session-id'] = this.sessionId;
+    if (this.protocolVersion) merged['mcp-protocol-version'] = this.protocolVersion;
+    return merged;
+  }
+
+  /** Notifications and replies: the server only acknowledges them, so failures are not fatal. */
+  private async sendOneWay(message: Record<string, unknown>, timeoutMs = 5_000): Promise<void> {
+    try {
+      const res = await fetch(this.config.url!, {
+        method: 'POST',
+        headers: await this.buildHeaders(),
+        body: JSON.stringify(message),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      await res.body?.cancel();
+    } catch (err) {
+      this.pushDebug(`[one-way ${String(message.method ?? 'reply')}] ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async exchange(
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
@@ -142,52 +278,30 @@ export class HttpMcpClient implements SubMcpClient {
     if (!this.config.url) {
       throw new Error(`HTTP sub-MCP "${this.mcpName}" has no url configured`);
     }
+    if (externalSignal?.aborted) throw new Error('Request cancelled');
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
     timer.unref();
-
     const onExternalAbort = () => controller.abort(new Error('Request cancelled'));
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        clearTimeout(timer);
-        throw new Error('Request cancelled');
-      }
-      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-    }
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
+    const id = this.nextId++;
     try {
-      const id = this.nextId++;
-      const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params });
-
-      const buildHeaders = (bearerToken?: string): Record<string, string> => {
-        const merged: Record<string, string> = {
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-        };
-        for (const [k, v] of Object.entries(this.headers)) {
-          if (bearerToken && k.toLowerCase() === 'authorization') continue;
-          merged[k] = v;
-        }
-        if (bearerToken) {
-          merged.authorization = `Bearer ${bearerToken}`;
-        }
-        return merged;
-      };
-
-      const sendWithToken = async (bearerToken?: string): Promise<Response> =>
+      const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+      const hadSession = Boolean(this.sessionId);
+      const send = async (bearerToken?: string): Promise<Response> =>
         fetch(this.config.url!, {
           method: 'POST',
-          headers: buildHeaders(bearerToken),
-          body: payload,
+          headers: await this.buildHeaders(bearerToken),
+          body,
           signal: controller.signal,
         });
 
-      let accessToken: string | undefined;
-      if (this.oauthClient) {
-        accessToken = await this.oauthClient.getValidAccessToken({ timeoutMs });
-      }
-
-      let response = await sendWithToken(accessToken);
+      const accessToken = this.oauthClient
+        ? await this.oauthClient.getValidAccessToken({ timeoutMs })
+        : undefined;
+      let response = await send(accessToken);
 
       if (response.status === 401 && this.oauthClient) {
         const challenge = parseWwwAuthenticate(response.headers.get('www-authenticate'));
@@ -195,7 +309,7 @@ export class HttpMcpClient implements SubMcpClient {
           resourceMetadataUrl: challenge.resourceMetadata,
           timeoutMs,
         });
-        response = await sendWithToken(refreshed.accessToken);
+        response = await send(refreshed.accessToken);
         if (response.status === 401 || response.status === 403) {
           throw new OAuthReauthError(
             this.mcpName,
@@ -213,52 +327,125 @@ export class HttpMcpClient implements SubMcpClient {
         );
       }
       if (!response.ok) {
-        throw new Error(`HTTP sub-MCP "${this.mcpName}" returned HTTP ${response.status}`);
+        const detail = (await response.text().catch(() => '')).trim().slice(0, 200);
+        const message = `HTTP sub-MCP "${this.mcpName}" returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
+        // The spec uses 404 for an expired session; some servers answer 400 and name the session.
+        if (hadSession && (response.status === 404 || (response.status === 400 && /session/i.test(detail)))) {
+          throw new SessionExpiredError(message);
+        }
+        throw new Error(message);
       }
 
-      const contentType = response.headers.get('content-type') ?? '';
-      let rpcResponse: JsonRpcResponse;
-      if (contentType.includes('text/event-stream')) {
-        const text = await response.text();
-        rpcResponse = parseSseJsonRpc(text);
-      } else {
-        rpcResponse = (await response.json()) as JsonRpcResponse;
+      if (method === 'initialize') {
+        this.sessionId = response.headers.get('mcp-session-id') ?? undefined;
       }
 
+      const rpcResponse = await this.readResponse(response, id);
       this.lastActiveAt = Date.now();
       if (rpcResponse.error) {
-        throw new Error(`MCP error (${rpcResponse.error.code}): ${rpcResponse.error.message}`);
+        throw new McpRpcError(rpcResponse.error.code, rpcResponse.error.message);
       }
       return rpcResponse.result;
     } catch (err) {
       if (externalSignal?.aborted) {
+        void this.sendOneWay({
+          jsonrpc: '2.0',
+          method: 'notifications/cancelled',
+          params: { requestId: id, reason: 'Cancelled by client' },
+        });
         throw new Error('Request cancelled');
       }
       throw err;
     } finally {
       clearTimeout(timer);
-      if (externalSignal) {
-        externalSignal.removeEventListener('abort', onExternalAbort);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  private async readResponse(response: Response, id: number): Promise<JsonRpcResponse> {
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!contentType.includes('text/event-stream')) {
+      const parsed = (await response.json()) as RpcMessage | RpcMessage[];
+      if (!Array.isArray(parsed)) return parsed;
+      const own = parsed.find((m) => this.isOwnResponse(m, id));
+      if (own) return own;
+      throw new Error('No response to this request in the JSON-RPC batch');
+    }
+    for await (const data of readSseData(response)) {
+      let parsed: RpcMessage | RpcMessage[];
+      try {
+        parsed = JSON.parse(data) as RpcMessage | RpcMessage[];
+      } catch {
+        continue; // skip non-JSON events such as [DONE]
+      }
+      for (const message of Array.isArray(parsed) ? parsed : [parsed]) {
+        if (this.isOwnResponse(message, id)) return message;
+        this.handleServerMessage(message);
       }
     }
+    throw new Error(
+      `HTTP sub-MCP "${this.mcpName}" closed the stream before answering; the request may have run`,
+    );
+  }
+
+  private isOwnResponse(message: RpcMessage, id: number): boolean {
+    return (
+      message?.jsonrpc === '2.0' &&
+      message.method === undefined &&
+      String(message.id) === String(id) &&
+      (message.result !== undefined || message.error !== undefined)
+    );
+  }
+
+  private handleServerMessage(message: RpcMessage): void {
+    if (typeof message?.method !== 'string') return;
+    if (message.id === undefined) {
+      if (message.method === 'notifications/tools/list_changed') {
+        for (const listener of this.toolsChangedListeners) listener();
+      }
+      return;
+    }
+    // We declare no client capabilities over HTTP, so only ping has a meaningful answer.
+    void this.sendOneWay({
+      jsonrpc: '2.0',
+      id: message.id,
+      ...(message.method === 'ping'
+        ? { result: {} }
+        : { error: { code: -32601, message: `Unsupported reverse method: ${message.method}` } }),
+    });
+  }
+
+  private pushDebug(line: string): void {
+    this.debugLogs.push(line);
+    if (this.debugLogs.length > 200) this.debugLogs.shift();
   }
 }
 
-function parseSseJsonRpc(sseBody: string): JsonRpcResponse {
-  const lines = sseBody.split(/\r?\n/);
-  for (const line of lines) {
-    if (line.startsWith('data:')) {
-      const payload = line.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
-      try {
-        const parsed = JSON.parse(payload) as JsonRpcResponse;
-        if (parsed.jsonrpc === '2.0') {
-          return parsed;
-        }
-      } catch {
-        // skip non-json SSE line
+/** Yields the data of each SSE event as it arrives. Leaving the loop closes the stream. */
+async function* readSseData(response: Response): AsyncGenerator<string> {
+  if (!response.body) return;
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let data: string[] = [];
+  const takeLines = function* (final: boolean): Generator<string> {
+    const lines = buffer.split(/\r?\n/);
+    buffer = final ? '' : (lines.pop() ?? '');
+    for (const line of lines) {
+      if (line === '') {
+        if (data.length > 0) yield data.join('\n');
+        data = [];
+      } else if (line.startsWith('data:')) {
+        data.push(line.slice(5).replace(/^ /, ''));
       }
     }
+    if (final && data.length > 0) yield data.join('\n');
+  };
+  for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+    const text = decoder.decode(chunk, { stream: true });
+    buffer += text;
+    if (buffer.length > DEFAULT_MAX_LINE_CHARS) throw new Error('SSE event exceeds the size limit');
+    if (text.includes('\n')) yield* takeLines(false);
   }
-  throw new Error('No valid JSON-RPC message found in SSE stream');
+  buffer += decoder.decode();
+  yield* takeLines(true);
 }

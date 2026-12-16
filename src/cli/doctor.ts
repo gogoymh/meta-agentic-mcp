@@ -4,6 +4,7 @@ import { SecretStore } from '../config/secrets.js';
 import { OAuthClient } from '../mcp/oauth.js';
 import { isProcessAlive } from '../daemon/daemon.js';
 import { isWindowsNamedPipe } from '../daemon/ipc.js';
+import { displaySafe } from '../util/display.js';
 
 export type HealthLight = 'green' | 'yellow' | 'red';
 
@@ -19,7 +20,8 @@ export interface DoctorReport {
   checks: DoctorCheck[];
 }
 
-export function runDoctor(homeDir?: string): DoctorReport {
+/** `cwd`: also reports an untrusted project file found from there. */
+export function runDoctor(homeDir?: string, cwd?: string): DoctorReport {
   const store = new ConfigStore(homeDir);
   const config = store.load();
   const secrets = new SecretStore({ homeDir: store.homeDir, useKeychain: false });
@@ -47,7 +49,7 @@ export function runDoctor(homeDir?: string): DoctorReport {
     checks.push({
       component: 'network-proxy',
       status: 'green',
-      message: `Corporate proxy detected and respected (${process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY})`,
+      message: `Corporate proxy detected and respected (${(process.env.HTTPS_PROXY ?? process.env.HTTP_PROXY)?.replace(/\/\/[^/@]*@/, '//***@')})`,
     });
   }
 
@@ -93,7 +95,9 @@ export function runDoctor(homeDir?: string): DoctorReport {
 
   // 4. Internal Router Backend check
   const primary = config.router.primary;
-  if (
+  if (primary.baseUrl && !isHttpUrl(primary.baseUrl)) {
+    checks.push(invalidBaseUrl('internal-router', `Primary router ${primary.type}`, primary.baseUrl, store.configPath));
+  } else if (
     primary.type === 'anthropic' ||
     primary.type === 'openai' ||
     primary.type === 'xai' ||
@@ -177,6 +181,32 @@ export function runDoctor(homeDir?: string): DoctorReport {
     });
   }
 
+  for (const [i, fallback] of config.router.fallbacks.entries()) {
+    if (fallback.baseUrl && !isHttpUrl(fallback.baseUrl)) {
+      checks.push(
+        invalidBaseUrl(`router-fallback:${i + 1}`, `Fallback router ${fallback.type}`, fallback.baseUrl, store.configPath),
+      );
+    }
+  }
+  if (store.hasLegacyDestructiveFlag()) {
+    checks.push({
+      component: 'security',
+      status: 'yellow',
+      message:
+        'requireApprovalForDestructive=true in config.json was written by an older version that never enforced it, and is treated as false',
+      fixCommand: 'Restart the daemon once to migrate the file, then set it to true if you want the approval',
+    });
+  }
+  const untrusted = store.getUntrustedProject(cwd);
+  if (cwd && untrusted) {
+    checks.push({
+      component: 'project-trust',
+      status: 'yellow',
+      message: `${displaySafe(untrusted.file)} is not trusted, its sub-MCPs are inactive: ${untrusted.mcps.map((n) => displaySafe(n, 64)).join(', ')}`,
+      fixCommand: untrusted.command,
+    });
+  }
+
   // 5. Sub-MCP checks (including missing secret references)
   const mcpEntries = Object.values(config.mcps);
   if (mcpEntries.length === 0) {
@@ -249,6 +279,24 @@ export function runDoctor(homeDir?: string): DoctorReport {
       : 'green';
 
   return { overall, checks };
+}
+
+/** `localhost:11434` parses as a URL with the scheme "localhost:", so the scheme is checked too. */
+function isHttpUrl(value: string): boolean {
+  try {
+    return ['http:', 'https:'].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
+}
+
+function invalidBaseUrl(component: string, label: string, baseUrl: string, configPath: string): DoctorCheck {
+  return {
+    component,
+    status: 'red',
+    message: `${label} has an invalid baseUrl "${displaySafe(baseUrl, 200)}" (expected http://... or https://...)`,
+    fixCommand: `Edit ${configPath} to correct the router baseUrl`,
+  };
 }
 
 function findMissingSecretRefs(

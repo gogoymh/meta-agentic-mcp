@@ -6,8 +6,9 @@ import {
 import { ConfigStore } from '../config/store.js';
 import { AuditLogger } from '../logging/audit.js';
 import { SubMcpPool } from '../mcp/pool.js';
-import { ApprovalManager } from '../security/approval.js';
-import { classifyTools, detectSchemaChanges } from '../security/risk-labeler.js';
+import { ApprovalManager, fingerprintCall } from '../security/approval.js';
+import { describeLaunch, displaySafe } from '../util/display.js';
+import { classifyTools, detectSchemaChanges, findQuarantined } from '../security/risk-labeler.js';
 
 export interface PackageReleaseInfo {
   version: string;
@@ -193,7 +194,15 @@ export class AutoUpdater {
 
   public async checkAndUpdate(
     mcpName: string,
-    opts?: { force?: boolean; approved?: boolean; maxWaitIdleMs?: number },
+    opts?: {
+      force?: boolean;
+      approved?: boolean;
+      /** The version the user approved. A newer release since then needs its own decision. */
+      approvedVersion?: string;
+      /** Flagged definitions the user approved together with the update. */
+      acceptFingerprints?: string[];
+      maxWaitIdleMs?: number;
+    },
   ): Promise<UpdateOutcome> {
     const mcp = this.config.mcps[mcpName];
     if (!mcp) {
@@ -236,6 +245,10 @@ export class AutoUpdater {
     const latest = await this.resolver.resolveLatest(mcp);
     if (!latest) {
       return { mcpName, status: 'up_to_date', fromVersion: mcp.currentVersion };
+    }
+
+    if (opts?.approvedVersion && opts.approvedVersion !== latest.version) {
+      opts = { ...opts, approved: false, acceptFingerprints: undefined };
     }
 
     const currentVersion = mcp.currentVersion ?? mcp.packageSpec?.version ?? '0.0.0';
@@ -285,6 +298,10 @@ export class AutoUpdater {
         mcpName,
         `메이저 버전 업데이트 승인 필요: ${mcpName} (${currentVersion} → ${latest.version})`,
         { fromVersion: currentVersion, toVersion: latest.version, release: latest },
+        {
+          target: describeLaunch(buildUpdatedMcpConfig(mcp, latest)),
+          fingerprint: fingerprintCall('major_update', mcpName, latest.version),
+        },
       );
       this.auditLogger.log({
         event: 'approval',
@@ -319,11 +336,26 @@ export class AutoUpdater {
           await probeClient.close();
 
           if (diff.suspiciousRugPull) {
+            const flagged = findQuarantined(newTools, oldMeta.acceptedFingerprints);
             const approval = this.approvalManager.create(
               'rug_pull',
               mcpName,
               `의심스러운 도구 스키마 변경 감지(Rug-pull 보호): ${mcpName} (${currentVersion} → ${latest.version})`,
-              { fromVersion: currentVersion, toVersion: latest.version, diff, release: latest },
+              {
+                fromVersion: currentVersion,
+                toVersion: latest.version,
+                diff,
+                release: latest,
+                fingerprints: Object.values(flagged).map((q) => q.fingerprint),
+              },
+              {
+                target: [
+                  describeLaunch(candidateConfig),
+                  ...diff.reasons.map((r) => displaySafe(r, 300)),
+                  ...Object.entries(flagged).map(([n, q]) => `${displaySafe(n, 100)}: ${q.excerpt ?? ''}`),
+                ].join('\n'),
+                fingerprint: fingerprintCall('rug_pull', mcpName, latest.version, Object.values(flagged).map((q) => q.fingerprint)),
+              },
             );
             this.auditLogger.log({
               event: 'security',
@@ -361,7 +393,10 @@ export class AutoUpdater {
     }
 
     try {
-      await this.pool.hotSwap(mcpName, candidateConfig, { maxWaitIdleMs: opts?.maxWaitIdleMs ?? 5_000 });
+      await this.pool.hotSwap(mcpName, candidateConfig, {
+        maxWaitIdleMs: opts?.maxWaitIdleMs ?? 5_000,
+        acceptFingerprints: opts?.acceptFingerprints,
+      });
       this.config.mcps[mcpName] = candidateConfig;
       this.configStore.save(this.config);
       this.badVersions.delete(mcpName);

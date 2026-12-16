@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
   McpToolDefinition,
@@ -6,7 +8,11 @@ import {
   SubMcpConfig,
 } from '../config/types.js';
 import { SecretStore } from '../config/secrets.js';
+import { configuredModel } from '../config/store.js';
 import { wrapUntrustedData } from '../security/prompt-guard.js';
+import { buildShortlist, describeForRouter, Shortlist } from './shortlist.js';
+
+export const DEFAULT_ANTHROPIC_MODEL = 'claude-haiku-5-5';
 
 export interface ToolCatalogEntry {
   mcpName: string;
@@ -27,6 +33,8 @@ export interface RouterPlanInput {
   query: string;
   context?: string;
   catalog: ToolCatalogEntry[];
+  /** The part of the catalog described to an LLM; computed from the query when absent. */
+  shortlist?: Shortlist;
   memoryHints?: RouterMemoryHints;
   history: Array<{
     mcpName: string;
@@ -50,6 +58,12 @@ export type RouterDecision =
       action: 'clarify';
       question: string;
       candidates?: string[];
+      tokensUsed?: number;
+    }
+  | {
+      /** Asks for the full definition of tools that were only listed by name. */
+      action: 'expand';
+      tools: string[];
       tokensUsed?: number;
     }
   | {
@@ -79,20 +93,14 @@ function buildRoutingSystemPrompt(): string {
     'Respond ONLY with a JSON object matching one of:',
     '{"action":"call_tool","mcpName":"...","toolName":"...","arguments":{...},"reason":"..."}',
     '{"action":"clarify","question":"...","candidates":["..."]}',
+    '{"action":"expand","tools":["mcpName.toolName"]}',
     '{"action":"final","answer":"..."}',
+    'Tools in the name index are callable too. When one of them fits better, use "expand" first to get its input schema.',
   ].join('\n');
 }
 
 function buildRoutingUserPrompt(input: RouterPlanInput): string {
-  const catalogSummary = input.catalog.map((c) => ({
-    mcpName: c.mcpName,
-    alias: c.alias,
-    purpose: c.purpose,
-    toolName: c.tool.name,
-    risk: c.risk,
-    description: c.tool.description ?? '',
-    inputSchema: c.tool.inputSchema ?? {},
-  }));
+  const { tools, index } = input.shortlist ?? buildShortlist(`${input.query} ${input.context ?? ''}`, input.catalog);
   const parts = [
     `User query: ${input.query}`,
     input.context ? `Additional context: ${input.context}` : '',
@@ -100,7 +108,10 @@ function buildRoutingUserPrompt(input: RouterPlanInput): string {
     (input.memoryHints.frequentMcps.length > 0 || input.memoryHints.frequentTools.length > 0)
       ? `Frequently used MCPs & tools (memory hints): ${JSON.stringify(input.memoryHints)}`
       : '',
-    `Available tools:\n${wrapUntrustedData('tool_catalog', JSON.stringify(catalogSummary))}`,
+    `Available tools:\n${wrapUntrustedData('tool_catalog', JSON.stringify(tools.map(describeForRouter)))}`,
+    Object.keys(index).length > 0
+      ? `Name index of the other tools:\n${wrapUntrustedData('tool_index', JSON.stringify(index))}`
+      : '',
   ];
   if (input.history.length > 0) {
     parts.push(
@@ -112,6 +123,7 @@ function buildRoutingUserPrompt(input: RouterPlanInput): string {
 
 function parseDecisionJson(raw: string, tokensUsed?: number): RouterDecision {
   const trimmed = raw.trim();
+  if (!trimmed) throw new Error('The router backend returned an empty answer');
   const jsonMatch = trimmed.match(/\{[\s\S]*\}/);
   if (!jsonMatch) {
     return { action: 'final', answer: trimmed, tokensUsed };
@@ -138,6 +150,9 @@ function parseDecisionJson(raw: string, tokensUsed?: number): RouterDecision {
         tokensUsed,
       };
     }
+    if (parsed.action === 'expand' && Array.isArray(parsed.tools)) {
+      return { action: 'expand', tools: parsed.tools.map(String), tokensUsed };
+    }
     if (parsed.action === 'final' && typeof parsed.answer === 'string') {
       return { action: 'final', answer: parsed.answer, tokensUsed };
     }
@@ -156,7 +171,7 @@ export class AnthropicBackend implements RouterBackend {
   constructor(cfg: RouterBackendConfig, secretStore: SecretStore) {
     this.cfg = cfg;
     this.secretStore = secretStore;
-    this.name = `anthropic:${cfg.model ?? 'claude-3-5-haiku-latest'}`;
+    this.name = `anthropic:${configuredModel(cfg) ?? DEFAULT_ANTHROPIC_MODEL}`;
   }
 
   private getApiKey(): string {
@@ -206,7 +221,7 @@ export class AnthropicBackend implements RouterBackend {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify({
-        model: this.cfg.model ?? 'claude-3-5-haiku-latest',
+        model: configuredModel(this.cfg) ?? DEFAULT_ANTHROPIC_MODEL,
         max_tokens: 1024,
         system,
         messages: [{ role: 'user', content: user }],
@@ -246,7 +261,7 @@ export class OpenAICompatibleBackend implements RouterBackend {
           : cfg.type === 'openai-compatible'
             ? 'openai-compatible'
             : 'openai';
-    this.name = `${this.type}:${cfg.model ?? this.defaultModel()}`;
+    this.name = `${this.type}:${configuredModel(cfg) ?? this.defaultModel()}`;
   }
 
   private defaultModel(): string {
@@ -353,7 +368,7 @@ export class OpenAICompatibleBackend implements RouterBackend {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        model: this.cfg.model ?? this.defaultModel(),
+        model: configuredModel(this.cfg) ?? this.defaultModel(),
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: user },
@@ -387,7 +402,7 @@ export class OllamaBackend implements RouterBackend {
   constructor(cfg: RouterBackendConfig, secretStore: SecretStore) {
     this.cfg = cfg;
     this.secretStore = secretStore;
-    this.name = `ollama:${cfg.model ?? 'llama3.2'}`;
+    this.name = `ollama:${configuredModel(cfg) ?? 'llama3.2'}`;
   }
 
   private resolveChatUrl(): string {
@@ -447,7 +462,7 @@ export class OllamaBackend implements RouterBackend {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        model: this.cfg.model ?? 'llama3.2',
+        model: configuredModel(this.cfg) ?? 'llama3.2',
         stream: false,
         messages: [
           { role: 'system', content: system },
@@ -482,7 +497,7 @@ export class GeminiBackend implements RouterBackend {
   constructor(cfg: RouterBackendConfig, secretStore: SecretStore) {
     this.cfg = cfg;
     this.secretStore = secretStore;
-    this.name = `gemini:${cfg.model ?? 'gemini-2.5-flash-lite'}`;
+    this.name = `gemini:${configuredModel(cfg) ?? 'gemini-2.5-flash-lite'}`;
   }
 
   private getApiKey(): string {
@@ -502,7 +517,7 @@ export class GeminiBackend implements RouterBackend {
     const normalizedBase = (this.cfg.baseUrl ?? 'https://generativelanguage.googleapis.com')
       .replace(/\/+$/, '')
       .replace(/\/v1beta$/i, '');
-    const model = this.cfg.model ?? 'gemini-2.5-flash-lite';
+    const model = configuredModel(this.cfg) ?? 'gemini-2.5-flash-lite';
     return `${normalizedBase}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   }
 
@@ -586,9 +601,12 @@ export class CliBackend implements RouterBackend {
   public readonly name: string;
   public readonly type: 'cli-claude' | 'cli-codex' | 'cli-custom';
   private readonly cfg: RouterBackendConfig;
+  private readonly workDir?: string;
 
-  constructor(cfg: RouterBackendConfig) {
+  /** `workDir`: an empty directory to run in, so no project instructions or repo checks apply. */
+  constructor(cfg: RouterBackendConfig, workDir?: string) {
     this.cfg = cfg;
+    this.workDir = workDir;
     this.type =
       cfg.type === 'cli-claude' || cfg.type === 'cli-codex' ? cfg.type : 'cli-custom';
     this.name = `${this.type}:${cfg.cliCommand ?? this.defaultCommand()}`;
@@ -602,8 +620,22 @@ export class CliBackend implements RouterBackend {
 
   private defaultArgs(): string[] {
     if (this.cfg.cliArgs) return this.cfg.cliArgs;
-    if (this.type === 'cli-claude') return ['-p'];
-    if (this.type === 'cli-codex') return ['exec'];
+    const model = configuredModel(this.cfg);
+    // Both run without the user's MCP servers: they include this hub, which would call itself.
+    if (this.type === 'cli-claude') {
+      return ['-p', '--model', model ?? 'haiku', '--strict-mcp-config', '--tools', '', '--no-session-persistence'];
+    }
+    if (this.type === 'cli-codex') {
+      return [
+        'exec',
+        '--skip-git-repo-check',
+        '--sandbox',
+        'read-only',
+        '--ephemeral',
+        '--ignore-user-config',
+        ...(model ? ['--model', model] : []),
+      ];
+    }
     return [];
   }
 
@@ -614,7 +646,7 @@ export class CliBackend implements RouterBackend {
   }
 
   public async summarize(input: SummarizeInput, signal?: AbortSignal): Promise<{ text: string; tokensUsed?: number }> {
-    const prompt = `Summarize concisely for query "${input.query}":\n${input.rawText}`;
+    const prompt = `Summarize concisely for query "${input.query}":\n${wrapUntrustedData('tool_output', input.rawText)}`;
     const out = await this.invokeCli(prompt, signal);
     return { text: out.trim() };
   }
@@ -627,7 +659,8 @@ export class CliBackend implements RouterBackend {
       }
       const cmd = this.cfg.cliCommand ?? this.defaultCommand();
       const args = this.defaultArgs();
-      const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+      if (this.workDir) fs.mkdirSync(this.workDir, { recursive: true, mode: 0o700 });
+      const child = spawn(cmd, args, { cwd: this.workDir, stdio: ['pipe', 'pipe', 'pipe'] });
       let stdout = '';
       let stderr = '';
       child.stdout.setEncoding('utf8');
@@ -659,12 +692,16 @@ export class CliBackend implements RouterBackend {
       child.on('close', (code) => {
         if (signal) signal.removeEventListener('abort', onAbort);
         if (code !== 0) {
-          reject(new Error(`Local CLI router "${cmd}" exited with code ${code}: ${stderr.trim()}`));
+          // Some CLIs report failures on stdout and leave stderr empty.
+          const detail = [stderr, stdout].map((t) => t.trim().slice(-500)).filter(Boolean).join(' | ');
+          reject(new Error(`Local CLI router "${cmd}" exited with code ${code}: ${detail}`));
           return;
         }
         resolve(stdout.trim());
       });
 
+      // A CLI that exits before reading the prompt breaks the pipe; 'close' reports the reason.
+      child.stdin.on('error', () => {});
       child.stdin.write(prompt);
       child.stdin.end();
     });
@@ -903,7 +940,7 @@ export function createRouterBackend(cfg: RouterBackendConfig, secretStore: Secre
     case 'cli-claude':
     case 'cli-codex':
     case 'cli-custom':
-      return new CliBackend(cfg);
+      return new CliBackend(cfg, path.join(secretStore.homeDir, 'cache', 'router-cwd'));
     case 'heuristic':
     default:
       return new HeuristicBackend();
