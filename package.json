@@ -1,7 +1,7 @@
 {
   "name": "meta-agentic-mcp",
   "version": "0.1.0",
-  "description": "Single MCP entrypoint hub with intelligent internal routing, zero-downtime auto-updates, and unified client migration",
+  "description": "Single MCP entrypoint hub with intelligent internal routing, sub-MCP updates without session restarts, and unified client migration",
   "type": "module",
   "repository": {
     "type": "git",

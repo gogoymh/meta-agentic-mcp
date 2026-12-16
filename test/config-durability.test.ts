@@ -132,6 +132,11 @@ test('B2: a broken edit while the daemon runs is reported and changes nothing', 
   const reply = await session.call('agentic_call', { mcp: 'fx', tool: 'echo', arguments: { still: 1 } });
   assert.match(textOf(reply.result!), /still/);
   assert.equal(pidOf(home), pid);
+
+  // The next change writes a whole file again, without losing anything and not silently.
+  assert.equal((await runCommand(home, ['pin', 'fx', '2.0.0'])).code, 0);
+  assert.equal(readConfig(home).mcps.fx.pinnedVersion, '2.0.0');
+  assert.equal(fs.readdirSync(home).filter((f) => f.startsWith('config.json.broken-')).length, 1);
 });
 
 test('B2: the fallback never loosens security', (t) => {

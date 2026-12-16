@@ -308,7 +308,9 @@ export class StdioMcpClient implements SubMcpClient {
 
     if (msg.method === 'notifications/progress') {
       const update = parseProgress(msg.params);
-      const call = update && this.pending.get(Number(update.token.replace(PROGRESS_PREFIX, '')));
+      const call = update?.token.startsWith(PROGRESS_PREFIX)
+        ? this.pending.get(Number(update.token.slice(PROGRESS_PREFIX.length)))
+        : undefined;
       if (!call?.onProgress) return;
       call.timer.restart();
       call.onProgress(update!);

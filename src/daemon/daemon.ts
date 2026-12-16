@@ -556,10 +556,18 @@ export class AgenticDaemon {
   /** Every change goes to the file as it is now, so nothing that others wrote is lost. */
   private changeConfig(change: (config: AgenticConfig) => void): void {
     this.syncExternalConfig();
+    const replaced = this.configProblem;
     const saved = this.configStore.update(change, this.config);
     const write = this.configStore.getLastWrite();
-    if (write?.before === this.configSignature || this.configSignature === 'missing') change(this.config);
-    else this.applyConfig(saved); // someone wrote between our look and our change
+    if (!replaced && (write?.before === this.configSignature || this.configSignature === 'missing')) change(this.config);
+    else this.applyConfig(saved); // someone wrote between our look and our change, or the file was unreadable
+    if (replaced) {
+      this.auditLogger.log({
+        event: 'daemon',
+        status: 'ok',
+        message: `A change replaced the unreadable config.json with the last good copy. Before: ${replaced}`,
+      });
+    }
     this.configSignature = write?.after ?? this.configStore.signature();
     this.configProblem = undefined;
   }
