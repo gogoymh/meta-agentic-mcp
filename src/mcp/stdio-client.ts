@@ -7,26 +7,33 @@ import {
   ReverseRequestHandler,
   SubMcpConfig,
 } from '../config/types.js';
+import { packageVersion } from '../util/build-info.js';
 import { LineBuffer, LineTooLongError } from '../util/line-buffer.js';
 import {
+  CallTimer,
   collectPages,
+  DEFAULT_MAX_CALL_DURATION_MS,
   McpFeature,
   McpRpcError,
+  normalizeToolResult,
+  normalizeTools,
   parseFeatures,
+  parseProgress,
   RequestOptions,
   SubMcpClient,
   ToolCallOptions,
 } from './client-interface.js';
 
+/** Tokens are ours, not the client's: sessions sharing this server may use the same ones. */
+const PROGRESS_PREFIX = 'hub-';
 /** How long a cancelled or timed-out call still counts as a possible source of reverse requests. */
 const ABANDONED_CALL_MS = 60_000;
 
 interface PendingCall {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
-  timer?: NodeJS.Timeout;
-  /** Restarts the timeout, so time a person spends answering does not count. */
-  restartTimer: () => void;
+  timer: CallTimer;
+  onProgress?: RequestOptions['onProgress'];
   reverseHandler?: ReverseRequestHandler;
 }
 
@@ -41,6 +48,7 @@ export class StdioMcpClient implements SubMcpClient {
   private nextId = 1;
   private readonly buffer = new LineBuffer();
   private features: McpFeature[] = [];
+  private droppedTools = 0;
   private readonly pending: Map<number, PendingCall> = new Map();
   private readonly debugLogs: string[] = [];
   private readonly closeListeners: Array<() => void> = [];
@@ -79,6 +87,10 @@ export class StdioMcpClient implements SubMcpClient {
     return [...this.features];
   }
 
+  public getDroppedToolCount(): number {
+    return this.droppedTools;
+  }
+
   public async connect(timeoutMs = 15_000): Promise<void> {
     if (this.isConnected()) return;
     if (!this.config.command) {
@@ -113,7 +125,7 @@ export class StdioMcpClient implements SubMcpClient {
         `Sub-MCP "${this.mcpName}" exited unexpectedly (code=${code}, signal=${signal})`,
       );
       for (const [id, p] of this.pending.entries()) {
-        if (p.timer) clearTimeout(p.timer);
+        p.timer.stop();
         p.reject(err);
         this.pending.delete(id);
       }
@@ -136,7 +148,7 @@ export class StdioMcpClient implements SubMcpClient {
               roots: { listChanged: false },
               elicitation: {},
             },
-            clientInfo: { name: 'meta-agentic-mcp', version: '0.1.0' },
+            clientInfo: { name: 'meta-agentic-mcp', version: packageVersion() },
           },
           timeoutMs,
         ),
@@ -152,7 +164,9 @@ export class StdioMcpClient implements SubMcpClient {
   }
 
   public async listTools(timeoutMs = 15_000): Promise<McpToolDefinition[]> {
-    return this.listAll<McpToolDefinition>('tools/list', 'tools', { timeoutMs });
+    const { tools, dropped } = normalizeTools(await this.listAll('tools/list', 'tools', { timeoutMs }));
+    this.droppedTools = dropped;
+    return tools;
   }
 
   public async listAll<T extends object>(
@@ -172,7 +186,7 @@ export class StdioMcpClient implements SubMcpClient {
     if (!this.isConnected()) {
       await this.connect(timeoutMs);
     }
-    return this.sendRequest(method, params, timeoutMs, options?.signal);
+    return this.sendRequest(method, params, timeoutMs, options);
   }
 
   public async callTool(
@@ -184,19 +198,14 @@ export class StdioMcpClient implements SubMcpClient {
       await this.connect(options?.timeoutMs ?? 15_000);
       await options?.revalidate?.();
     }
-    const res = (await this.sendRequest(
-      'tools/call',
-      { name: toolName, arguments: args },
-      options?.timeoutMs ?? this.config.callTimeoutMs ?? 30_000,
-      options?.signal,
-      options?.reverseHandler,
-    )) as McpToolCallResult;
-    return {
-      content: Array.isArray(res?.content) ? res.content : [],
-      structuredContent: res?.structuredContent,
-      isError: res?.isError,
-      _meta: res?._meta,
-    };
+    return normalizeToolResult(
+      await this.sendRequest(
+        'tools/call',
+        { name: toolName, arguments: args },
+        options?.timeoutMs ?? this.config.callTimeoutMs ?? 30_000,
+        options,
+      ),
+    );
   }
 
   public async ping(timeoutMs = 5_000): Promise<boolean> {
@@ -214,7 +223,7 @@ export class StdioMcpClient implements SubMcpClient {
     const child = this.child;
     this.child = null;
     for (const [id, p] of this.pending.entries()) {
-      if (p.timer) clearTimeout(p.timer);
+      p.timer.stop();
       p.reject(new Error(`Sub-MCP "${this.mcpName}" closed`));
       this.pending.delete(id);
     }
@@ -297,6 +306,15 @@ export class StdioMcpClient implements SubMcpClient {
       return;
     }
 
+    if (msg.method === 'notifications/progress') {
+      const update = parseProgress(msg.params);
+      const call = update && this.pending.get(Number(update.token.replace(PROGRESS_PREFIX, '')));
+      if (!call?.onProgress) return;
+      call.timer.restart();
+      call.onProgress(update!);
+      return;
+    }
+
     // Response to our request
     if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
       const numericId = Number(msg.id);
@@ -304,7 +322,7 @@ export class StdioMcpClient implements SubMcpClient {
       const pending = this.pending.get(numericId);
       if (!pending) return;
       this.pending.delete(numericId);
-      if (pending.timer) clearTimeout(pending.timer);
+      pending.timer.stop();
       const rpcResp = msg as unknown as JsonRpcResponse;
       if (rpcResp.error) {
         pending.reject(new McpRpcError(rpcResp.error.code, rpcResp.error.message));
@@ -363,14 +381,14 @@ export class StdioMcpClient implements SubMcpClient {
             requestedSchema?: Record<string, unknown>;
           };
           const waiting = [...this.pending.values()].filter((p) => p.reverseHandler);
-          for (const p of waiting) clearTimeout(p.timer);
+          for (const p of waiting) p.timer.pause();
           const answer = await handler
             .elicit({
               message: params.message ?? 'User input requested by sub-MCP',
               requestedSchema: params.requestedSchema,
             })
             .finally(() => {
-              for (const p of waiting) p.restartTimer();
+              for (const p of waiting) p.timer.resume();
             });
           this.writeMessage({ jsonrpc: '2.0', id: req.id ?? null, result: answer });
           return;
@@ -409,9 +427,9 @@ export class StdioMcpClient implements SubMcpClient {
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
-    signal?: AbortSignal,
-    reverseHandler?: ReverseRequestHandler,
+    options: ToolCallOptions = {},
   ): Promise<unknown> {
+    const { signal, reverseHandler, onProgress } = options;
     if (!this.child?.stdin || this.child.stdin.destroyed) {
       return Promise.reject(new Error(`Sub-MCP "${this.mcpName}" stdin is not writable`));
     }
@@ -432,19 +450,19 @@ export class StdioMcpClient implements SubMcpClient {
         if (reverseHandler) this.abandoned.set(id, { handler: reverseHandler, at: Date.now() });
       };
 
-      const onTimeout = () => {
+      const onTimeout = (reason: string) => {
         abandon();
         cleanup();
         this.sendNotification('notifications/cancelled', {
           requestId: id,
-          reason: `Timeout after ${timeoutMs}ms`,
+          reason,
         });
-        reject(new Error(`Sub-MCP "${this.mcpName}" timed out after ${timeoutMs}ms on ${method}`));
+        reject(new Error(`Sub-MCP "${this.mcpName}" ${reason} on ${method}`));
       };
 
       const onAbort = () => {
         if (!this.pending.has(id)) return;
-        clearTimeout(entry.timer);
+        entry.timer.stop();
         abandon();
         this.sendNotification('notifications/cancelled', {
           requestId: id,
@@ -466,22 +484,17 @@ export class StdioMcpClient implements SubMcpClient {
           cleanup();
           reject(err);
         },
-        restartTimer: () => {
-          clearTimeout(entry.timer);
-          if (this.pending.get(id) !== entry) return;
-          entry.timer = setTimeout(onTimeout, timeoutMs);
-          entry.timer.unref();
-        },
+        timer: new CallTimer(timeoutMs, options.maxDurationMs ?? DEFAULT_MAX_CALL_DURATION_MS, onTimeout),
+        onProgress,
         reverseHandler,
       };
       this.pending.set(id, entry);
-      entry.restartTimer();
 
       this.writeMessage({
         jsonrpc: '2.0',
         id,
         method,
-        params,
+        params: onProgress ? { ...params, _meta: { progressToken: `${PROGRESS_PREFIX}${id}` } } : params,
       });
     });
   }

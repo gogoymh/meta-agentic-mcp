@@ -35,7 +35,7 @@ export const META_TOOLS: McpToolDefinition[] = [
   {
     name: 'agentic_call',
     description:
-      'Directly invoke a known sub-MCP tool or a saved feature memory shortcut (pass-through) without invoking the internal routing LLM. Fastest path when the exact MCP+tool or a saved `memory` shortcut name is known. Unsure about the arguments? Read the schema first with agentic_status(mcp, tool). Two or more calls: send them together in `calls` (one round trip, parallel by default) instead of one by one. Also reads a resource (`mcp` + `resource`) or gets a prompt (`mcp` + `prompt`).',
+      'Directly invoke a known sub-MCP tool or a saved feature memory shortcut (pass-through) without invoking the internal routing LLM. Fastest path when the exact MCP+tool or a saved `memory` shortcut name is known. Unsure about the arguments? Read the schema first with agentic_status(mcp, tool). Two or more calls: send them together in `calls` (one round trip, parallel by default) instead of one by one. Also reads a resource (`mcp` + `resource`) or gets a prompt (`mcp` + `prompt`). Long replies are cut and carry a result id: read the rest with `result` instead of repeating the call, or ask for less up front with `select`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -43,7 +43,7 @@ export const META_TOOLS: McpToolDefinition[] = [
         tool: { type: 'string', description: 'Exact tool name exposed by that sub-MCP (required unless `memory` is set).' },
         memory: {
           type: 'string',
-          description: 'Saved feature memory shortcut name to execute directly with its stored default arguments.',
+          description: 'Saved shortcut or macro to run. For a macro, `arguments` are its parameters.',
         },
         arguments: {
           type: 'object',
@@ -66,6 +66,8 @@ export const META_TOOLS: McpToolDefinition[] = [
               resource: { type: 'string' },
               prompt: { type: 'string' },
               arguments: { type: 'object' },
+              select: { type: 'array', items: { type: 'string' } },
+              maxChars: { type: 'number' },
             },
           },
         },
@@ -76,6 +78,19 @@ export const META_TOOLS: McpToolDefinition[] = [
         },
         concurrency: { type: 'number', description: 'Parallel steps at a time, 1-16 (default 8).' },
         stopOnError: { type: 'boolean', description: 'Sequential batch: skip the rest after a failure (default true).' },
+        select: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Return only these JSON paths of the reply, e.g. "items[*].id", "items[0:20]", "total". Later batch steps still see the full result.',
+        },
+        maxChars: { type: 'number', description: 'Limit for the text of this reply (default 40000, 0 = no limit).' },
+        result: {
+          type: 'string',
+          description: 'Id of a cut result. Reads a part of it without calling the tool again: with `select`, `search` or `offset`.',
+        },
+        search: { type: 'string', description: 'With `result`: words to find; returns the matching parts and their paths.' },
+        offset: { type: 'number', description: 'With `result`: character position to read from.' },
         cwd: {
           type: 'string',
           description: 'Current project working directory for project-scoped MCP resolution.',
@@ -125,6 +140,23 @@ export const META_TOOLS: McpToolDefinition[] = [
         approvalId: { type: 'string', description: 'Pending approval ID for approve/reject actions.' },
         memoryName: { type: 'string', description: 'Feature memory shortcut name for remember/forget actions.' },
         arguments: { type: 'object', description: 'Default arguments to store with a feature memory shortcut.' },
+        calls: {
+          type: 'array',
+          items: { type: 'object' },
+          description:
+            'For remember: save these agentic_call batch steps as a macro (with `mode`, `stopOnError`). Inside step arguments {"$param": "name"} stands for a parameter and {"$template": "take-{name}.wav"} for text with parameters. Run it with agentic_call(memory, arguments).',
+        },
+        fromLast: { type: 'boolean', description: 'For remember: use the batch this session ran last instead of `calls`.' },
+        replace: {
+          type: 'object',
+          description: 'For remember: turn values used in the steps into parameters, e.g. {"project": "demo"}.',
+        },
+        parameters: {
+          type: 'object',
+          description: 'For remember: {"name": {"description": "...", "default": ...}}. Without a default it is required.',
+        },
+        mode: { type: 'string', enum: ['parallel', 'sequential'] },
+        stopOnError: { type: 'boolean' },
         triggers: {
           type: 'array',
           items: { type: 'string' },

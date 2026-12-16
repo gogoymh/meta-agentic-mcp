@@ -12,6 +12,7 @@ import { SecretStore } from '../config/secrets.js';
 import { AuditLogger } from '../logging/audit.js';
 import { configuredModel } from '../config/store.js';
 import { CallGate, FeatureItem, featureItemKey, FeatureListing, SubMcpPool } from '../mcp/pool.js';
+import type { ProgressUpdate } from '../mcp/client-interface.js';
 import { MemoryStore } from '../memory/memory-store.js';
 import { sanitizeToolResultForRouter } from '../security/prompt-guard.js';
 import { displaySafe } from '../util/display.js';
@@ -51,6 +52,8 @@ interface GuardedCall {
     signal?: AbortSignal;
     reverseHandler?: ReverseRequestHandler;
     requestApproval?: RequestApproval;
+    onToolProgress?: (update: ProgressUpdate) => void;
+    viaMacro?: boolean;
   };
   readOnlyReply: (risk: RiskLevel) => McpToolCallResult;
   logNote?: string;
@@ -67,6 +70,7 @@ export interface AskOptions {
   onProgress?: (event: ProgressEvent) => void;
   reverseHandler?: ReverseRequestHandler;
   requestApproval?: RequestApproval;
+  onToolProgress?: (update: ProgressUpdate) => void;
 }
 
 export interface DirectCallOptions {
@@ -83,6 +87,9 @@ export interface DirectCallOptions {
   signal?: AbortSignal;
   reverseHandler?: ReverseRequestHandler;
   requestApproval?: RequestApproval;
+  onToolProgress?: (update: ProgressUpdate) => void;
+  /** This call is a step of a saved macro. */
+  viaMacro?: boolean;
 }
 
 export class InternalRouter {
@@ -92,6 +99,8 @@ export class InternalRouter {
   private readonly auditLogger: AuditLogger;
   private readonly memoryStore: MemoryStore;
   private customBackends?: RouterBackend[];
+  /** Replies that stay whole because the user set preserveRawOutput on the MCP. */
+  private readonly userRaw = new WeakSet<McpToolCallResult>();
   /** Backend name -> time until which it is skipped after a failure. */
   private readonly coolingUntil: Map<string, number> = new Map();
   private quarantineHint?: (mcp: SubMcpConfig, meta: CachedToolMetadata) => string;
@@ -124,6 +133,15 @@ export class InternalRouter {
 
   public getMemoryStore(): MemoryStore {
     return this.memoryStore;
+  }
+
+  public isPreservedRaw(result: McpToolCallResult): boolean {
+    return this.userRaw.has(result);
+  }
+
+  private markRaw(result: McpToolCallResult, byMcp: boolean | undefined): McpToolCallResult {
+    if (byMcp) this.userRaw.add(result);
+    return result;
   }
 
   /** Tells the agent how the user can release a quarantined tool. */
@@ -180,6 +198,8 @@ export class InternalRouter {
       cwd: opts.cwd,
       signal: opts.signal,
       reverseHandler: opts.reverseHandler,
+      onProgress: opts.onToolProgress,
+      viaMacro: opts.viaMacro,
       gate,
     });
     return { result, blocked };
@@ -267,7 +287,7 @@ export class InternalRouter {
             contents?: Array<Record<string, unknown>>;
           };
           return this.maskResult({
-            content: (res?.contents ?? []).map((resource) => ({ type: 'resource', resource })),
+            content: (res?.contents ?? []).filter(Boolean).map((resource) => ({ type: 'resource', resource })),
           });
         },
         opts,
@@ -287,8 +307,8 @@ export class InternalRouter {
         const res = (await client.request('prompts/get', { name, arguments: args }, options)) as {
           messages?: Array<{ role: string; content: McpContentBlock | McpContentBlock[] }>;
         };
-        const content = (res?.messages ?? []).flatMap((m) =>
-          [m.content].flat().map((block) =>
+        const content = (res?.messages ?? []).filter(Boolean).flatMap((m) =>
+          [m.content].flat().filter(Boolean).map((block) =>
             block?.type === 'text' ? { ...block, text: `${m.role}: ${block.text ?? ''}` } : block,
           ),
         );
@@ -315,6 +335,12 @@ export class InternalRouter {
         return {
           isError: true,
           content: [{ type: 'text', text: `Unknown feature memory shortcut "${opts.memoryName}".` }],
+        };
+      }
+      if (sc.macro) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `"${sc.name}" is a macro; call it on its own, not as a step of a batch.` }],
         };
       }
       mcpName = sc.mcpName;
@@ -443,6 +469,14 @@ export class InternalRouter {
     if (opts.signal?.aborted) {
       throw new Error('Request cancelled');
     }
+    let toolFraction = 0;
+    opts = {
+      ...opts,
+      onToolProgress: ({ progress, total, message }) => {
+        toolFraction = Math.max(toolFraction, total ? Math.min(0.99, Math.max(0, progress / total)) : 0);
+        emit(3 + toolFraction, 4, message ?? `${progress}${total ? `/${total}` : ''}`);
+      },
+    };
 
     const mcps = this.pool.getEffectiveMcps(opts.cwd);
     const primaryBackendKey = this.getPrimaryBackendKey();
@@ -805,7 +839,7 @@ export class InternalRouter {
           tokensUsed: totalTokens,
           message: `Raw output preserved via ${backendUsed}`,
         });
-        return this.maskResult({
+        const raw = this.maskResult({
           ...callResult,
           _meta: {
             ...(callResult._meta ?? {}),
@@ -814,6 +848,7 @@ export class InternalRouter {
             retries: totalRetries,
           },
         });
+        return this.markRaw(raw, chosenMcp.preserveRawOutput);
       }
 
       // Summarize large noisy text payloads while preserving structuredContent, media blocks & format instructions
@@ -925,10 +960,11 @@ export class InternalRouter {
     backendUsed: string,
   ): McpToolCallResult {
     if ((opts.returnRaw || mcpPreserveRaw) && lastRawResult) {
-      return this.maskResult({
+      const raw = this.maskResult({
         ...lastRawResult,
         _meta: { ...(lastRawResult._meta ?? {}), backendUsed, preservedRaw: true },
       });
+      return this.markRaw(raw, mcpPreserveRaw);
     }
 
     let finalText = answer;
@@ -1116,7 +1152,7 @@ export class InternalRouter {
     });
 
     if (targetMcp.preserveRawOutput || opts.returnRaw) {
-      return this.maskResult({
+      const raw = this.maskResult({
         ...callResult,
         _meta: {
           ...(callResult._meta ?? {}),
@@ -1128,6 +1164,7 @@ export class InternalRouter {
           tokensUsed: 0,
         },
       });
+      return this.markRaw(raw, targetMcp.preserveRawOutput);
     }
 
     const sanitized = sanitizeToolResultForRouter(callResult);

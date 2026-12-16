@@ -13,6 +13,7 @@ import {
 import { isSecretReference } from './secrets.js';
 import { shellQuote } from '../util/display.js';
 import { hashContent, TrustStore } from './trust.js';
+import { withFileLock } from '../util/file-lock.js';
 import { resolveDefaultIpcPath, resolveIpcPath } from '../daemon/ipc.js';
 
 export const HOME_DIR_NAME = '.meta-agentic-mcp';
@@ -82,6 +83,9 @@ export function createDefaultConfig(
       updateCheckIntervalHours: 6,
       defaultIdleTimeoutMs: 15 * 60 * 1000,
       defaultCallTimeoutMs: 30_000,
+      maxCallDurationMs: 30 * 60 * 1000,
+      drainTimeoutMs: 60_000,
+      handoff: { enabled: true, checkIntervalMs: 30_000, settleMs: 20_000, idleMs: 15 * 60 * 1000 },
       capturedPath: process.env.PATH,
       httpBridge: {
         enabled: false,
@@ -106,6 +110,7 @@ export function createDefaultConfig(
       requireApprovalForMajorUpdate: true,
       requireApprovalForDestructive: false,
       approvalChannel: 'user',
+      allowNonInteractiveApproval: false,
       approvalTtlMinutes: 60,
       maskSecretsInLogs: true,
       logRetentionDays: 14,
@@ -120,6 +125,7 @@ export function createDefaultConfig(
       maxToolStats: 500,
     },
     discovery: { registryUrl: DEFAULT_REGISTRY_URL },
+    results: { maxChars: 40_000, keepHours: 24, maxStoreMb: 64 },
     mcps: {},
   };
 }
@@ -151,28 +157,72 @@ export interface UntrustedProject {
   command: string;
 }
 
+export interface ConfigProblem {
+  error: string;
+  /** What is used instead of config.json. */
+  source: 'last-good' | 'safe-defaults';
+  lastGoodAt?: string;
+  /** Copy of the unreadable file. */
+  brokenCopy?: string;
+}
+
+/** The strict value of every setting that protects the user. */
+const STRICT_SECURITY = {
+  readOnlyMode: true,
+  requireApprovalForManage: true,
+  requireApprovalForMajorUpdate: true,
+  requireApprovalForDestructive: true,
+  approvalChannel: 'user',
+  maskSecretsInLogs: true,
+} as const satisfies Partial<SecurityConfig>;
+
+const MAX_BROKEN_COPIES = 5;
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
+/** Parses config.json. Throws when it is no JSON or a section cannot be used at all. */
+function parseConfig(raw: string): Partial<AgenticConfig> {
+  const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as Record<string, unknown>;
+  if (!isPlainObject(parsed)) throw new Error('config.json is not a JSON object');
+  for (const key of ['daemon', 'router', 'security', 'memory', 'discovery', 'results', 'mcps']) {
+    if (parsed[key] !== undefined && !isPlainObject(parsed[key])) throw new Error(`"${key}" is not an object`);
+  }
+  for (const [name, mcp] of Object.entries(parsed.mcps ?? {})) {
+    if (!isPlainObject(mcp)) throw new Error(`mcps.${name} is not an object`);
+  }
+  const fallbacks = (parsed.router as { fallbacks?: unknown } | undefined)?.fallbacks;
+  if (fallbacks !== undefined && !Array.isArray(fallbacks)) throw new Error('router.fallbacks is not a list');
+  return parsed as Partial<AgenticConfig>;
+}
+
 export class ConfigStore {
   public readonly homeDir: string;
   public readonly configPath: string;
+  public readonly lastGoodPath: string;
   public readonly trustStore: TrustStore;
   private readonly toolCachePath: string;
+  private problem: ConfigProblem | undefined;
+  private toolCacheError: string | undefined;
+  /** `signature()` right before and after our last write, taken while nobody else could write. */
+  private lastWrite: { before: string; after: string } | undefined;
 
   constructor(homeDir = getDefaultHomeDir()) {
     this.homeDir = homeDir;
     this.configPath = path.join(homeDir, 'config.json');
+    this.lastGoodPath = `${this.configPath}.last-good`;
     this.trustStore = new TrustStore(homeDir);
     this.toolCachePath = path.join(homeDir, 'cache', 'tools-cache.json');
   }
 
   public ensureDirs(): void {
-    const dirs = [
-      this.homeDir,
-      path.join(this.homeDir, 'logs'),
-      path.join(this.homeDir, 'cache'),
-      path.join(this.homeDir, 'backups'),
-    ];
-    for (const d of dirs) {
-      fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.homeDir, { recursive: true, mode: 0o700 });
+    for (const name of ['logs', 'cache', 'backups']) {
+      try {
+        fs.mkdirSync(path.join(this.homeDir, name), { recursive: true, mode: 0o700 });
+      } catch {
+        // Logs and caches are optional; whoever writes them reports the failure.
+      }
     }
   }
 
@@ -180,14 +230,108 @@ export class ConfigStore {
     return fs.existsSync(this.configPath);
   }
 
+  /**
+   * The configuration as it is on disk. An unreadable file does not stop the hub: the last good copy
+   * is used, see `getProblem()`. The unreadable file stays in place and is copied beside it.
+   */
   public load(): AgenticConfig {
     this.ensureDirs();
-    const defaults = createDefaultConfig(this.homeDir);
-    if (!fs.existsSync(this.configPath)) {
-      return defaults;
+    this.problem = undefined;
+    const raw = this.readRaw();
+    if (raw === undefined) return createDefaultConfig(this.homeDir);
+    let parsed: Partial<AgenticConfig>;
+    try {
+      parsed = parseConfig(raw);
+    } catch (err) {
+      return this.loadFallback(raw, err instanceof Error ? err.message : String(err));
     }
-    const raw = fs.readFileSync(this.configPath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<AgenticConfig>;
+    return this.withDefaults(parsed);
+  }
+
+  /** Why config.json could not be used at the last `load()`, if so. */
+  public getProblem(): ConfigProblem | undefined {
+    return this.problem;
+  }
+
+  /** What config.json holds right now, or undefined when it is missing or unreadable. No fallback. */
+  public peek(): AgenticConfig | undefined {
+    try {
+      return this.withDefaults(parseConfig(fs.readFileSync(this.configPath, 'utf8')));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Changes whenever the file on disk changes. */
+  public signature(): string {
+    try {
+      const s = fs.statSync(this.configPath);
+      return `${s.ino}:${s.size}:${s.mtimeMs}`;
+    } catch {
+      return 'missing';
+    }
+  }
+
+  /** Copies of unreadable config files, newest first. */
+  public listBrokenCopies(): string[] {
+    const prefix = `${path.basename(this.configPath)}.broken-`;
+    try {
+      return fs
+        .readdirSync(this.homeDir)
+        .filter((f) => f.startsWith(prefix))
+        .map((f) => path.join(this.homeDir, f))
+        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    } catch {
+      return [];
+    }
+  }
+
+  private readRaw(): string | undefined {
+    try {
+      return fs.readFileSync(this.configPath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw err;
+    }
+  }
+
+  private loadFallback(raw: string, error: string): AgenticConfig {
+    this.problem = { error, source: 'safe-defaults', brokenCopy: this.keepBroken(raw) };
+    let config: AgenticConfig;
+    try {
+      config = this.withDefaults(parseConfig(fs.readFileSync(this.lastGoodPath, 'utf8')));
+      this.problem.source = 'last-good';
+      this.problem.lastGoodAt = fs.statSync(this.lastGoodPath).mtime.toISOString();
+    } catch {
+      // Nothing says what the user had allowed, so allow as little as possible.
+      config = createDefaultConfig(this.homeDir);
+      Object.assign(config.security, STRICT_SECURITY);
+    }
+    // A stricter setting that can still be seen in the unreadable file wins over the older copy.
+    for (const [key, strict] of Object.entries(STRICT_SECURITY)) {
+      if (new RegExp(`"${key}"\\s*:\\s*${JSON.stringify(strict)}`).test(raw)) {
+        Object.assign(config.security, { [key]: strict });
+      }
+    }
+    config.security.allowNonInteractiveApproval = false;
+    return config;
+  }
+
+  private keepBroken(raw: string): string | undefined {
+    const copy = `${this.configPath}.broken-${hashContent(raw).slice(0, 8)}`;
+    try {
+      if (!fs.existsSync(copy)) {
+        atomicWriteFile(copy, raw, 0o600);
+        for (const old of this.listBrokenCopies().slice(MAX_BROKEN_COPIES)) fs.rmSync(old, { force: true });
+      }
+      return copy;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private withDefaults(parsed: Partial<AgenticConfig>): AgenticConfig {
+    const defaults = createDefaultConfig(this.homeDir);
     const security = { ...defaults.security, ...(parsed.security ?? {}) };
     if (isAutoWrittenDestructiveFlag(parsed)) security.requireApprovalForDestructive = false;
     return {
@@ -196,6 +340,7 @@ export class ConfigStore {
         ...defaults.daemon,
         ...(parsed.daemon ?? {}),
         socketPath: resolveIpcPath(parsed.daemon?.socketPath, this.homeDir),
+        handoff: { ...defaults.daemon.handoff, ...(parsed.daemon?.handoff ?? {}) },
         httpBridge: {
           ...defaults.daemon.httpBridge,
           ...(parsed.daemon?.httpBridge ?? {}),
@@ -214,16 +359,102 @@ export class ConfigStore {
         ...(parsed.memory ?? {}),
       },
       discovery: { ...defaults.discovery, ...(parsed.discovery ?? {}) },
-      // The config key is the canonical sub-MCP name; hand-edited configs often omit `name`.
+      results: { ...defaults.results, ...(parsed.results ?? {}) },
+      // The config key is the canonical sub-MCP name; hand-edited configs often omit the rest.
       mcps: Object.fromEntries(
-        Object.entries(parsed.mcps ?? {}).map(([name, mcp]) => [name, { ...mcp, name }]),
+        Object.entries(parsed.mcps ?? {}).map(([name, mcp]) => [
+          name,
+          {
+            ...{
+              transport: mcp.url ? ('http' as const) : ('stdio' as const),
+              enabled: true,
+              autoUpdate: false,
+              sessionMode: 'shared' as const,
+            },
+            ...mcp,
+            name,
+          },
+        ]),
       ),
     };
   }
 
+  /** Replaces the whole file. Prefer `update`, which keeps what others changed meanwhile. */
   public save(config: AgenticConfig): void {
+    this.locked(() => this.write(config));
+  }
+
+  /**
+   * Applies one change to the file as it is now, while no other process can write it.
+   * `whenMissing` is the starting point when the file does not exist.
+   */
+  public update(change: (config: AgenticConfig) => void, whenMissing?: AgenticConfig): AgenticConfig {
+    return this.locked(() => {
+      const config = whenMissing && !this.exists() ? structuredClone(whenMissing) : this.load();
+      change(config);
+      this.write(config);
+      return config;
+    });
+  }
+
+  /**
+   * Replaces an unreadable config.json with what is used instead of it. Refuses when the file is
+   * fine, so an older copy can never bring back settings that were tightened since.
+   */
+  public restore(): ConfigProblem {
+    return this.locked(() => {
+      const config = this.load();
+      const problem = this.problem;
+      if (!problem) throw new Error('config.json is readable, so there is nothing to restore.');
+      this.write(config);
+      return problem;
+    });
+  }
+
+  /** Writes the file only when there is none. */
+  public createIfMissing(config: AgenticConfig): void {
+    if (this.exists()) return;
+    this.locked(() => {
+      if (!this.exists()) this.write(config);
+    });
+  }
+
+  public getLastWrite(): { before: string; after: string } | undefined {
+    return this.lastWrite;
+  }
+
+  /** Keeps the current file as the copy to fall back to. Call it only after it was loaded without a problem. */
+  public rememberGood(): void {
+    try {
+      const raw = fs.readFileSync(this.configPath, 'utf8');
+      parseConfig(raw);
+      if (!fs.existsSync(this.lastGoodPath) || fs.readFileSync(this.lastGoodPath, 'utf8') !== raw) {
+        atomicWriteFile(this.lastGoodPath, raw, 0o600);
+      }
+    } catch {
+      // best effort: the config itself is fine
+    }
+  }
+
+  private locked<T>(fn: () => T): T {
     this.ensureDirs();
-    atomicWriteFile(this.configPath, JSON.stringify(config, null, 2) + '\n', 0o600);
+    return withFileLock(`${this.configPath}.lock`, fn);
+  }
+
+  private write(config: AgenticConfig): void {
+    const before = this.signature();
+    let unknown: Record<string, unknown> = {};
+    try {
+      // Top-level keys of a newer version survive an older one.
+      unknown = JSON.parse(this.readRaw() ?? '{}') as Record<string, unknown>;
+    } catch {
+      // unreadable: load() kept a copy
+    }
+    const content = JSON.stringify({ ...unknown, ...config }, null, 2) + '\n';
+    atomicWriteFile(this.configPath, content, 0o600);
+    this.lastWrite = { before, after: this.signature() };
+    this.problem = undefined;
+    this.rememberGood();
   }
 
   public loadToolCache(): Record<string, CachedToolMetadata> {
@@ -237,9 +468,19 @@ export class ConfigStore {
     }
   }
 
+  /** Never throws: the cache only saves time, so a full disk must not fail the call that filled it. */
   public saveToolCache(cache: Record<string, CachedToolMetadata>): void {
-    this.ensureDirs();
-    atomicWriteFile(this.toolCachePath, JSON.stringify(cache, null, 2) + '\n', 0o600);
+    try {
+      this.ensureDirs();
+      atomicWriteFile(this.toolCachePath, JSON.stringify(cache, null, 2) + '\n', 0o600);
+      this.toolCacheError = undefined;
+    } catch (err) {
+      this.toolCacheError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  public getToolCacheError(): string | undefined {
+    return this.toolCacheError;
   }
 
   /** True when the file on disk predates version 2 and carries the never-enforced auto-written flag. */
@@ -356,40 +597,30 @@ export class ConfigStore {
       schema: 'meta-agentic-mcp-export/v1',
       exportedAt: new Date().toISOString(),
       router: config.router,
-      security: config.security,
+      security: withoutCiApproval(config.security),
       memory: config.memory,
       mcps: sanitizedMcps,
     };
   }
 
   public importPortable(payload: Record<string, unknown>): AgenticConfig {
-    const current = this.load();
-    if (payload.router && typeof payload.router === 'object') {
-      current.router = {
-        ...current.router,
-        ...(payload.router as AgenticConfig['router']),
-      };
-    }
-    if (payload.security && typeof payload.security === 'object') {
-      current.security = {
-        ...current.security,
-        ...(payload.security as AgenticConfig['security']),
-      };
-    }
-    if (payload.memory && typeof payload.memory === 'object') {
-      current.memory = {
-        ...current.memory,
-        ...(payload.memory as AgenticConfig['memory']),
-      };
-    }
-    if (payload.mcps && typeof payload.mcps === 'object') {
-      for (const [name, raw] of Object.entries(payload.mcps as Record<string, Partial<SubMcpConfig>>)) {
-        current.mcps[name] = normalizeSubMcpConfig(name, raw, 'global');
+    return this.update((current) => {
+      if (isPlainObject(payload.router)) Object.assign(current.router, payload.router);
+      if (isPlainObject(payload.security)) Object.assign(current.security, withoutCiApproval(payload.security));
+      if (isPlainObject(payload.memory)) Object.assign(current.memory, payload.memory);
+      if (isPlainObject(payload.mcps)) {
+        for (const [name, raw] of Object.entries(payload.mcps as Record<string, Partial<SubMcpConfig>>)) {
+          current.mcps[name] = normalizeSubMcpConfig(name, raw, 'global');
+        }
       }
-    }
-    this.save(current);
-    return current;
+    });
   }
+}
+
+/** An exported file must not carry the permission to approve without a person. */
+function withoutCiApproval<T extends object>(security: T): Omit<T, 'allowNonInteractiveApproval'> {
+  const { allowNonInteractiveApproval: _drop, ...rest } = security as T & { allowNonInteractiveApproval?: unknown };
+  return rest as Omit<T, 'allowNonInteractiveApproval'>;
 }
 
 export function normalizeSubMcpConfig(
@@ -431,6 +662,7 @@ export function normalizeSubMcpConfig(
     sessionMode: partial.sessionMode ?? 'shared',
     idleTimeoutMs: partial.idleTimeoutMs,
     callTimeoutMs: partial.callTimeoutMs,
+    maxCallDurationMs: partial.maxCallDurationMs,
     preserveRawOutput: partial.preserveRawOutput ?? false,
     toolRiskOverrides: partial.toolRiskOverrides ? { ...partial.toolRiskOverrides } : undefined,
     source: partial.source,

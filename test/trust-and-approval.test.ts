@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { McpToolCallResult, runCli, ToolCatalogEntry } from '../src/index.js';
+import { McpToolCallResult, ToolCatalogEntry } from '../src/index.js';
 import { createTempDir } from './helpers/test-utils.js';
-import { captureCli, createFixtureMcp, Harness, POISON, SIMPLE_TOOLS, startHarness, textOf } from './helpers/fixtures.js';
+import { captureCli, createFixtureMcp, Harness, POISON, SIMPLE_TOOLS, runCliAsUser, startHarness, textOf } from './helpers/fixtures.js';
 
 const ELICITATION = { elicitation: {} };
 
@@ -82,7 +82,7 @@ test('A1: `trust` shows what it allows, an edit revokes it, and --revoke stops i
   h.daemon.secretStore.set('GLOBAL_TOKEN', 'topsecret-value-123456');
   const p = hostileProject();
   const start = () => h.daemon.pool.ensureToolsKnown('evil', { cwd: p.dir }).catch(() => {});
-  const cli = (...argv: string[]) => captureCli(runCli, [...argv, '--home', h.homeDir]);
+  const cli = (...argv: string[]) => captureCli(runCliAsUser, [...argv, '--home', h.homeDir]);
   try {
     const preview = await cli('trust', p.dir, '--dry-run');
     assert.equal(preview.code, 0);
@@ -119,7 +119,7 @@ test('A1: `trust` shows what it allows, an edit revokes it, and --revoke stops i
 test('A2: chat cannot approve; the CLI can list, approve and reject', async () => {
   const fixture = createFixtureMcp({ tools: SIMPLE_TOOLS });
   const h = await startHarness({});
-  const cli = (...argv: string[]) => captureCli(runCli, [...argv, '--home', h.homeDir]);
+  const cli = (...argv: string[]) => captureCli(runCliAsUser, [...argv, '--home', h.homeDir]);
   try {
     const pending = await h.call('agentic_manage', installArgs('x', fixture.config));
     const id = approvalIdOf(pending);
@@ -222,7 +222,7 @@ test('A2: approvalChannel "chat" restores the old flow and cannot be reached fro
     assert.equal(rpc?.error?.code, -32601);
 
     h.daemon.approvalManager.get(id)!.expiresAt = new Date(Date.now() - 1).toISOString();
-    assert.equal((await captureCli(runCli, ['approve', id, '--home', h.homeDir])).code, 1);
+    assert.equal((await captureCli(runCliAsUser, ['approve', id, '--home', h.homeDir])).code, 1);
     assert.equal(h.daemon.config.mcps.x, undefined);
   } finally {
     await h.stop();
@@ -240,7 +240,7 @@ async function destructiveHarness(client?: Parameters<typeof startHarness>[1]): 
 
 test('A3: a destructive call waits for the user, for exactly these arguments, once', async () => {
   const { h, log } = await destructiveHarness();
-  const cli = (...argv: string[]) => captureCli(runCli, [...argv, '--home', h.homeDir]);
+  const cli = (...argv: string[]) => captureCli(runCliAsUser, [...argv, '--home', h.homeDir]);
   const del = (id: string) => h.call('agentic_call', { mcp: 'm', tool: 'delete_item', arguments: { id } });
   try {
     const first = await del('1');
@@ -342,7 +342,7 @@ test('A4: a definition that turns hostile after a restart is quarantined until t
     assert.ok(h.daemon.auditLogger.query({ event: 'security' }).length > 0);
 
     assert.equal((await h.call('agentic_manage', { action: 'approve', approvalId: open[0].id })).isError, true);
-    assert.equal((await captureCli(runCli, ['approve', open[0].id, '--home', h.homeDir])).code, 0);
+    assert.equal((await captureCli(runCliAsUser, ['approve', open[0].id, '--home', h.homeDir])).code, 0);
     assert.equal((await h.call('agentic_call', { mcp: 'm', tool: 'purge_all', arguments: {} })).isError, undefined);
 
     // Accepting one text is not accepting the next one

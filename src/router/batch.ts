@@ -1,4 +1,7 @@
 import { McpContentBlock, McpToolCallResult } from '../config/types.js';
+import type { ProgressUpdate } from '../mcp/client-interface.js';
+import { getPath } from '../util/json-path.js';
+import { beginning, joinText, parseMaxChars, parseSelect, readHint, selectReply, tryParse } from './results.js';
 
 export const MAX_BATCH_STEPS = 50;
 const DEFAULT_CONCURRENCY = 8;
@@ -13,6 +16,9 @@ export interface BatchStep {
   resource?: string;
   prompt?: string;
   arguments: Record<string, unknown>;
+  /** Show only these JSON paths of the result. Later steps still see all of it. */
+  select?: string[];
+  maxChars?: number;
 }
 
 export interface BatchPlan {
@@ -30,6 +36,17 @@ interface StepReport {
   text?: string;
   structuredContent?: unknown;
   error?: string;
+  preview?: unknown;
+  truncated?: { result: string; totalChars: number };
+}
+
+/** How results are shortened for the reply. */
+export interface BatchBudget {
+  /** For all steps together; 0 = no limit. */
+  maxChars: number;
+  /** The user chose to see everything from this step's MCP. */
+  isRaw: (step: BatchStep) => boolean;
+  save: (result: McpToolCallResult) => string;
 }
 
 /** Validates the whole batch before anything runs. Throws with a message the agent can act on. */
@@ -60,6 +77,8 @@ export function parseBatch(args: Record<string, unknown>): BatchPlan {
       resource: str('resource'),
       prompt: str('prompt'),
       arguments: parseArguments(c.arguments),
+      ...(c.select === undefined ? {} : { select: parseSelect(c.select) }),
+      ...(c.maxChars === undefined ? {} : { maxChars: parseMaxChars(c.maxChars) }),
     };
     for (const ref of collectRefs(step.arguments)) {
       if (!seen.has(ref)) {
@@ -97,21 +116,41 @@ export function parseArguments(value: unknown): Record<string, unknown> {
  */
 export async function runBatch(
   plan: BatchPlan,
-  run: (step: BatchStep) => Promise<McpToolCallResult>,
-  options: { signal?: AbortSignal; onStep?: (done: number, total: number, label: string) => void } = {},
+  run: (step: BatchStep, onProgress: (update: ProgressUpdate) => void) => Promise<McpToolCallResult>,
+  options: {
+    signal?: AbortSignal;
+    /** `done` counts finished steps and fractions of running ones, and never goes back. */
+    onStep?: (done: number, total: number, label: string) => void;
+    budget?: BatchBudget;
+  } = {},
 ): Promise<McpToolCallResult> {
   const started = Date.now();
   const results = new Map<string, McpToolCallResult>();
   const reports = new Map<string, StepReport>();
   const media: McpContentBlock[] = [];
   const pending = [...plan.steps];
+  const running = new Map<string, number>();
+  let reported = 0;
   let stopped = false;
+  const tell = (label: string) => {
+    let done = reports.size;
+    for (const fraction of running.values()) done += fraction;
+    if (done <= reported) return;
+    reported = done;
+    options.onStep?.(Math.round(done * 1_000) / 1_000, plan.steps.length, label);
+  };
 
   const runStep = async (step: BatchStep): Promise<void> => {
     const t0 = Date.now();
     const report = (r: Omit<StepReport, 'id' | 'target' | 'durationMs'>) => {
+      running.delete(step.id);
       reports.set(step.id, { id: step.id, target: describeTarget(step), ...r, durationMs: Date.now() - t0 });
-      options.onStep?.(reports.size, plan.steps.length, `${describeTarget(step)} ${r.status}`);
+      tell(`${describeTarget(step)} ${r.status}`);
+    };
+    const onProgress = ({ progress, total, message }: ProgressUpdate) => {
+      const fraction = total ? Math.min(0.99, Math.max(0, progress / total)) : 0;
+      running.set(step.id, Math.max(running.get(step.id) ?? 0, fraction));
+      tell(`${describeTarget(step)}${message ? `: ${message}` : ''}`);
     };
     const failedRef = collectRefs(step.arguments).find((ref) => reports.get(ref)?.status !== 'ok');
     if (stopped || failedRef !== undefined) {
@@ -119,11 +158,13 @@ export async function runBatch(
       return;
     }
     try {
-      const result = await run({
-        ...step,
-        arguments: resolveRefs(step.arguments, results) as Record<string, unknown>,
-      });
-      results.set(step.id, result);
+      const full = await run(
+        { ...step, arguments: resolveRefs(step.arguments, results) as Record<string, unknown> },
+        onProgress,
+      );
+      results.set(step.id, full);
+      const { budget } = options;
+      const result = step.select && budget ? selectReply(full, step.select, () => budget.save(full)) : full;
       const text = joinText(result);
       for (const block of result.content) if (block.type !== 'text') media.push(block);
       const structured = result.structuredContent;
@@ -182,10 +223,15 @@ export async function runBatch(
     failed: count('error'),
     skipped: count('skipped'),
   };
+  const shown = options.budget ? fitSteps(plan.steps, steps, results, options.budget) : steps;
+  const note =
+    shown === steps
+      ? {}
+      : { note: `Steps with "truncated" show only the beginning. Read the rest: ${readHint('<truncated.result>')}.` };
   return {
     // Partial success is not an error: repeating the whole batch would repeat its side effects.
     ...(summary.ok === 0 ? { isError: true } : {}),
-    content: [{ type: 'text', text: JSON.stringify({ ...summary, steps }) }, ...media],
+    content: [{ type: 'text', text: JSON.stringify({ ...summary, ...note, steps: shown }) }, ...media],
     _meta: { batch: summary },
   };
 }
@@ -196,24 +242,54 @@ function describeTarget(step: BatchStep): string {
   return `${step.mcp ?? '?'}.${what ?? '?'}`;
 }
 
-function joinText(result: McpToolCallResult): string {
-  return result.content
-    .filter((b) => b.type === 'text')
-    .map((b) => b.text ?? '')
-    .join('\n');
+/** Room for the summary, the note and the separators around the steps. */
+const BATCH_FRAME_CHARS = 500;
+const MIN_STEP_CHARS = 250;
+
+/**
+ * Shares the budget between the steps: short ones stay whole, and what they leave over goes to the
+ * long ones. Returns `reports` itself when nothing has to be cut.
+ */
+function fitSteps(
+  plan: BatchStep[],
+  reports: StepReport[],
+  results: Map<string, McpToolCallResult>,
+  budget: BatchBudget,
+): StepReport[] {
+  const sizes = reports.map((r) => JSON.stringify(r).length + 1);
+  const allowed = reports.map((_, i) => plan[i].maxChars || Infinity);
+  if (budget.maxChars > 0) {
+    const counted = reports.map((_, i) => i).filter((i) => plan[i].maxChars !== 0 && !budget.isRaw(plan[i]));
+    let room = budget.maxChars - BATCH_FRAME_CHARS;
+    if (counted.reduce((n, i) => n + Math.min(sizes[i], allowed[i]), 0) > room) {
+      counted
+        .sort((a, b) => Math.min(sizes[a], allowed[a]) - Math.min(sizes[b], allowed[b]))
+        .forEach((i, done) => {
+          const share = Math.max(MIN_STEP_CHARS, Math.floor(room / (counted.length - done)));
+          allowed[i] = Math.min(allowed[i], share);
+          room -= Math.min(sizes[i], allowed[i]);
+        });
+    }
+  }
+  if (sizes.every((size, i) => size <= allowed[i])) return reports;
+  return reports.map((report, i) => {
+    const full = results.get(report.id);
+    if (sizes[i] <= allowed[i] || !full) return report;
+    const { text: _text, structuredContent: _structured, ...rest } = report;
+    const cut = { ...rest, truncated: { result: budget.save(full), totalChars: sizes[i] } };
+    const target = allowed[i] - JSON.stringify(cut).length - 15;
+    // Text grows when it is escaped, so shrink until the step fits.
+    for (let room = target; room > 20; room = Math.floor(room * 0.75)) {
+      const withPreview = { ...cut, preview: beginning(full, room) };
+      if (JSON.stringify(withPreview).length <= allowed[i]) return withPreview;
+    }
+    return cut;
+  });
 }
 
 function sameJson(text: string, value: unknown): boolean {
   const parsed = tryParse(text);
   return parsed !== undefined && JSON.stringify(parsed) === JSON.stringify(value);
-}
-
-function tryParse(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
-  }
 }
 
 /** A reference is an object with `$from` and at most `path`: {"$from": "a", "path": "items[0].id"}. */
@@ -245,13 +321,4 @@ function resolveRefs(value: unknown, results: Map<string, McpToolCallResult>): u
     if (found !== undefined) return found;
   }
   throw new Error(`Step "${ref.from}" has no value at "${ref.path}".`);
-}
-
-function getPath(root: unknown, path: string): unknown {
-  let cur: unknown = root;
-  for (const key of path.replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean)) {
-    if (!cur || typeof cur !== 'object' || !Object.hasOwn(cur, key)) return undefined;
-    cur = (cur as Record<string, unknown>)[key];
-  }
-  return cur;
 }

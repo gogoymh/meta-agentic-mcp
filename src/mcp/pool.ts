@@ -22,7 +22,7 @@ import {
 } from '../security/risk-labeler.js';
 import { displaySafe } from '../util/display.js';
 import { closestNames } from '../util/similar.js';
-import { McpFeature, McpRpcError, RequestOptions, SubMcpClient } from './client-interface.js';
+import { McpFeature, McpRpcError, ProgressUpdate, RequestOptions, SubMcpClient } from './client-interface.js';
 import { StdioMcpClient } from './stdio-client.js';
 import { HttpMcpClient } from './http-client.js';
 
@@ -150,13 +150,30 @@ export class SubMcpPool {
 
   public updateConfig(config: AgenticConfig): void {
     this.config = config;
-    void this.closeUntrustedInstances();
+    this.background(this.closeUntrustedInstances(), 'closing sub-MCPs after a config change');
   }
 
-  /** Stops project sub-MCPs whose file was revoked or edited after they started. */
+  /** For work nobody waits for: a failure is logged instead of ending the process. */
+  private background(work: Promise<unknown>, what: string): void {
+    work.catch((err: unknown) =>
+      this.auditLogger.log({
+        event: 'daemon',
+        status: 'error',
+        message: `Failed ${what}: ${err instanceof Error ? err.message : String(err)}`,
+      }),
+    );
+  }
+
+  /** Stops sub-MCPs that left the config, and project ones whose file was revoked or edited. */
   public async closeUntrustedInstances(): Promise<void> {
     for (const [key, inst] of this.instances.entries()) {
-      if (inst.config.scope !== 'project') continue;
+      if (inst.config.scope !== 'project') {
+        if (this.config.mcps[inst.mcpName]?.enabled || inst.inFlight > 0) continue;
+        inst.state = 'closed';
+        this.instances.delete(key);
+        await inst.client.close();
+        continue;
+      }
       const project = this.configStore.loadProjectConfig(inst.config.projectRoot);
       if (project?.trusted && project.mcps[inst.mcpName]) continue;
       inst.state = 'closed';
@@ -185,7 +202,7 @@ export class SubMcpPool {
   public startIdleReaper(intervalMs = 5_000): void {
     if (this.idleTimer) return;
     this.idleTimer = setInterval(() => {
-      void this.reapIdleInstances();
+      this.background(this.reapIdleInstances(), 'stopping idle sub-MCPs');
     }, intervalMs);
     this.idleTimer.unref();
   }
@@ -249,6 +266,16 @@ export class SubMcpPool {
     const key = this.getInstanceKey(mcp, sessionId, cwd);
     const inst = this.instances.get(key);
     return Boolean(inst && inst.client.isConnected());
+  }
+
+  /** True when stopping every sub-MCP now would interrupt nobody. */
+  public isQuiet(idleMs: number, now = Date.now()): boolean {
+    if (this.pendingConnects.size > 0) return false;
+    return [...this.instances.values()].every(
+      (inst) =>
+        inst.state === 'closed' ||
+        (inst.inFlight === 0 && inst.config.sessionMode !== 'per-session' && now - inst.lastUsedAt >= idleMs),
+    );
   }
 
   public getInFlightCount(mcpName: string): number {
@@ -315,8 +342,8 @@ export class SubMcpPool {
     const key = this.getInstanceKey(mcp, opts?.sessionId, opts?.cwd);
     const existing = this.instances.get(key);
     const usable = existing && existing.client.isConnected() && existing.state === 'running';
-    if (usable && mcp.scope === 'project' && existing.inFlight === 0 && !sameLaunch(existing.config, mcp)) {
-      // The project file changed and was trusted again: do not keep serving the old command.
+    if (usable && existing.inFlight === 0 && !sameLaunch(existing.config, mcp)) {
+      // The definition changed on disk since it started: do not keep serving the old command.
       existing.state = 'closed';
       this.instances.delete(key);
       await existing.client.close();
@@ -410,7 +437,7 @@ export class SubMcpPool {
     client: SubMcpClient,
   ): Promise<CachedToolMetadata> {
     const tools = await this.fetchTools(client, mcp.callTimeoutMs ?? 15_000);
-    return this.storeMetadata(mcp, tools, client.getFeatures());
+    return this.storeMetadata(mcp, tools, client);
   }
 
   /**
@@ -420,7 +447,7 @@ export class SubMcpPool {
   private async storeMetadata(
     mcp: SubMcpConfig,
     tools: McpToolDefinition[],
-    features: string[],
+    client: SubMcpClient,
     options?: { accept?: string[] },
   ): Promise<CachedToolMetadata> {
     const cacheKey = toolCacheKey(mcp);
@@ -447,7 +474,8 @@ export class SubMcpPool {
       riskLabels,
       scope: mcp.scope ?? 'global',
       projectRoot: mcp.projectRoot,
-      features,
+      features: client.getFeatures(),
+      ...(client.getDroppedToolCount() > 0 ? { droppedTools: client.getDroppedToolCount() } : {}),
       quarantined,
       acceptedFingerprints,
       lastChange: diff?.changed
@@ -463,6 +491,14 @@ export class SubMcpPool {
     this.toolCache[cacheKey] = metadata;
     this.configStore.saveToolCache(this.toolCache);
 
+    if (metadata.droppedTools) {
+      this.auditLogger.log({
+        event: 'healthcheck',
+        mcpName: mcp.name,
+        status: 'error',
+        message: `Ignored ${metadata.droppedTools} malformed tool definition(s)`,
+      });
+    }
     if (diff?.changed) {
       this.auditLogger.log({
         event: 'security',
@@ -526,6 +562,9 @@ export class SubMcpPool {
       signal?: AbortSignal;
       timeoutMs?: number;
       reverseHandler?: ReverseRequestHandler;
+      onProgress?: (update: ProgressUpdate) => void;
+      /** Set for steps of a saved macro, which need no suggestion to save them. */
+      viaMacro?: boolean;
       gate?: CallGate;
     },
   ): Promise<McpToolCallResult> {
@@ -559,9 +598,13 @@ export class SubMcpPool {
         },
         signal: opts?.signal,
         timeoutMs: opts?.timeoutMs ?? inst.config.callTimeoutMs ?? this.config.daemon.defaultCallTimeoutMs,
+        maxDurationMs: inst.config.maxCallDurationMs ?? this.config.daemon.maxCallDurationMs,
+        // Asked for even when the client wants none: a tool that reports progress is not stuck.
+        onProgress: opts?.onProgress ?? (() => {}),
         reverseHandler: opts?.reverseHandler,
       });
       inst.lastUsedAt = Date.now();
+      const droppedBlocks = result._meta?.droppedContentBlocks;
       const riskLevel = this.toolCache[inst.cacheKey]?.riskLabels[toolName];
       this.auditLogger.log({
         event: 'tool_call',
@@ -572,6 +615,8 @@ export class SubMcpPool {
         riskLevel,
         status: result.isError ? 'error' : 'ok',
         durationMs: Date.now() - start,
+        ...(droppedBlocks ? { message: `Dropped ${droppedBlocks} malformed content block(s)` } : {}),
+        ...(opts?.viaMacro ? { details: { macro: true } } : {}),
       });
       return result;
     } catch (err) {
@@ -656,12 +701,14 @@ export class SubMcpPool {
   ): Promise<FeatureListing> {
     const cached = inst.featureLists.get(feature);
     if (cached && Date.now() - cached.at < FEATURE_LIST_TTL_MS) return cached.listing;
-    const items = await inst.client.listAll<FeatureItem>(`${feature}/list`, feature, options);
+    const listed = await inst.client.listAll<FeatureItem>(`${feature}/list`, feature, options);
+    const items = listed.filter((item) => item && typeof item === 'object');
     if (feature === 'resources') {
       // Optional method: many servers only have fixed resources.
       items.push(
         ...(await inst.client
           .listAll<FeatureItem>('resources/templates/list', 'resourceTemplates', options)
+          .then((found) => found.filter((item) => item && typeof item === 'object'))
           .catch(() => [])),
       );
     }
@@ -728,7 +775,7 @@ export class SubMcpPool {
     try {
       await stagedClient.connect(newConfig.callTimeoutMs ?? 15_000);
       const tools = await this.fetchTools(stagedClient, newConfig.callTimeoutMs ?? 15_000);
-      const metadata = await this.storeMetadata(newConfig, tools, stagedClient.getFeatures(), {
+      const metadata = await this.storeMetadata(newConfig, tools, stagedClient, {
         accept: options?.acceptFingerprints,
       });
 

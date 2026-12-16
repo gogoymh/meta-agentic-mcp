@@ -136,6 +136,11 @@ export class AutoUpdater {
   private readonly auditLogger: AuditLogger;
   private readonly approvalManager: ApprovalManager;
   private resolver: VersionResolver;
+  /** Applies a change to config.json and to the running configuration. */
+  private commit = (change: (config: AgenticConfig) => void): void => {
+    this.configStore.update(change, this.config);
+    change(this.config);
+  };
   private timer: NodeJS.Timeout | null = null;
   private readonly badVersions: Map<string, { version: string; failedAt: number; reason: string }> = new Map();
   private readonly badVersionCooldownMs = 24 * 60 * 60 * 1000;
@@ -160,6 +165,10 @@ export class AutoUpdater {
     this.resolver = resolver;
   }
 
+  public setCommit(commit: (change: (config: AgenticConfig) => void) => void): void {
+    this.commit = commit;
+  }
+
   public updateConfig(config: AgenticConfig): void {
     this.config = config;
   }
@@ -172,7 +181,13 @@ export class AutoUpdater {
     if (this.timer) return;
     const intervalMs = Math.max(1, this.config.daemon.updateCheckIntervalHours) * 60 * 60 * 1000;
     this.timer = setInterval(() => {
-      void this.checkAll();
+      this.checkAll().catch((err: unknown) =>
+        this.auditLogger.log({
+          event: 'update',
+          status: 'error',
+          message: `Update check failed: ${err instanceof Error ? err.message : String(err)}`,
+        }),
+      );
     }, intervalMs);
     this.timer.unref();
   }
@@ -397,8 +412,11 @@ export class AutoUpdater {
         maxWaitIdleMs: opts?.maxWaitIdleMs ?? 5_000,
         acceptFingerprints: opts?.acceptFingerprints,
       });
-      this.config.mcps[mcpName] = candidateConfig;
-      this.configStore.save(this.config);
+      // Applied to the entry as it is now: it may have been edited or removed while we waited.
+      this.commit((config) => {
+        const current = config.mcps[mcpName];
+        if (current) config.mcps[mcpName] = buildUpdatedMcpConfig(current, latest);
+      });
       this.badVersions.delete(mcpName);
       this.auditLogger.log({
         event: 'update',

@@ -5,8 +5,16 @@ import http from 'node:http';
 import path from 'node:path';
 import { JsonRpcNotification, JsonRpcRequest, JsonRpcResponse } from '../../src/config/types.js';
 
+const tempDirs: string[] = [];
+process.on('exit', () => {
+  for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+/** Removed when the test file ends. */
 export function createTempDir(prefix = 'meta-agentic-mcp-test-'): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
 }
 
 export function getMockStdioScriptPath(): string {

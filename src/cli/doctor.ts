@@ -2,8 +2,10 @@ import fs from 'node:fs';
 import { ConfigStore } from '../config/store.js';
 import { SecretStore } from '../config/secrets.js';
 import { OAuthClient } from '../mcp/oauth.js';
-import { isProcessAlive } from '../daemon/daemon.js';
+import { isProcessAlive } from '../util/file-lock.js';
 import { isWindowsNamedPipe } from '../daemon/ipc.js';
+import type { HubHealth } from '../daemon/ipc-client.js';
+import { describeBuild, installedBuild } from '../util/build-info.js';
 import { displaySafe } from '../util/display.js';
 
 export type HealthLight = 'green' | 'yellow' | 'red';
@@ -20,8 +22,11 @@ export interface DoctorReport {
   checks: DoctorCheck[];
 }
 
-/** `cwd`: also reports an untrusted project file found from there. */
-export function runDoctor(homeDir?: string, cwd?: string): DoctorReport {
+/**
+ * `cwd`: also reports an untrusted project file found from there.
+ * `live`: what the daemon answered, null when it did not answer, undefined when nobody asked it.
+ */
+export function runDoctor(homeDir?: string, cwd?: string, live?: HubHealth | null): DoctorReport {
   const store = new ConfigStore(homeDir);
   const config = store.load();
   const secrets = new SecretStore({ homeDir: store.homeDir, useKeychain: false });
@@ -44,6 +49,30 @@ export function runDoctor(homeDir?: string, cwd?: string): DoctorReport {
     });
   }
 
+  const problem = store.getProblem();
+  if (problem) {
+    checks.push({
+      component: 'config',
+      status: 'red',
+      message:
+        `${store.configPath} cannot be read: ${problem.error}. ` +
+        (problem.source === 'last-good'
+          ? `The last good copy (${problem.lastGoodAt}) is used instead.`
+          : 'There is no good copy, so the strictest defaults without any sub-MCP are used.') +
+        (problem.brokenCopy ? ` The unreadable file is kept as ${problem.brokenCopy}.` : ''),
+      fixCommand: 'Correct config.json by hand, or run: meta-agentic-mcp config restore',
+    });
+  }
+  const logProblem = unwritable(config.daemon.logDir);
+  if (logProblem) {
+    checks.push({
+      component: 'audit-log',
+      status: 'yellow',
+      message: `The audit log cannot be written, calls still work: ${logProblem}`,
+      fixCommand: `Make ${config.daemon.logDir} a directory you can write to`,
+    });
+  }
+
   // 2. Proxy environment visibility
   if (process.env.HTTP_PROXY || process.env.HTTPS_PROXY) {
     checks.push({
@@ -55,8 +84,9 @@ export function runDoctor(homeDir?: string, cwd?: string): DoctorReport {
 
   // 3. Daemon & IPC permissions (0600 on POSIX, Named Pipe on Windows)
   const pidExists = fs.existsSync(config.daemon.pidPath);
-  const pid = pidExists ? Number(fs.readFileSync(config.daemon.pidPath, 'utf8').trim()) : 0;
-  const daemonAlive = pid > 0 && isProcessAlive(pid);
+  const pid = live?.pid ?? (pidExists ? Number(fs.readFileSync(config.daemon.pidPath, 'utf8').trim()) : 0);
+  // The pid file alone proves little: after a reboot the number may belong to any program.
+  const daemonAlive = live !== null && pid > 0 && isProcessAlive(pid);
   const isPipe = isWindowsNamedPipe(config.daemon.socketPath);
   const sockExists = isPipe ? daemonAlive : fs.existsSync(config.daemon.socketPath);
 
@@ -91,6 +121,23 @@ export function runDoctor(homeDir?: string, cwd?: string): DoctorReport {
       message: 'Shared daemon is not currently running (will auto-start on client connect)',
       fixCommand: 'meta-agentic-mcp daemon start',
     });
+  }
+
+  const installed = installedBuild();
+  if (live && installed) {
+    const differs = live.build !== installed.build;
+    const runningName = `${live.version ?? 'unknown version'} (${live.build ?? 'older than build tracking'})`;
+    checks.push({
+      component: 'build',
+      status: differs ? 'yellow' : 'green',
+      message: differs
+        ? `The daemon runs ${runningName}, installed is ${describeBuild(installed)}`
+        : `Running the installed build ${describeBuild(installed)}`,
+      ...(differs ? { fixCommand: 'meta-agentic-mcp self-update' } : {}),
+    });
+  }
+  for (const warning of live?.warnings ?? []) {
+    checks.push({ component: 'daemon', status: 'yellow', message: displaySafe(warning, 600) });
   }
 
   // 4. Internal Router Backend check
@@ -279,6 +326,17 @@ export function runDoctor(homeDir?: string, cwd?: string): DoctorReport {
       : 'green';
 
   return { overall, checks };
+}
+
+/** Why nothing can be written into the directory, or undefined when it can. */
+function unwritable(dir: string): string | undefined {
+  try {
+    if (!fs.statSync(dir).isDirectory()) return `${dir} is not a directory`;
+    fs.accessSync(dir, fs.constants.W_OK);
+    return undefined;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : (err as Error).message;
+  }
 }
 
 /** `localhost:11434` parses as a URL with the scheme "localhost:", so the scheme is checked too. */

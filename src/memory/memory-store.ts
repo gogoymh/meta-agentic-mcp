@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   FeatureShortcutMemory,
+  MacroDefinition,
   McpUsageMemory,
   MemoryConfig,
   MemoryStoreData,
@@ -9,6 +10,7 @@ import {
   ToolUsageMemory,
 } from '../config/types.js';
 import { atomicWriteFile } from '../config/store.js';
+import { withFileLock } from '../util/file-lock.js';
 import { SecretStore } from '../config/secrets.js';
 
 export interface FastPathMatch {
@@ -27,6 +29,7 @@ export interface SaveShortcutInput {
   toolName: string;
   arguments?: Record<string, unknown>;
   triggers?: string[];
+  macro?: MacroDefinition;
   description?: string;
   cwd?: string;
 }
@@ -51,6 +54,34 @@ const DEFAULT_MEMORY_CONFIG: MemoryConfig = {
   maxLearnedRoutes: 200,
   maxToolStats: 500,
 };
+
+/** Usage statistics are written at most this often. */
+const FLUSH_INTERVAL_MS = 1_000;
+const MAX_STORED_ARGS_CHARS = 2_000;
+const MAX_STORED_STRING_CHARS = 200;
+/** Larger arguments are content, not a habit worth replaying. */
+const MAX_ROUTE_ARGS_CHARS = 4_000;
+
+/** A short version of the arguments for the statistics; never used to make a call. */
+function capArguments(args: Record<string, unknown>): Record<string, unknown> {
+  const size = (v: unknown) => JSON.stringify(v)?.length ?? 0;
+  if (size(args) <= MAX_STORED_ARGS_CHARS) return args;
+  const out: Record<string, unknown> = {};
+  let used = 2;
+  for (const [key, value] of Object.entries(args)) {
+    const kept =
+      typeof value === 'string' && value.length > MAX_STORED_STRING_CHARS
+        ? `${value.slice(0, MAX_STORED_STRING_CHARS)}… (${value.length} chars)`
+        : size(value) > MAX_STORED_STRING_CHARS * 2
+          ? `(${size(value)} chars)`
+          : value;
+    const cost = key.length + size(kept) + 4;
+    if (used + cost > MAX_STORED_ARGS_CHARS) break;
+    used += cost;
+    out[key] = kept;
+  }
+  return out;
+}
 
 function createEmptyData(): MemoryStoreData {
   return {
@@ -92,6 +123,8 @@ export class MemoryStore {
   private readonly secretStore: SecretStore;
   private config: MemoryConfig;
   private data: MemoryStoreData;
+  private flushTimer: NodeJS.Timeout | null = null;
+  private writeError: string | undefined;
 
   constructor(opts: {
     cacheDir: string;
@@ -108,8 +141,73 @@ export class MemoryStore {
     this.config = { ...DEFAULT_MEMORY_CONFIG, ...(config ?? {}) };
   }
 
+  /** Takes over what another process saved. Statistics of the last second may be lost. */
   public reload(): void {
+    this.cancelFlush();
     this.data = this.loadFromDisk();
+  }
+
+  /** Writes pending statistics now. */
+  public flush(): void {
+    if (!this.flushTimer) return;
+    this.cancelFlush();
+    this.write(() => {});
+  }
+
+  public getWriteError(): string | undefined {
+    return this.writeError;
+  }
+
+  private cancelFlush(): void {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = null;
+  }
+
+  /** For statistics: a burst of calls becomes one write in the background. */
+  private saveSoon(): void {
+    this.flushTimer ??= setTimeout(() => this.flush(), FLUSH_INTERVAL_MS).unref();
+  }
+
+  /** Applies a change the user asked for and writes it at once. */
+  private saveNow(change: () => void): void {
+    this.cancelFlush();
+    this.write(change, true);
+  }
+
+  /**
+   * Shortcuts and pins on disk may be newer than ours (the CLI writes the same file), statistics
+   * are ours. Both are brought together under a lock.
+   */
+  private write(change: () => void, rethrow = false): void {
+    let changed = false;
+    try {
+      withFileLock(`${this.filePath}.lock`, () => {
+        const saved = this.readSaved();
+        if (saved) this.adoptSaved(saved);
+        change();
+        changed = true;
+        atomicWriteFile(this.filePath, JSON.stringify(this.data, null, 2) + '\n', 0o600);
+      });
+      this.writeError = undefined;
+    } catch (err) {
+      this.writeError = err instanceof Error ? err.message : String(err);
+      if (!changed) change();
+      if (rethrow) throw new Error(`Could not write ${this.filePath}: ${this.writeError}`);
+    }
+  }
+
+  private adoptSaved(saved: MemoryStoreData): void {
+    this.data.shortcuts = Object.fromEntries(
+      Object.entries(saved.shortcuts).map(([name, theirs]) => {
+        const ours = this.data.shortcuts[name];
+        return [name, ours && ours.hits > theirs.hits ? { ...theirs, hits: ours.hits, lastUsedAt: ours.lastUsedAt } : theirs];
+      }),
+    );
+    for (const [name, theirs] of Object.entries(saved.mcps)) {
+      const ours = this.data.mcps[name];
+      if (ours) ours.pinned = theirs.pinned;
+      else if (theirs.pinned) this.data.mcps[name] = theirs;
+    }
   }
 
   public getConfig(): MemoryConfig {
@@ -137,20 +235,11 @@ export class MemoryStore {
   }
 
   public pinMcp(mcpName: string, pinned: boolean): McpUsageMemory {
-    const now = new Date().toISOString();
-    const existing = this.data.mcps[mcpName];
-    const updated: McpUsageMemory = existing
-      ? { ...existing, pinned }
-      : {
-          mcpName,
-          count: 0,
-          pinned,
-          lastUsedAt: now,
-          avgDurationMs: 0,
-        };
-    this.data.mcps[mcpName] = updated;
-    this.saveToDisk();
-    return updated;
+    this.saveNow(() => {
+      const unused = { mcpName, count: 0, lastUsedAt: new Date().toISOString(), avgDurationMs: 0 };
+      this.data.mcps[mcpName] = { ...(this.data.mcps[mcpName] ?? unused), pinned };
+    });
+    return this.data.mcps[mcpName];
   }
 
   public recordToolUsage(
@@ -183,7 +272,7 @@ export class MemoryStore {
 
     // Update tool frequency stats
     const toolKey = `${mcpName}.${toolName}`;
-    const maskedArgs = opts?.args ? this.maskObject(opts.args) : undefined;
+    const maskedArgs = opts?.args ? capArguments(this.maskObject(opts.args)) : undefined;
     const prevTool = this.data.tools[toolKey];
     if (prevTool) {
       const nextCount = prevTool.count + 1;
@@ -206,7 +295,7 @@ export class MemoryStore {
     }
 
     this.pruneToolsIfNeeded();
-    this.saveToDisk();
+    this.saveSoon();
   }
 
   public recordLearnedRoute(
@@ -216,6 +305,8 @@ export class MemoryStore {
     opts?: { args?: Record<string, unknown>; backendKey?: string; cwd?: string },
   ): RouteMemoryEntry | null {
     if (!this.config.enabled) return null;
+    // A shortened argument would be replayed as if it were the real one.
+    if (opts?.args && JSON.stringify(opts.args).length > MAX_ROUTE_ARGS_CHARS) return null;
     const maskedQuery = this.secretStore.maskText(query);
     const key = normalizeQueryKey(maskedQuery);
     if (!key) return null;
@@ -243,7 +334,7 @@ export class MemoryStore {
 
     this.data.routes[key] = entry;
     this.pruneRoutesIfNeeded();
-    this.saveToDisk();
+    this.saveSoon();
     return entry;
   }
 
@@ -264,7 +355,7 @@ export class MemoryStore {
         route.lastUsedAt = now;
       }
     }
-    this.saveToDisk();
+    this.saveSoon();
   }
 
   public matchFastPath(
@@ -279,6 +370,7 @@ export class MemoryStore {
     // 1. Check explicitly saved feature shortcuts first (always eligible for fast-path)
     let bestShortcut: { sc: FeatureShortcutMemory; score: number } | null = null;
     for (const sc of Object.values(this.data.shortcuts)) {
+      if (sc.macro) continue; // needs its parameters, so only agentic_call runs it
       if (sc.cwd && opts?.cwd && sc.cwd !== opts.cwd) continue;
       const scName = normalizeQueryKey(sc.name);
       if (normalized === scName || normalized.startsWith(`${scName} `)) {
@@ -370,7 +462,7 @@ export class MemoryStore {
   public invalidateRoute(routeKey: string): void {
     if (this.data.routes[routeKey]) {
       delete this.data.routes[routeKey];
-      this.saveToDisk();
+      this.saveSoon();
     }
   }
 
@@ -383,7 +475,7 @@ export class MemoryStore {
       }
     }
     if (changed) {
-      this.saveToDisk();
+      this.saveSoon();
     }
   }
 
@@ -393,30 +485,27 @@ export class MemoryStore {
       throw new Error('Shortcut name is required');
     }
     const now = new Date().toISOString();
-    const existing = this.data.shortcuts[name];
-    const maskedArgs = this.maskObject(input.arguments ?? {});
     const maskedTriggers = (input.triggers ?? [])
       .map((t) => this.secretStore.maskText(t.trim()))
       .filter(Boolean);
-    const maskedDesc = input.description ? this.secretStore.maskText(input.description) : undefined;
-
-    const entry: FeatureShortcutMemory = {
-      name,
-      mcpName: input.mcpName,
-      toolName: input.toolName,
-      arguments: maskedArgs,
-      triggers: maskedTriggers,
-      description: maskedDesc,
-      cwd: input.cwd,
-      hits: existing?.hits ?? 0,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-      lastUsedAt: existing?.lastUsedAt,
-    };
-
-    this.data.shortcuts[name] = entry;
-    this.saveToDisk();
-    return entry;
+    this.saveNow(() => {
+      const existing = this.data.shortcuts[name];
+      this.data.shortcuts[name] = {
+        name,
+        mcpName: input.mcpName,
+        toolName: input.toolName,
+        arguments: this.maskObject(input.arguments ?? {}),
+        triggers: maskedTriggers,
+        ...(input.macro ? { macro: input.macro } : {}),
+        description: input.description ? this.secretStore.maskText(input.description) : undefined,
+        cwd: input.cwd,
+        hits: existing?.hits ?? 0,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        lastUsedAt: existing?.lastUsedAt,
+      };
+    });
+    return this.data.shortcuts[name];
   }
 
   public getShortcut(name: string): FeatureShortcutMemory | undefined {
@@ -425,10 +514,12 @@ export class MemoryStore {
 
   public removeShortcut(name: string): boolean {
     const key = name.trim();
-    if (!this.data.shortcuts[key]) return false;
-    delete this.data.shortcuts[key];
-    this.saveToDisk();
-    return true;
+    let removed = false;
+    this.saveNow(() => {
+      removed = Object.hasOwn(this.data.shortcuts, key);
+      delete this.data.shortcuts[key];
+    });
+    return removed;
   }
 
   public listShortcuts(): FeatureShortcutMemory[] {
@@ -481,17 +572,12 @@ export class MemoryStore {
   }
 
   public clear(opts?: { includeShortcuts?: boolean; routesOnly?: boolean }): void {
-    if (opts?.routesOnly) {
-      this.data.routes = {};
-      this.saveToDisk();
-      return;
-    }
-    const shortcuts = opts?.includeShortcuts ? {} : this.data.shortcuts;
-    this.data = {
-      ...createEmptyData(),
-      shortcuts,
-    };
-    this.saveToDisk();
+    this.saveNow(() => {
+      if (opts?.routesOnly) this.data.routes = {};
+      else {
+        this.data = { ...createEmptyData(), shortcuts: opts?.includeShortcuts ? {} : this.data.shortcuts };
+      }
+    });
   }
 
   private maskObject(obj: Record<string, unknown>): Record<string, unknown> {
@@ -524,12 +610,20 @@ export class MemoryStore {
   }
 
   private loadFromDisk(): MemoryStoreData {
-    if (!fs.existsSync(this.filePath)) {
-      return createEmptyData();
-    }
+    const saved = this.readSaved();
+    if (saved) return saved;
     try {
-      const raw = fs.readFileSync(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<MemoryStoreData>;
+      // Unreadable: the next write would replace the only copy of the user's shortcuts.
+      fs.copyFileSync(this.filePath, `${this.filePath}.broken`);
+    } catch {
+      // there is no file yet
+    }
+    return createEmptyData();
+  }
+
+  private readSaved(): MemoryStoreData | undefined {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<MemoryStoreData>;
       return {
         version: parsed.version ?? 1,
         fastPathHits: typeof parsed.fastPathHits === 'number' ? parsed.fastPathHits : 0,
@@ -545,11 +639,7 @@ export class MemoryStore {
         shortcuts: parsed.shortcuts ?? {},
       };
     } catch {
-      return createEmptyData();
+      return undefined;
     }
-  }
-
-  private saveToDisk(): void {
-    atomicWriteFile(this.filePath, JSON.stringify(this.data, null, 2) + '\n', 0o600);
   }
 }
