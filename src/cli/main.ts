@@ -18,7 +18,9 @@ import { checkBuild, checkInstalledBuild, DaemonRunner, waitForDaemon } from '..
 import { canProbeIpcPath } from '../daemon/ipc.js';
 import { ClientMigrator } from '../migration/migrator.js';
 import { collectSecretRefs, describeLaunch, displaySafe, shellQuote } from '../util/display.js';
-import { describeBuild, readBuildInfo } from '../util/build-info.js';
+import { describeBuild, packageVersion, readBuildInfo, runningBuild } from '../util/build-info.js';
+import { checkInstalledSource } from '../updater/install-source.js';
+import { rollbackInstall, updateFromSource } from '../updater/self-update.js';
 import { isProcessAlive } from '../util/file-lock.js';
 import { formatDoctorReport, runDoctor } from './doctor.js';
 import { HubAddress, runCallCommand, runToolsCommand } from './tools.js';
@@ -33,7 +35,63 @@ export interface RunCliOptions {
   confirm?: (question: string) => Promise<boolean>;
 }
 
+export const USAGE = `Usage: meta-agentic-mcp [command] [options]
+
+With no command it serves MCP over stdio (what AI clients run).
+
+Setup
+  init [--dry-run]                 Move the MCPs of your AI clients into the hub
+  add <name> --command <cmd> [--args "a,b"] | --url <url> [--auth oauth]
+  remove <name>                    Remove a sub-MCP
+  pin <name> <version>             Keep a sub-MCP at one version
+  auth <mcp> [--oauth | --key <NAME> --value <VALUE>]
+  trust [<path>] [--revoke | --list]
+
+Use
+  status                           What the hub serves now
+  tools [<mcp>] [--json]           List tools
+  call <mcp> <tool> [--args-json '{...}'] [--select <path>]
+  approvals | approve <id> | reject <id>
+  memory list|save|forget|pin|unpin|clear
+  logs [--mcp <name>] [--limit <n>]
+
+Maintenance
+  doctor [--json]                  Health check with fix commands
+  daemon start|stop|status|check
+  self-update                      Restart the daemon on the installed build
+  self-update --from <repo-dir> [--branch <name>]
+                                   Build, test and install a local checkout, then restart
+  self-update --rollback           Reinstall the build saved by the last self-update
+  config restore                   Bring back the last good config.json
+  config set <router.primary.model | router.fallbacks.<n>.model> <model|default>
+  export [<file>] | import <file>  Portable config without secrets
+  uninstall [--restore]
+
+Options
+  --home <dir>                     Hub folder (default ~/.meta-agentic-mcp)
+  --cwd <dir>                      Project folder for project MCPs and trust
+  -h, --help                       Show this help
+  -v, --version                    Show the version`;
+
+/** `--help`, `-h`, `help`, `--version`, `-v` and `version` answer without touching the hub. */
+export function infoRequest(argv: string[]): 'help' | 'version' | undefined {
+  const flags = parseFlags([...argv]);
+  const first = flags.positional[0];
+  if (flags.help || first === 'help') return 'help';
+  if (flags.version || first === 'version') return 'version';
+  return undefined;
+}
+
 export async function runCli(argv: string[], options?: RunCliOptions): Promise<number> {
+  const info = infoRequest(argv);
+  if (info === 'help') {
+    console.log(USAGE);
+    return 0;
+  }
+  if (info === 'version') {
+    console.log(`meta-agentic-mcp ${packageVersion()} (build ${runningBuild().build})`);
+    return 0;
+  }
   const args = [...argv];
   const flags = parseFlags(args);
   const homeDir = flags.home ?? getDefaultHomeDir();
@@ -476,8 +534,11 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
       );
 
     case 'config': {
+      if (flags.positional[1] === 'set') return setConfigValue(configStore, flags.positional[2], flags.positional[3], notifyDaemonReload);
       if (flags.positional[1] !== 'restore') {
-        console.error('Usage: meta-agentic-mcp config restore');
+        console.error(
+          'Usage: meta-agentic-mcp config restore\n       meta-agentic-mcp config set <router.primary.model | router.fallbacks.<n>.model> <model|default>',
+        );
         return 1;
       }
       const problem = configStore.restore();
@@ -493,7 +554,9 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
 
     case 'doctor': {
       const live = (await getDaemonHealth(configStore.load().daemon.socketPath)) ?? null;
-      const report = runDoctor(homeDir, flags.cwd ?? process.cwd(), live);
+      const report = runDoctor(homeDir, flags.cwd ?? process.cwd(), live, {
+        installSource: await checkInstalledSource(homeDir, { extraPath: configStore.load().daemon.capturedPath }),
+      });
       if (flags.json) {
         console.log(JSON.stringify(report, null, 2));
       } else {
@@ -633,29 +696,29 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
     }
 
     case 'self-update': {
-      const { daemon } = configStore.load();
-      // The running daemon is worth more than a build that does not work.
-      const check = await checkInstalledBuild(CLI_ENTRY_PATH, homeDir);
-      if (!check.ok) {
-        console.error(`The installed build does not start, so the daemon was left alone: ${check.error}`);
-        return 1;
+      if (flags.from || flags.rollback) {
+        const say = (line: string) => console.log(`→ ${line}`);
+        const outcome = flags.rollback
+          ? await rollbackInstall(homeDir, say)
+          : await updateFromSource({ homeDir, from: flags.from!, branch: flags.branch, say });
+        if (!outcome.ok) {
+          console.error(
+            `Self-update stopped at step "${outcome.step}". The installed hub was not changed.` +
+              (outcome.output ? `\n${outcome.output}` : ''),
+          );
+          return 1;
+        }
+        console.log(
+          flags.rollback
+            ? `Reinstalled the saved build ${outcome.rollback}.`
+            : `Installed ${outcome.source.branch} at ${outcome.source.commit.slice(0, 7)} from ${outcome.source.repo}.`,
+        );
+        if (!(await getDaemonHealth(configStore.load().daemon.socketPath))) {
+          console.log('No daemon was running; the next session starts the new build.');
+          return 0;
+        }
       }
-      const oldPid = (await getDaemonHealth(daemon.socketPath))?.pid ?? 0;
-      if ((await stopDaemon(daemon)) === 'still-running') {
-        console.error('The daemon is still finishing running calls. Try again when they are done.');
-        return 1;
-      }
-      spawnDaemon(CLI_ENTRY_PATH, homeDir);
-      const started = await waitForDaemon(daemon.socketPath, oldPid);
-      if (!started) {
-        console.error('The new daemon does not answer. Diagnose with: meta-agentic-mcp doctor');
-        return 1;
-      }
-      const build = readBuildInfo();
-      console.log(
-        `Self-updated daemon restarted (pid=${started.pid}${build ? `, build ${describeBuild(build)}` : ''}). Running calls were finished first; open sessions reconnect by themselves.`,
-      );
-      return 0;
+      return restartDaemon(configStore.load().daemon, homeDir);
     }
 
     case 'uninstall': {
@@ -674,9 +737,62 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
     }
 
     default:
-      console.error(`Unknown command: ${cmd}`);
+      console.error(`Unknown command: ${cmd}\n\n${USAGE}`);
       return 1;
   }
+}
+
+/** The restart of `self-update`: proves the installed build, lets running calls finish, starts it. */
+async function restartDaemon(daemon: DaemonConfig, homeDir: string): Promise<number> {
+  // The running daemon is worth more than a build that does not work.
+  const check = await checkInstalledBuild(CLI_ENTRY_PATH, homeDir);
+  if (!check.ok) {
+    console.error(`The installed build does not start, so the daemon was left alone: ${check.error}`);
+    return 1;
+  }
+  const oldPid = (await getDaemonHealth(daemon.socketPath))?.pid ?? 0;
+  if ((await stopDaemon(daemon)) === 'still-running') {
+    console.error('The daemon is still finishing running calls. Try again when they are done.');
+    return 1;
+  }
+  spawnDaemon(CLI_ENTRY_PATH, homeDir);
+  const started = await waitForDaemon(daemon.socketPath, oldPid);
+  if (!started) {
+    console.error('The new daemon does not answer. Diagnose with: meta-agentic-mcp doctor');
+    return 1;
+  }
+  const build = readBuildInfo();
+  console.log(
+    `Self-updated daemon restarted (pid=${started.pid}${build ? `, build ${describeBuild(build)}` : ''}). Running calls were finished first; open sessions reconnect by themselves.`,
+  );
+  return 0;
+}
+
+/** `config set`: only the router models, the one setting a message tells the user to change. */
+async function setConfigValue(
+  store: ConfigStore,
+  key: string | undefined,
+  value: string | undefined,
+  notify: () => Promise<void>,
+): Promise<number> {
+  const match = key?.match(/^router\.(?:primary|fallbacks\.(\d+))\.model$/);
+  if (!match || !value) {
+    console.error('Usage: meta-agentic-mcp config set <router.primary.model | router.fallbacks.<n>.model> <model|default>');
+    return 1;
+  }
+  const index = match[1] === undefined ? undefined : Number(match[1]);
+  if (index !== undefined && !store.load().router.fallbacks[index]) {
+    console.error(`There is no router fallback ${index}.`);
+    return 1;
+  }
+  store.update((config) => {
+    const backend = index === undefined ? config.router.primary : config.router.fallbacks[index];
+    if (value === 'default') delete backend.model;
+    else backend.model = value;
+  });
+  await notify();
+  console.log(value === 'default' ? `${key} now uses the backend's own default.` : `Set ${key} to ${value}.`);
+  return 0;
 }
 
 /** Lets the daemon finish its running calls and waits until it has gone. */
@@ -760,6 +876,11 @@ interface ParsedFlags {
   memory?: string;
   select: string[];
   maxChars?: string;
+  from?: string;
+  branch?: string;
+  rollback: boolean;
+  help: boolean;
+  version: boolean;
 }
 
 function parseFlags(argv: string[]): ParsedFlags {
@@ -775,10 +896,15 @@ function parseFlags(argv: string[]): ParsedFlags {
     oauth: false,
     noOpen: false,
     select: [],
+    rollback: false,
+    help: false,
+    version: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--dry-run') out.dryRun = true;
+    if (a === '--help' || a === '-h') out.help = true;
+    else if (a === '--version' || a === '-v') out.version = true;
+    else if (a === '--dry-run') out.dryRun = true;
     else if (a === '--yes' || a === '-y') out.yes = true;
     else if (a === '--revoke') out.revoke = true;
     else if (a === '--list') out.list = true;
@@ -813,7 +939,10 @@ function parseFlags(argv: string[]): ParsedFlags {
     else if (a === '--select') out.select.push(argv[++i]);
     else if (a === '--max-chars') out.maxChars = argv[++i];
     else if (a === '--timeout') out.timeout = argv[++i];
-    else if (!a.startsWith('--')) out.positional.push(a);
+    else if (a === '--from') out.from = argv[++i];
+    else if (a === '--branch') out.branch = argv[++i];
+    else if (a === '--rollback') out.rollback = true;
+    else if (!a.startsWith('-') || a === '-') out.positional.push(a);
   }
   return out;
 }
@@ -832,7 +961,8 @@ if (isDirectExecution()) {
     (code) => {
       process.exitCode = code;
       // These keep sockets and stdin open; everything else ends by itself once its output is written.
-      if (['serve', 'daemon', undefined].includes(parseFlags(process.argv.slice(2)).positional[0])) process.exit();
+      const argv = process.argv.slice(2);
+      if (!infoRequest(argv) && ['serve', 'daemon', undefined].includes(parseFlags(argv).positional[0])) process.exit();
     },
     (err) => {
       console.error(err instanceof Error ? err.message : String(err));

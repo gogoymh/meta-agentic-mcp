@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { McpToolCallResult } from '../src/index.js';
+import { readKept } from '../src/router/results.js';
 import { createFixtureMcp, SIMPLE_TOOLS, startHarness, textOf, tool } from './helpers/fixtures.js';
 
 const BUDGET = 40_000;
@@ -182,4 +183,37 @@ test('C1: kept results are private, masked, bounded and only for the same sessio
   } finally {
     await h.stop();
   }
+});
+
+// Counterexamples of issue #18: a match inside a string leaf was answered with the container's first 500 chars.
+test('C1: searching a truncated JSON array of strings finds the matching entry instead of returning only the array prefix', () => {
+  const files = Array.from({ length: 5000 }, (_, i) => `src/module-${String(i).padStart(4, '0')}/index.ts`);
+  files[2000] = 'src/module-2000/needle_target_file.ts';
+  const kept: McpToolCallResult = { content: [{ type: 'text', text: JSON.stringify({ files }) }] };
+  const out = textOf(readKept('r_test', kept, { search: 'needle_target_file' }, BUDGET));
+  assert.match(out, /^1 match\(es\)\./);
+  assert.ok(out.includes('files[2000]: src/module-2000/needle_target_file.ts'), `expected the matching entry and its path, got:\n${out.slice(0, 600)}`);
+  assert.ok(out.length < 1_000, 'only the match, not the list');
+});
+
+test('C1: searching a truncated JSON object with a large string field returns a snippet containing the match', () => {
+  const log = 'ok line\n'.repeat(3000) + 'FAIL unique_needle_failure_99 at step 7\n' + 'ok line\n'.repeat(3000) + 'later: unique_needle_failure_99 again\n';
+  const kept: McpToolCallResult = { content: [{ type: 'text', text: JSON.stringify({ status: 'failed', log }) }] };
+  const out = textOf(readKept('r_test', kept, { search: 'unique_needle_failure_99' }, BUDGET));
+  assert.match(out, /^2 match\(es\)\./, 'each place it occurs');
+  const [first, second] = out.split('\n').slice(1).join('\n').split(/\n(?=log @)/);
+  assert.match(first, /^log @24005: …[a-z ]*\n(ok line\n)+FAIL unique_needle_failure_99 at step 7\n(ok line\n)+/);
+  assert.match(second, /^log @\d+: …[\s\S]*later: unique_needle_failure_99 again/);
+  // The position is where the match starts in the field.
+  assert.equal(log.indexOf('unique_needle_failure_99'), 24005);
+});
+
+test('C1: search words spread over a record still find the record, and plain text gives offsets', () => {
+  const items = Array.from({ length: 300 }, (_, i) => ({ id: i, owner: i === 123 ? 'alice' : 'bob', title: `task ${i}` }));
+  const kept: McpToolCallResult = { content: [{ type: 'text', text: JSON.stringify({ items }) }] };
+  assert.match(textOf(readKept('r_test', kept, { search: 'alice task' }, BUDGET)), /items\[123\]: \{"id":123,"owner":"alice","title":"task 123"\}/);
+
+  const text = 'x'.repeat(5000) + ' the needle sits here ' + 'y'.repeat(5000);
+  const plain = textOf(readKept('r_test', { content: [{ type: 'text', text }] }, { search: 'needle' }, BUDGET));
+  assert.match(plain, /^1 match\(es\)\.\noffset 4755: …x+ the needle sits here y+…$/);
 });

@@ -28,6 +28,10 @@ import {
 const PROGRESS_PREFIX = 'hub-';
 /** How long a cancelled or timed-out call still counts as a possible source of reverse requests. */
 const ABANDONED_CALL_MS = 60_000;
+/** How much of a sub-MCP's stderr an error about its exit carries. */
+const STDERR_TAIL_CHARS = 500;
+/** How long an exit waits for the last stderr output before it is reported. */
+const STDERR_DRAIN_MS = 200;
 
 interface PendingCall {
   resolve: (value: unknown) => void;
@@ -51,6 +55,8 @@ export class StdioMcpClient implements SubMcpClient {
   private droppedTools = 0;
   private readonly pending: Map<number, PendingCall> = new Map();
   private readonly debugLogs: string[] = [];
+  /** The end of what the running process wrote to stderr: often the only reason given for an exit. */
+  private stderrTail = '';
   private readonly closeListeners: Array<() => void> = [];
   private readonly toolsChangedListeners: Array<() => void> = [];
   /** Calls we gave up on that the server may still be running. */
@@ -109,8 +115,11 @@ export class StdioMcpClient implements SubMcpClient {
     this.child.stderr?.setEncoding('utf8');
 
     this.child.stdout?.on('data', (chunk: string) => this.handleStdoutChunk(chunk));
+    this.stderrTail = '';
+    const child = this.child;
     this.child.stderr?.on('data', (chunk: string) => {
       this.pushDebug(`[stderr] ${chunk.trim()}`);
+      if (this.child === child) this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_TAIL_CHARS * 2);
     });
 
     const spawnError = new Promise<never>((_resolve, reject) => {
@@ -121,21 +130,42 @@ export class StdioMcpClient implements SubMcpClient {
 
     this.child.on('exit', (code, signal) => {
       this.connected = false;
-      const err = new Error(
-        `Sub-MCP "${this.mcpName}" exited unexpectedly (code=${code}, signal=${signal})`,
-      );
-      for (const [id, p] of this.pending.entries()) {
-        p.timer.stop();
-        p.reject(err);
-        this.pending.delete(id);
-      }
-      for (const listener of this.closeListeners) {
-        try {
-          listener();
-        } catch {
-          // ignore
+      // stderr may still hold the reason; it is read up to its end, or briefly.
+      const report = () => {
+        const tail = this.stderrTail.trim().slice(-STDERR_TAIL_CHARS);
+        const err = new Error(
+          `Sub-MCP "${this.mcpName}" exited unexpectedly (code=${code}, signal=${signal})` +
+            (tail ? `. Its last error output: ${tail}` : ''),
+        );
+        for (const [id, p] of this.pending.entries()) {
+          p.timer.stop();
+          p.reject(err);
+          this.pending.delete(id);
         }
+        for (const listener of this.closeListeners) {
+          try {
+            listener();
+          } catch {
+            // ignore
+          }
+        }
+      };
+      const stderr = child.stderr;
+      if (!stderr || stderr.readableEnded || stderr.destroyed) {
+        report();
+        return;
       }
+      const timer = setTimeout(done, STDERR_DRAIN_MS);
+      timer.unref();
+      let reported = false;
+      function done() {
+        if (reported) return;
+        reported = true;
+        clearTimeout(timer);
+        report();
+      }
+      stderr.once('end', done);
+      stderr.once('close', done);
     });
 
     try {

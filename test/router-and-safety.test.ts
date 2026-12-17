@@ -287,7 +287,7 @@ test('OpenRouter backend uses OPENROUTER_API_KEY, default endpoint/model, X-Titl
     // 1. Default OpenRouter configuration
     const backend = createRouterBackend({ type: 'openrouter' }, secretStore);
     assert.equal(backend.type, 'openrouter');
-    assert.equal(backend.name, 'openrouter:anthropic/claude-3.5-haiku');
+    assert.equal(backend.name, 'openrouter:anthropic/claude-haiku-4.5');
 
     const decision = await backend.planStep({
       query: 'hello',
@@ -303,7 +303,7 @@ test('OpenRouter backend uses OPENROUTER_API_KEY, default endpoint/model, X-Titl
     assert.equal(capturedRequests[0].url, 'https://openrouter.ai/api/v1/chat/completions');
     assert.equal(capturedRequests[0].headers.authorization, 'Bearer sk-or-test-key-12345');
     assert.equal(capturedRequests[0].headers['X-Title'], 'meta-agentic-mcp');
-    assert.equal(capturedRequests[0].body.model, 'anthropic/claude-3.5-haiku');
+    assert.equal(capturedRequests[0].body.model, 'anthropic/claude-haiku-4.5');
 
     // 2. baseUrl with trailing /v1 or /v1/ must not duplicate /v1/v1/chat/completions
     const withV1 = createRouterBackend(

@@ -371,11 +371,33 @@ function searchKept(result: McpToolCallResult, search: string, limit: number): s
     return words.every((w) => lower.includes(w));
   };
   const matches: string[] = [];
+  /** Windows of a long text around each place where the first word occurs and all words are near. */
+  const snippets = (text: string, label: (at: number) => string) => {
+    const lower = text.toLowerCase();
+    let from = 0;
+    let found = false;
+    while (matches.length < MAX_MATCHES) {
+      const hit = lower.indexOf(words[0], from);
+      if (hit === -1) break;
+      const start = Math.max(0, hit - MATCH_CHARS / 2);
+      const end = Math.min(text.length, hit + MATCH_CHARS / 2);
+      if (hasAll(text.slice(start, end))) {
+        matches.push(`${label(hit)}: ${start > 0 ? '…' : ''}${text.slice(start, end)}${end < text.length ? '…' : ''}`);
+        found = true;
+        from = end;
+      } else from = hit + words[0].length;
+    }
+    return found;
+  };
   const json = jsonOf(result);
   if (json) {
-    // The smallest object or value that holds every word, with its path for `select`.
+    // The smallest value that holds every word, with its path for `select`; inside a long string, the
+    // places where they occur.
     const visit = (value: unknown, at: string): boolean => {
-      if (matches.length >= MAX_MATCHES || !hasAll(`${at} ${asText(value) ?? ''}`)) return false;
+      const text = asText(value) ?? '';
+      if (matches.length >= MAX_MATCHES || !hasAll(`${at} ${text}`)) return false;
+      // Short values are shown whole; a long one is opened down to its strings and numbers.
+      const long = text.length > MATCH_CHARS;
       let deeper = false;
       if (value && typeof value === 'object') {
         for (const [key, child] of Object.entries(value)) {
@@ -384,30 +406,19 @@ function searchKept(result: McpToolCallResult, search: string, limit: number): s
             : /^[^.[\]]+$/.test(key)
               ? `${at ? `${at}.` : ''}${key}`
               : `${at}[${JSON.stringify(key)}]`;
-          if (child && typeof child === 'object' && visit(child, childPath)) deeper = true;
+          if ((long || (child && typeof child === 'object')) && visit(child, childPath)) deeper = true;
         }
       }
-      if (!deeper && matches.length < MAX_MATCHES) {
-        const text = asText(value) ?? '';
-        matches.push(`${at || '$'}: ${text.length > MATCH_CHARS ? `${text.slice(0, MATCH_CHARS)}…` : text}`);
+      if (deeper || matches.length >= MAX_MATCHES) return true;
+      const where = at || '$';
+      if (text.length <= MATCH_CHARS || !(typeof value === 'string' && snippets(value, (i) => `${where} @${i}`))) {
+        matches.push(`${where}: ${text.length > MATCH_CHARS ? `${text.slice(0, MATCH_CHARS)}…` : text}`);
       }
       return true;
     };
     visit(json, '');
   } else {
-    const text = fullText(result);
-    const lower = text.toLowerCase();
-    let from = 0;
-    while (matches.length < MAX_MATCHES) {
-      const hit = lower.indexOf(words[0], from);
-      if (hit === -1) break;
-      const start = Math.max(0, hit - MATCH_CHARS / 2);
-      const part = text.slice(start, hit + MATCH_CHARS / 2);
-      if (hasAll(part)) {
-        matches.push(`offset ${start}: …${part}…`);
-        from = hit + MATCH_CHARS / 2;
-      } else from = hit + words[0].length;
-    }
+    snippets(fullText(result), (i) => `offset ${Math.max(0, i - MATCH_CHARS / 2)}`);
   }
   if (matches.length === 0) return `No match for "${search.slice(0, 100)}".`;
   const shown: string[] = [];

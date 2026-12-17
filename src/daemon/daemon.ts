@@ -41,6 +41,7 @@ import {
   resolveIpcPath,
 } from './ipc.js';
 import { InstanceLock } from './instance-lock.js';
+import { checkInstalledSource, installedSourceSignature } from '../updater/install-source.js';
 import { clearStartClaim } from './launcher.js';
 
 /** Long enough for a person to notice, read and decide. */
@@ -59,6 +60,8 @@ const MAX_WAIT_FOR_QUIET_MS = 2_000;
 const FLUSH_TIMEOUT_MS = 2_000;
 const SUGGESTION_CACHE_MS = 60_000;
 const SUGGESTION_LOG_BYTES = 512 * 1024;
+/** How often the update source of the installed build is compared with it. */
+const INSTALL_SOURCE_CHECK_MS = 10 * 60 * 1000;
 const OUTCOME_UNKNOWN =
   'The meta-agentic-mcp daemon stopped before this request finished. The outcome is unknown: it may or may not have taken effect. Check the current state before you repeat it.';
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
@@ -110,6 +113,8 @@ export interface DaemonOptions {
   maxHttpBodyBytes?: number;
   elicitationTimeoutMs?: number;
   housekeepingMs?: number;
+  /** How often installed-source.json is compared with its repository. */
+  installSourceCheckMs?: number;
 }
 
 export class AgenticDaemon {
@@ -154,6 +159,13 @@ export class AgenticDaemon {
   private skipDrain = false;
   private stopListeners: Array<(reason: string) => void> = [];
   private suggestion: { at: number; text?: string } = { at: 0 };
+  private readonly installSourceCheckMs: number;
+  /** Whether the installed build is behind its update source, checked off the call path. */
+  private installSource: { at: number; signature: string; checking: boolean; warning?: string; error?: string } = {
+    at: 0,
+    signature: '',
+    checking: false,
+  };
 
   constructor(options: DaemonOptions = {}) {
     this.platform = options.platform ?? process.platform;
@@ -161,6 +173,7 @@ export class AgenticDaemon {
     this.maxHttpBodyBytes = options.maxHttpBodyBytes ?? DEFAULT_MAX_HTTP_BODY_BYTES;
     this.elicitationTimeoutMs = options.elicitationTimeoutMs ?? ELICITATION_TIMEOUT_MS;
     this.housekeepingMs = options.housekeepingMs ?? HOUSEKEEPING_MS;
+    this.installSourceCheckMs = options.installSourceCheckMs ?? INSTALL_SOURCE_CHECK_MS;
     this.configStore = new ConfigStore(options.homeDir);
     this.configStore.ensureDirs();
     this.configSignature = options.config ? '' : this.configStore.signature();
@@ -270,6 +283,7 @@ export class AgenticDaemon {
     this.results.prune();
     this.pool.startIdleReaper(2_000);
     this.updater.start();
+    this.watchInstallSource();
     this.housekeeping = setInterval(
       () => this.background(this.checkOwnership(), 'checking the daemon files'),
       this.housekeepingMs,
@@ -375,6 +389,42 @@ export class AgenticDaemon {
       this.auditLogger.log({ event: 'daemon', status: 'ok', message: 'The socket file was gone; published it again' });
     }
     this.syncExternalConfig();
+    this.watchInstallSource();
+  }
+
+  /**
+   * Starts a comparison of the installed build with its update source when installed-source.json
+   * changed or the last one is old. Runs in the background; tool calls never wait for git.
+   */
+  private watchInstallSource(): void {
+    const state = this.installSource;
+    if (state.checking) return;
+    const signature = installedSourceSignature(this.configStore.homeDir);
+    if (signature === state.signature && Date.now() - state.at < this.installSourceCheckMs) return;
+    state.checking = true;
+    state.signature = signature;
+    this.background(
+      checkInstalledSource(this.configStore.homeDir, { extraPath: this.config.daemon.capturedPath })
+        .then((result) => {
+          if (result.warning !== state.warning) {
+            this.auditLogger.log({
+              event: 'daemon',
+              status: result.warning ? 'error' : 'ok',
+              message: result.warning ?? 'The installed build matches its update source again',
+            });
+          }
+          if (result.error && result.error !== state.error) {
+            this.auditLogger.log({ event: 'daemon', status: 'error', message: result.error });
+          }
+          state.warning = result.warning;
+          state.error = result.error;
+        })
+        .finally(() => {
+          state.at = Date.now();
+          state.checking = false;
+        }),
+      'comparing the installed build with its update source',
+    );
   }
 
   private async closeServers(): Promise<void> {
@@ -583,6 +633,8 @@ export class AgenticDaemon {
       memory && `Usage memory cannot be saved: ${memory}`,
       toolCache && `The tool cache cannot be saved: ${toolCache}`,
       this.handoffProblem,
+      this.installSource.warning,
+      ...this.router.getModelWarnings(),
     ].flatMap((w) => (w ? [displaySafe(this.secretStore.maskText(w), 600)] : []));
   }
 

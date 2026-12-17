@@ -13,6 +13,77 @@ import { wrapUntrustedData } from '../security/prompt-guard.js';
 import { buildShortlist, describeForRouter, Shortlist } from './shortlist.js';
 
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-haiku-5-5';
+/** A model OpenRouter serves today. */
+export const DEFAULT_OPENROUTER_MODEL = 'anthropic/claude-haiku-4.5';
+
+/** A backend refused the configured model: it was retired, renamed or never existed. */
+export class ModelUnavailableError extends Error {
+  constructor(
+    message: string,
+    public readonly model: string,
+  ) {
+    super(message);
+    this.name = 'ModelUnavailableError';
+  }
+}
+
+const MODEL_UNAVAILABLE =
+  /may not exist|model_not_found|not_found_error|does not exist|retired|deprecated|decommissioned|unknown model|invalid model|no such model|model .{0,80}not (?:found|available|supported)/i;
+
+/**
+ * True when a failure says that `model` cannot be used. The text must name the model or speak of a
+ * model, so a missing file or folder is not mistaken for one.
+ */
+export function isModelUnavailable(text: string, model: string, httpStatus?: number): boolean {
+  const mentionsModel = text.includes(model) || /\bmodel\b/i.test(text);
+  if (!mentionsModel) return false;
+  if (MODEL_UNAVAILABLE.test(text)) return true;
+  return httpStatus === 404 && text.includes(model);
+}
+
+/** The model a backend uses when none is configured: what self-heal falls back to. */
+export function builtInModel(cfg: RouterBackendConfig): string | undefined {
+  switch (cfg.type) {
+    case 'anthropic':
+      return DEFAULT_ANTHROPIC_MODEL;
+    case 'openai':
+      return 'gpt-4o-mini';
+    case 'xai':
+      return 'grok-3-mini';
+    case 'openrouter':
+      return DEFAULT_OPENROUTER_MODEL;
+    case 'openai-compatible':
+      return 'local-model';
+    case 'ollama':
+      return 'llama3.2';
+    case 'gemini':
+      return 'gemini-2.5-flash-lite';
+    case 'cli-claude':
+      return 'haiku';
+    case 'cli-codex':
+      return 'the codex default';
+    default:
+      return undefined;
+  }
+}
+
+/** Reads an error body for the reason, without letting a huge one fill memory. */
+async function failureText(res: Response): Promise<string> {
+  try {
+    return (await res.text()).slice(0, 2_000);
+  } catch {
+    return '';
+  }
+}
+
+/** The error for a failed HTTP reply: ModelUnavailableError when the configured model was refused. */
+async function httpFailure(label: string, res: Response, model: string | undefined): Promise<Error> {
+  const body = await failureText(res);
+  if (model && isModelUnavailable(body, model, res.status)) {
+    return new ModelUnavailableError(`${label} API error (HTTP ${res.status}): model ${model} is unavailable`, model);
+  }
+  return new Error(`${label} API error (HTTP ${res.status})`);
+}
 
 export interface ToolCatalogEntry {
   mcpName: string;
@@ -229,7 +300,7 @@ export class AnthropicBackend implements RouterBackend {
       signal,
     });
     if (!res.ok) {
-      throw new Error(`Anthropic API error (HTTP ${res.status})`);
+      throw await httpFailure('Anthropic', res, configuredModel(this.cfg));
     }
     const data = (await res.json()) as {
       content?: Array<{ type: string; text?: string }>;
@@ -266,7 +337,7 @@ export class OpenAICompatibleBackend implements RouterBackend {
 
   private defaultModel(): string {
     if (this.type === 'xai') return 'grok-3-mini';
-    if (this.type === 'openrouter') return 'anthropic/claude-3.5-haiku';
+    if (this.type === 'openrouter') return DEFAULT_OPENROUTER_MODEL;
     if (this.type === 'openai-compatible') return 'local-model';
     return 'gpt-4o-mini';
   }
@@ -377,7 +448,7 @@ export class OpenAICompatibleBackend implements RouterBackend {
       signal,
     });
     if (!res.ok) {
-      throw new Error(`${this.type} API error (HTTP ${res.status})`);
+      throw await httpFailure(this.type, res, configuredModel(this.cfg));
     }
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
@@ -472,7 +543,7 @@ export class OllamaBackend implements RouterBackend {
       signal,
     });
     if (!res.ok) {
-      throw new Error(`Ollama API error (HTTP ${res.status})`);
+      throw await httpFailure('Ollama', res, configuredModel(this.cfg));
     }
     const data = (await res.json()) as {
       message?: { content?: string };
@@ -569,7 +640,7 @@ export class GeminiBackend implements RouterBackend {
       signal,
     });
     if (!res.ok) {
-      throw new Error(`Gemini API error (HTTP ${res.status})`);
+      throw await httpFailure('Gemini', res, configuredModel(this.cfg));
     }
     const data = (await res.json()) as {
       candidates?: Array<{
@@ -694,7 +765,9 @@ export class CliBackend implements RouterBackend {
         if (code !== 0) {
           // Some CLIs report failures on stdout and leave stderr empty.
           const detail = [stderr, stdout].map((t) => t.trim().slice(-500)).filter(Boolean).join(' | ');
-          reject(new Error(`Local CLI router "${cmd}" exited with code ${code}: ${detail}`));
+          const message = `Local CLI router "${cmd}" exited with code ${code}: ${detail}`;
+          const model = this.cfg.cliArgs ? undefined : configuredModel(this.cfg);
+          reject(model && isModelUnavailable(detail, model) ? new ModelUnavailableError(message, model) : new Error(message));
           return;
         }
         resolve(stdout.trim());
