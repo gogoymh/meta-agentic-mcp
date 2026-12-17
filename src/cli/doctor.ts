@@ -7,6 +7,8 @@ import { isWindowsNamedPipe } from '../daemon/ipc.js';
 import type { HubHealth } from '../daemon/ipc-client.js';
 import { describeBuild, installedBuild } from '../util/build-info.js';
 import { displaySafe } from '../util/display.js';
+import { checkLaunch, describeWorktree } from '../mcp/launch-check.js';
+import type { SourceState } from '../updater/install-source.js';
 
 export type HealthLight = 'green' | 'yellow' | 'red';
 
@@ -26,7 +28,12 @@ export interface DoctorReport {
  * `cwd`: also reports an untrusted project file found from there.
  * `live`: what the daemon answered, null when it did not answer, undefined when nobody asked it.
  */
-export function runDoctor(homeDir?: string, cwd?: string, live?: HubHealth | null): DoctorReport {
+export interface DoctorExtras {
+  /** The comparison of the installed build with its update source (async, so done by the caller). */
+  installSource?: SourceState;
+}
+
+export function runDoctor(homeDir?: string, cwd?: string, live?: HubHealth | null, extras: DoctorExtras = {}): DoctorReport {
   const store = new ConfigStore(homeDir);
   const config = store.load();
   const secrets = new SecretStore({ homeDir: store.homeDir, useKeychain: false });
@@ -136,8 +143,20 @@ export function runDoctor(homeDir?: string, cwd?: string, live?: HubHealth | nul
       ...(differs ? { fixCommand: 'meta-agentic-mcp self-update' } : {}),
     });
   }
+  const source = extras.installSource;
+  if (source?.warning) {
+    checks.push({ component: 'install-source', status: 'yellow', message: source.warning, fixCommand: source.fixCommand });
+  }
   for (const warning of live?.warnings ?? []) {
-    checks.push({ component: 'daemon', status: 'yellow', message: displaySafe(warning, 600) });
+    if (checks.some((c) => c.message === warning)) continue; // the daemon saw the same
+    if (/^(?:Update source |This hub (?:is \d+ commits? behind|runs ))/.test(warning) && source) continue; // checked just now
+    const setModel = warning.match(/Set another with (meta-agentic-mcp config set \S+) <model>/);
+    checks.push({
+      component: 'daemon',
+      status: 'yellow',
+      message: displaySafe(warning, 600),
+      ...(setModel ? { fixCommand: `${setModel[1]} <model>` } : {}),
+    });
   }
 
   // 4. Internal Router Backend check
@@ -310,11 +329,28 @@ export function runDoctor(homeDir?: string, cwd?: string, live?: HubHealth | nul
           });
         }
       } else {
-        checks.push({
-          component: `mcp:${mcp.name}`,
-          status: 'green',
-          message: `Configured (${mcp.transport}, autoUpdate=${mcp.autoUpdate}, mode=${mcp.sessionMode})`,
-        });
+        const launch = checkLaunch(mcp, secrets.buildIsolatedEnv(mcp, config.daemon.capturedPath).PATH);
+        checks.push(
+          launch.problem
+            ? {
+                component: `mcp:${mcp.name}`,
+                status: 'red',
+                message: `Cannot start: ${launch.problem}`,
+                fixCommand: `Fix the path in ${store.configPath}, or remove it: meta-agentic-mcp remove ${mcp.name}`,
+              }
+            : launch.worktree
+              ? {
+                  component: `mcp:${mcp.name}`,
+                  status: 'yellow',
+                  message: describeWorktree(mcp, launch.worktree),
+                  fixCommand: `Point ${mcp.name} at a folder that stays, in ${store.configPath}`,
+                }
+              : {
+                  component: `mcp:${mcp.name}`,
+                  status: 'green',
+                  message: `Configured (${mcp.transport}, autoUpdate=${mcp.autoUpdate}, mode=${mcp.sessionMode})`,
+                },
+        );
       }
     }
   }

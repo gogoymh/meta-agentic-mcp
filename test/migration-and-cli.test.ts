@@ -18,6 +18,9 @@ test('Init migration (JSONC + TOML, relative/~ paths, secret extraction, custom 
   const userHome = createTempDir('agentic-c5-userhome-');
   const agenticHome = createTempDir('agentic-c5-home-');
   const mockScript = getMockStdioScriptPath();
+  // The custom script exists, as it does on a real machine: doctor reports a missing one as broken.
+  fs.mkdirSync(path.join(userHome, 'scripts'));
+  fs.writeFileSync(path.join(userHome, 'scripts', 'my-mcp.js'), '');
 
   // Prepare Tier 1 client configs:
   // 1) Claude Code JSONC (~/.claude.json) with comments, relative path, ~ path, plaintext secret, custom script, and self-reference!

@@ -192,7 +192,7 @@ export const META_TOOLS: McpToolDefinition[] = [
   {
     name: 'agentic_status',
     description:
-      'See what is connected and how to call it. Without parameters: every sub-MCP by `name` with its state and tool names grouped by risk. To find a tool, pass `query` (words, any language; searches all sub-MCPs). To get the exact arguments of one tool before calling it, pass `mcp` and `tool`: the full `inputSchema` is returned. `mcp` alone lists its tools with arguments. Idle sub-MCPs are not started: their last known tools are returned (`toolsSource: "cache"`). Secrets and past arguments are never included.',
+      'See what is connected and how to call it. Without parameters: every sub-MCP by `name` with its state and tool names grouped by risk. To find a tool, pass `query` (words, any language; searches all sub-MCPs). To get the exact arguments of one tool before calling it, pass `mcp` and `tool`: the full `inputSchema` is returned. `mcp` alone lists its tools with arguments. Idle sub-MCPs are not started: their last known tools are returned (`toolsSource: "cache"`); one that cannot start has `state: "broken"` and a `problem`. Secrets and past arguments are never included.',
     inputSchema: {
       type: 'object',
       properties: {

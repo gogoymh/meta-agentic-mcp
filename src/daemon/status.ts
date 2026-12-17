@@ -15,6 +15,7 @@ import { describeParameters } from '../router/macros.js';
 import { rankTools } from '../router/shortlist.js';
 import type { ToolCatalogEntry } from '../router/backends.js';
 import { closestNames } from '../util/similar.js';
+import { describeLaunchProblem, describeWorktree } from '../mcp/launch-check.js';
 import { displaySafe } from '../util/display.js';
 import { argSignature } from '../util/schema.js';
 
@@ -52,6 +53,10 @@ interface McpView {
   state: string;
   activeInstances: number;
   toolsSource: 'live' | 'cache' | 'none';
+  /** Why it cannot start; its state is then "broken". */
+  problem?: string;
+  /** A worktree it runs from, which other work may replace. */
+  worktree?: string;
 }
 
 function viewMcps(ctx: StatusContext, cwd?: string): McpView[] {
@@ -59,10 +64,14 @@ function viewMcps(ctx: StatusContext, cwd?: string): McpView[] {
   return Object.values(ctx.pool.getEffectiveMcps(cwd)).map((mcp) => {
     const running = snapshots.filter((s) => s.cacheKey === toolCacheKey(mcp));
     const meta = ctx.pool.getCachedMetadata(mcp);
+    // Checked without starting anything; a running instance has proven it can start.
+    const launch = mcp.enabled && running.length === 0 ? ctx.pool.checkLaunch(mcp) : {};
     return {
       mcp,
       meta,
-      state: running[0]?.state ?? 'idle',
+      ...(launch.problem ? { problem: launch.problem } : {}),
+      ...(launch.worktree ? { worktree: launch.worktree } : {}),
+      state: launch.problem ? 'broken' : (running[0]?.state ?? 'idle'),
       activeInstances: running.length,
       // Never spawn idle MCPs here: live when an instance runs, else the last persisted tool list.
       toolsSource: !meta ? 'none' : running.length > 0 ? 'live' : 'cache',
@@ -181,13 +190,14 @@ export function buildStatus(
     };
   }
 
+  const warnings = [...ctx.warnings, ...mcpWarnings(views)];
   const payload = {
     daemon: {
       ...ctx.daemon,
       readOnlyMode: ctx.config.security.readOnlyMode,
       routerPrimary: { type: ctx.config.router.primary.type, model: ctx.config.router.primary.model },
     },
-    ...(ctx.warnings.length > 0 ? { warnings: ctx.warnings } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     mcps: views.map((v) => describeMcp(v, detail)),
     untrustedProject: ctx.untrusted
       ? {
@@ -213,6 +223,17 @@ export function buildStatus(
   const result = reply(text, payload);
   if (detail !== 'names' || args.includeLogs === true || args.includeMemory === true) return result;
   return fitBudget(views, payload, result);
+}
+
+/** One line per sub-MCP that cannot start or runs from a folder other work may replace. */
+function mcpWarnings(views: McpView[]): string[] {
+  return views.flatMap((v) =>
+    v.problem
+      ? [displaySafe(describeLaunchProblem(v.mcp, v.problem), 600)]
+      : v.worktree
+        ? [displaySafe(describeWorktree(v.mcp, v.worktree), 600)]
+        : [],
+  );
 }
 
 /** Keeps the default reply under its ceiling however many tools are connected. */
@@ -246,6 +267,7 @@ function describeMcp(v: McpView, detail: StatusDetail) {
     ...(v.mcp.scope === 'project' ? { scope: 'project' } : {}),
     ...(v.mcp.enabled ? {} : { enabled: false }),
     state: v.state,
+    ...(v.problem ? { problem: displaySafe(v.problem, 400) } : {}),
     activeInstances: v.activeInstances,
     toolsSource: v.toolsSource,
     toolCount: tools.length,

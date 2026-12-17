@@ -6,6 +6,7 @@ import {
   ProgressEvent,
   ReverseRequestHandler,
   RiskLevel,
+  RouterBackendConfig,
   SubMcpConfig,
 } from '../config/types.js';
 import { SecretStore } from '../config/secrets.js';
@@ -20,8 +21,10 @@ import { schemaMismatches } from '../util/schema.js';
 import { describeCallFailure } from './call-hints.js';
 import { buildShortlist, toolKey } from './shortlist.js';
 import {
+  builtInModel,
   createRouterBackend,
   detectSimilarMcpAmbiguity,
+  ModelUnavailableError,
   extractExplicitArguments,
   inferArguments,
   RouterBackend,
@@ -32,6 +35,23 @@ import {
 
 const MAX_EXPANSIONS = 3;
 const MAX_EXPANDED_TOOLS = 8;
+
+interface BackendEntry {
+  backend: RouterBackend;
+  /** Absent for backends set by code. */
+  cfg?: RouterBackendConfig;
+  /** Where its model is set, for `meta-agentic-mcp config set`. */
+  configPath?: string;
+}
+
+interface HealedModel {
+  backend: RouterBackend;
+  from: string;
+  to: string;
+  configPath: string;
+}
+
+const healKey = (cfg: RouterBackendConfig) => JSON.stringify(cfg);
 
 export interface DestructiveCall {
   mcp: SubMcpConfig;
@@ -103,6 +123,8 @@ export class InternalRouter {
   private readonly userRaw = new WeakSet<McpToolCallResult>();
   /** Backend name -> time until which it is skipped after a failure. */
   private readonly coolingUntil: Map<string, number> = new Map();
+  /** Backend config -> the backend with its built-in model, after the configured one was refused. */
+  private readonly healed = new Map<string, HealedModel>();
   private quarantineHint?: (mcp: SubMcpConfig, meta: CachedToolMetadata) => string;
 
   constructor(
@@ -128,6 +150,9 @@ export class InternalRouter {
   public updateConfig(config: AgenticConfig): void {
     this.config = config;
     this.coolingUntil.clear();
+    // A model replaced earlier stays replaced while its backend is configured the same way.
+    const current = new Set([config.router.primary, ...(config.router.fallbacks ?? [])].map(healKey));
+    for (const key of this.healed.keys()) if (!current.has(key)) this.healed.delete(key);
     this.memoryStore.updateConfig(config.memory);
   }
 
@@ -154,14 +179,76 @@ export class InternalRouter {
   }
 
   public getActiveBackends(): RouterBackend[] {
+    return this.backendEntries().map((e) => e.backend);
+  }
+
+  /** The configured backends, with the built-in model in place of one that was found unavailable. */
+  private backendEntries(): BackendEntry[] {
     if (this.customBackends && this.customBackends.length > 0) {
-      return this.customBackends;
+      return this.customBackends.map((backend) => ({ backend }));
     }
-    const list: RouterBackend[] = [createRouterBackend(this.config.router.primary, this.secretStore)];
-    for (const fb of this.config.router.fallbacks ?? []) {
-      list.push(createRouterBackend(fb, this.secretStore));
+    const configured: BackendEntry[] = [
+      { backend: createRouterBackend(this.config.router.primary, this.secretStore), cfg: this.config.router.primary, configPath: 'router.primary.model' },
+      ...(this.config.router.fallbacks ?? []).map((fb, i) => ({
+        backend: createRouterBackend(fb, this.secretStore),
+        cfg: fb,
+        configPath: `router.fallbacks.${i}.model`,
+      })),
+    ];
+    return configured.map((e) => {
+      const healed = e.cfg && this.healed.get(healKey(e.cfg));
+      return healed ? { ...e, backend: healed.backend } : e;
+    });
+  }
+
+  /** One line per router model that was replaced by the backend's own default. */
+  public getModelWarnings(): string[] {
+    const current = new Set([this.config.router.primary, ...(this.config.router.fallbacks ?? [])].map(healKey));
+    return [...this.healed.entries()]
+      .filter(([key]) => current.has(key))
+      .map(
+        ([, h]) =>
+          `Router model ${h.from} is unavailable; using ${h.to}. Set another with meta-agentic-mcp config set ${h.configPath} <model>`,
+      );
+  }
+
+  /**
+   * Runs one backend call. When the configured model is refused, the same call is tried once more
+   * with the backend's built-in model, which is kept for later calls until the config changes.
+   */
+  private async runBackend<T>(
+    entry: BackendEntry,
+    signal: AbortSignal | undefined,
+    run: (backend: RouterBackend, signal: AbortSignal | undefined) => Promise<T>,
+  ): Promise<T> {
+    const attempt = async (backend: RouterBackend) => {
+      const { signal: callSignal, cleanup } = createBackendCallSignal(signal, this.config.router.timeoutMs);
+      try {
+        return await run(backend, callSignal);
+      } finally {
+        cleanup();
+      }
+    };
+    try {
+      return await attempt(entry.backend);
+    } catch (err) {
+      if (signal?.aborted || !(err instanceof ModelUnavailableError) || !entry.cfg || !entry.configPath) throw err;
+      if (this.healed.has(healKey(entry.cfg))) throw err;
+      const { model: _unavailable, ...withoutModel } = entry.cfg;
+      const healed: HealedModel = {
+        backend: createRouterBackend(withoutModel, this.secretStore),
+        from: err.model,
+        to: builtInModel(entry.cfg) ?? 'the default model',
+        configPath: entry.configPath,
+      };
+      this.healed.set(healKey(entry.cfg), healed);
+      this.auditLogger.log({
+        event: 'routing',
+        status: 'error',
+        message: `Router model ${healed.from} of ${entry.cfg.type} is unavailable; retrying with ${healed.to}: ${err.message}`,
+      });
+      return attempt(healed.backend);
     }
-    return list;
   }
 
   public getRouteCacheSize(): number {
@@ -377,6 +464,12 @@ export class InternalRouter {
       };
     }
 
+    // Answered at once: starting it would only fail with a less helpful message.
+    const broken = mcp.enabled && !this.pool.isRunning(mcpName, opts.sessionId, opts.cwd) ? this.pool.launchProblem(mcp) : undefined;
+    if (broken) {
+      return { isError: true, content: [{ type: 'text', text: broken }], _meta: { brokenMcp: true } };
+    }
+
     const meta = await this.pool.ensureToolsKnown(mcpName, {
       sessionId: opts.sessionId,
       cwd: opts.cwd,
@@ -498,6 +591,8 @@ export class InternalRouter {
 
     for (const [mcpName, mcp] of Object.entries(mcps)) {
       if (!mcp.enabled) continue;
+      // A sub-MCP that cannot start is not offered to the router at all.
+      if (!this.pool.isRunning(mcpName, opts.sessionId, opts.cwd) && this.pool.launchProblem(mcp)) continue;
       try {
         const meta = await this.pool.ensureToolsKnown(mcpName, {
           sessionId: opts.sessionId,
@@ -893,27 +988,28 @@ export class InternalRouter {
     signal?: AbortSignal,
   ): Promise<{ decision: RouterDecision; backendUsed: string }> {
     let lastErr: unknown;
-    for (const backend of this.getReadyBackends()) {
-      const { signal: callSignal, cleanup } = createBackendCallSignal(signal, this.config.router.timeoutMs);
+    for (const entry of this.getReadyEntries()) {
+      let used = entry.backend.name;
       try {
-        const decision = await backend.planStep(input, callSignal);
-        return { decision, backendUsed: backend.name };
+        const decision = await this.runBackend(entry, signal, (backend, s) => {
+          used = backend.name;
+          return backend.planStep(input, s);
+        });
+        return { decision, backendUsed: used };
       } catch (err) {
         if (signal?.aborted) throw err;
         lastErr = err;
-        this.coolDown(backend, err);
-      } finally {
-        cleanup();
+        this.coolDown(entry.backend, err);
       }
     }
     throw lastErr instanceof Error ? lastErr : new Error('All router backends failed');
   }
 
   /** Backends worth trying now. When all of them failed recently, waiting helps nobody: try them all. */
-  private getReadyBackends(): RouterBackend[] {
-    const all = this.getActiveBackends();
+  private getReadyEntries(): BackendEntry[] {
+    const all = this.backendEntries();
     const now = Date.now();
-    const ready = all.filter((b) => (this.coolingUntil.get(b.name) ?? 0) <= now);
+    const ready = all.filter((e) => (this.coolingUntil.get(e.backend.name) ?? 0) <= now);
     return ready.length > 0 ? ready : all;
   }
 
@@ -935,15 +1031,14 @@ export class InternalRouter {
     preservedFormatInstructions: string[],
     signal?: AbortSignal,
   ): Promise<{ text: string; tokensUsed?: number }> {
-    for (const backend of this.getReadyBackends()) {
-      const { signal: callSignal, cleanup } = createBackendCallSignal(signal, this.config.router.timeoutMs);
+    for (const entry of this.getReadyEntries()) {
       try {
-        return await backend.summarize({ query, rawText, preservedFormatInstructions }, callSignal);
+        return await this.runBackend(entry, signal, (backend, s) =>
+          backend.summarize({ query, rawText, preservedFormatInstructions }, s),
+        );
       } catch (err) {
         if (signal?.aborted) throw err;
-        this.coolDown(backend, err);
-      } finally {
-        cleanup();
+        this.coolDown(entry.backend, err);
       }
     }
     return { text: rawText.slice(0, 500) + '...' };

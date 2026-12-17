@@ -98,12 +98,13 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 - **Macros** — Save a batch with parameters and run all its steps with one call. [How](#macros)
 - **Result Budget** — A reply over the limit comes back as a useful beginning plus an id to read the rest by path, words or position. [How](#long-results)
 - **Small Context Footprint** — The default `agentic_status` reply stays under 10,000 characters however many tools are connected. The internal router describes only the best matching tools to its model and lists the rest by name. Word search works in Korean too.
-- **Errors That Teach** — A call that fails because of its arguments comes back with the tool's input schema; a misspelled tool name comes back with the closest names.
+- **Errors That Teach** — A call that fails because of its arguments comes back with the tool's input schema; a misspelled tool or MCP name comes back with the closest names. When a sub-MCP exits, the error carries the end of its stderr.
 
 ### 🔄 Zero-Downtime Updates & Smart Lifecycle
 - **Automatic Updates with In-Flight Protection** — Versioned packages (`npx`, `uvx`, etc.) default to `autoUpdate: true` on a 6-hour background schedule (configurable, or opt-out/pin per MCP). Swaps only happen when `in-flight === 0`, after passing a full startup healthcheck; failures trigger **instant automatic rollback** with bad-version cooldown.
 - **Supply-Chain & Rug-Pull Protection** — Major version jumps (`1.x → 2.x`) and suspicious tool changes in an update pause for your approval, and tool definitions are checked again every time they are read. Optional **stability grace period** (e.g., 24 hours after publish) shields against fresh malicious releases.
 - **Daemon Handoff** — After `npm install -g meta-agentic-mcp` the running daemon checks the new build and hands over to it once idle. `meta-agentic-mcp self-update` does it now. Running calls finish first. [Details](#-survival--handoff)
+- **Install From Source, Safely** — `self-update --from <repo-dir>` builds the branch head in a clean temp clone, runs `npm ci` and `npm test`, and installs only when both pass; `--rollback` brings back the previous build. A hub whose update source folder is gone, or that is behind its branch, says so in `status` and `doctor`.
 - **Remote MCP Schema Refresh** — Periodically detects tool list and schema changes on remote Streamable HTTP servers and refreshes them without restarting clients.
 - **Lazy Start & Idle Sleep** — Booting the daemon loads cached tool metadata only; sub-MCP processes spawn on first use and automatically sleep after idle timeout (e.g., 15–30m) to save RAM and battery.
 - **Stateful `per-session` Isolation & Project Scoping** — Run stateful servers (browsers, terminals, canvases) as isolated per-session instances protected from idle sleep/updates while active, with automatic orphan cleanup on disconnect. Respects caller `cwd` and repository-level `.meta-agentic-mcp.json` overlays, once you trust them, so different projects never collide.
@@ -118,6 +119,8 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 ### 🛡️ Reliability
 - **Survives Its Own Crash** — The bridge restarts a dead daemon and answers every request that was in flight. [Details](#-survival--handoff)
 - **Damaged Files Do Not Stop It** — An unreadable `config.json`, a full disk or a malformed sub-MCP reply is reported in `status` and `doctor` while calls keep working.
+- **Broken Sub-MCPs Are Named, Not Hidden** — A local sub-MCP whose program, `cwd`, `--directory` or path argument is gone shows as `broken` with the reason, is left out of routing, and a call to it answers at once with the fix. One that runs from a git worktree or a `.pool/` slot gets a warning, since other work may replace that folder.
+- **Router Model Self-Heal** — When a router backend says its model is retired or unknown, the same ask is retried once with the backend's built-in model (`haiku` for `cli-claude`), and `status` tells you how to set another: `meta-agentic-mcp config set router.primary.model <model>`.
 - **Offline-First Resilience** — Update checks and remote MCPs run asynchronously with tight timeouts so local stdio MCPs work instantaneously even with no internet connection.
 - **Laptop Sleep/Wake Recovery** — Detects stale half-open remote HTTP/SSE connections after system sleep and reconnects automatically before executing your request.
 - **Noisy `stdout` Tolerance** — Third-party stdio MCPs that print startup banners or plain logs to `stdout` are safely filtered into debug logs without crashing JSON-RPC framing.
@@ -255,6 +258,10 @@ Every session depends on one daemon, so this is what happens when it goes away:
 | `config.json` is damaged | The last good copy is used, never with looser security. The broken text is kept beside it as `config.json.broken-*`. Fix the file by hand or run `meta-agentic-mcp config restore`; the next change made through chat or the CLI also writes a whole file again. |
 
 Running and installed build are compared in `status` and `doctor`. Turn the automatic handoff off with `daemon.handoff.enabled: false`.
+
+**Updates from a local checkout.** `meta-agentic-mcp self-update --from <repo-dir> [--branch <name>]` runs the same pipeline as Preconquer: `git clone --no-checkout` into a private temp folder, checkout of the branch head (default: the repo's current branch), a check that `package.json` is `meta-agentic-mcp`, `npm ci`, `npm test`, `npm pack`, a rollback package of the installed build in `~/.meta-agentic-mcp/backups/` (only the newest is kept), `npm install -g`, then the restart above. A failing step changes nothing installed and prints the step with its last output lines. `self-update --rollback` reinstalls the saved package.
+
+The source of the installed build is kept in `installed-source.json` (`commit`, `branch`, `repo`). The daemon compares it with the repository at start and every 10 minutes, off the call path. A missing folder or a hub that is behind shows as one `WARNING:` line in `status` and as yellow in `doctor`, with the `self-update --from` command to run.
 
 **Limits:** Work inside a sub-MCP is lost when the daemon is killed, and `per-session` MCPs lose their state on any restart. Clients that connect with a bridge of their own get the draining, but crash recovery only if that bridge implements it. The first update from a version without handoff needs `self-update` once.
 
@@ -402,6 +409,10 @@ Security is engineered into every layer of `meta-agentic-mcp` — from secret in
 | `meta-agentic-mcp import <file>` | Restore a portable configuration snapshot on any machine. |
 | `meta-agentic-mcp config restore` | Replace an unreadable `config.json` with the last good copy. |
 | `meta-agentic-mcp self-update` | Check the installed build, let running calls finish, and restart the daemon with it. |
+| `meta-agentic-mcp self-update --from <repo-dir> [--branch <name>]` | Build, test and install a local checkout, then restart. Nothing changes when a step fails. |
+| `meta-agentic-mcp self-update --rollback` | Reinstall the build saved by the last `self-update --from`. |
+| `meta-agentic-mcp config set router.primary.model <model\|default>` | Set the router model (also `router.fallbacks.<n>.model`). |
+| `meta-agentic-mcp --help` / `--version` | Print usage or version and exit; nothing is started. |
 | `meta-agentic-mcp uninstall [--restore]` | Stop the daemon and optionally restore all backed-up original client configs. |
 
 ### Terminal Use
@@ -495,7 +506,7 @@ The daemon picks up valid edits of this file within seconds. The CLI, chat and t
 | `anthropic` | API | Direct Anthropic Messages API (default model `claude-haiku-5-5`) |
 | `openai` | API | Direct OpenAI API |
 | `xai` | API | Direct xAI / Grok API |
-| `openrouter` | API | OpenRouter OpenAI-compatible API (`OPENROUTER_API_KEY`, default model `anthropic/claude-3.5-haiku`) |
+| `openrouter` | API | OpenRouter OpenAI-compatible API (`OPENROUTER_API_KEY`, default model `anthropic/claude-haiku-4.5`) |
 | `gemini` | API | Google Gemini API (`GEMINI_API_KEY`, default model `gemini-2.5-flash-lite`) |
 | `ollama` | Local HTTP | Local Ollama server (default `http://127.0.0.1:11434`, default model `llama3.2`, no API key required) |
 | `openai-compatible` | Local / Custom HTTP | Any OpenAI-compatible Chat Completions endpoint (LM Studio, vLLM, LiteLLM, etc.) with configurable `baseUrl` and optional `apiKeySecret` |
@@ -568,7 +579,7 @@ Store your key out-of-band via `meta-agentic-mcp auth router --key OPENROUTER_AP
   "router": {
     "primary": {
       "type": "openrouter",
-      "model": "anthropic/claude-3.5-haiku",
+      "model": "anthropic/claude-haiku-4.5",
       "apiKeySecret": "OPENROUTER_API_KEY"
     },
     "fallbacks": [

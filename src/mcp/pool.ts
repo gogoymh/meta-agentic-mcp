@@ -25,10 +25,13 @@ import { closestNames } from '../util/similar.js';
 import { McpFeature, McpRpcError, ProgressUpdate, RequestOptions, SubMcpClient } from './client-interface.js';
 import { StdioMcpClient } from './stdio-client.js';
 import { HttpMcpClient } from './http-client.js';
+import { checkLaunch, describeLaunchProblem, LaunchCheck } from './launch-check.js';
 
 const FEATURE_LIST_TTL_MS = 60_000;
 const TOOLS_CHANGED_DEBOUNCE_MS = 1_000;
 const MAX_ACCEPTED_FINGERPRINTS = 500;
+/** Folders can vanish without any config change, e.g. a removed worktree. */
+const LAUNCH_CHECK_TTL_MS = 60_000;
 
 /** A resource, resource template or prompt as listed by a sub-MCP. */
 export interface FeatureItem {
@@ -115,6 +118,7 @@ export class SubMcpPool {
   private agentRiskClassifier?: RiskClassifierFn;
   private onToolsChanged?: (mcpName: string) => void;
   private onQuarantine?: (mcp: SubMcpConfig, records: Record<string, QuarantineRecord>) => void;
+  private readonly launchChecks = new Map<string, { launch: string; at: number; result: LaunchCheck }>();
 
   constructor(
     config: AgenticConfig,
@@ -150,6 +154,7 @@ export class SubMcpPool {
 
   public updateConfig(config: AgenticConfig): void {
     this.config = config;
+    this.launchChecks.clear();
     this.background(this.closeUntrustedInstances(), 'closing sub-MCPs after a config change');
   }
 
@@ -195,8 +200,43 @@ export class SubMcpPool {
         `Ask the user to review it and run \`${untrusted.command}\`.`
       );
     }
-    const close = closestNames(mcpName, Object.keys(this.getEffectiveMcps(cwd)));
-    return `Unknown sub-MCP "${mcpName}".${close.length > 0 ? ` Closest names: ${close.join(', ')}.` : ''}`;
+    return `Unknown sub-MCP "${displaySafe(mcpName, 64)}". ${suggestMcpNames(mcpName, Object.values(this.getEffectiveMcps(cwd)))}`.trim();
+  }
+
+  /**
+   * What can be said about starting a stdio sub-MCP without starting it: a missing program or
+   * folder (broken), or a worktree it runs from. Checked again after a config change or a minute.
+   */
+  public checkLaunch(mcp: SubMcpConfig, now = Date.now()): LaunchCheck {
+    if (mcp.transport !== 'stdio') return {};
+    const cacheKey = toolCacheKey(mcp);
+    const launch = JSON.stringify([mcp.command, mcp.args, mcp.cwd, mcp.projectRoot, mcp.env?.PATH]);
+    const known = this.launchChecks.get(cacheKey);
+    if (known && known.launch === launch && now - known.at < LAUNCH_CHECK_TTL_MS) return known.result;
+    const envPath = this.secretStore.buildIsolatedEnv(mcp, this.config.daemon.capturedPath).PATH;
+    const result = checkLaunch(mcp, envPath);
+    if (known?.result.problem !== result.problem || known?.result.worktree !== result.worktree) {
+      if (result.problem || result.worktree || known) {
+        this.auditLogger.log({
+          event: 'healthcheck',
+          mcpName: mcp.name,
+          status: result.problem ? 'error' : 'ok',
+          message: result.problem
+            ? `Cannot start: ${result.problem}`
+            : result.worktree
+              ? `Runs from a worktree: ${result.worktree}`
+              : 'Launch paths are fine again',
+        });
+      }
+    }
+    this.launchChecks.set(cacheKey, { launch, at: now, result });
+    return result;
+  }
+
+  /** The explanation for a sub-MCP that cannot start, or undefined. */
+  public launchProblem(mcp: SubMcpConfig): string | undefined {
+    const { problem } = this.checkLaunch(mcp);
+    return problem ? describeLaunchProblem(mcp, problem) : undefined;
   }
 
   public startIdleReaper(intervalMs = 5_000): void {
@@ -340,6 +380,8 @@ export class SubMcpPool {
     }
 
     const key = this.getInstanceKey(mcp, opts?.sessionId, opts?.cwd);
+    const broken = this.instances.has(key) ? undefined : this.launchProblem(mcp);
+    if (broken) throw new Error(broken);
     const existing = this.instances.get(key);
     const usable = existing && existing.client.isConnected() && existing.state === 'running';
     if (usable && existing.inFlight === 0 && !sameLaunch(existing.config, mcp)) {
@@ -847,6 +889,24 @@ export class SubMcpPool {
     this.instances.clear();
     await Promise.all(all.map((inst) => inst.client.close()));
   }
+}
+
+/** The closest names, also by alias or part of a name; else the names there are, so the next try can succeed. */
+export function suggestMcpNames(name: string, mcps: Array<Pick<SubMcpConfig, 'name' | 'alias'>>, limit = 8): string {
+  if (mcps.length === 0) return 'No sub-MCPs are registered.';
+  const lower = name.toLowerCase();
+  const byAlias = mcps.filter((m) => m.alias && (m.alias.toLowerCase() === lower || closestNames(name, [m.alias]).length > 0));
+  const partial = mcps.filter((m) => lower.length >= 2 && (m.name.toLowerCase().includes(lower) || lower.includes(m.name.toLowerCase())));
+  const close = [
+    ...new Set([
+      ...closestNames(name, mcps.map((m) => m.name), limit),
+      ...partial.map((m) => m.name),
+      ...byAlias.map((m) => m.name),
+    ]),
+  ].slice(0, limit);
+  if (close.length > 0) return `Closest names: ${close.join(', ')}.`;
+  const names = mcps.map((m) => m.name).sort();
+  return `Known names: ${names.slice(0, limit).join(', ')}${names.length > limit ? ` (+${names.length - limit} more)` : ''}.`;
 }
 
 function mergeFingerprints(existing: string[] | undefined, added: string[]): string[] {
