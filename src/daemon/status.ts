@@ -43,6 +43,8 @@ export interface StatusContext {
   /** Problems of the hub itself. */
   warnings: string[];
   suggestion?: string;
+  /** One short line per running or recently finished job. */
+  jobs?: string[];
 }
 
 type StatusDetail = 'names' | 'tools' | 'full';
@@ -66,12 +68,19 @@ function viewMcps(ctx: StatusContext, cwd?: string): McpView[] {
     const meta = ctx.pool.getCachedMetadata(mcp);
     // Checked without starting anything; a running instance has proven it can start.
     const launch = mcp.enabled && running.length === 0 ? ctx.pool.checkLaunch(mcp) : {};
+    const failure = mcp.enabled && running.length === 0 ? ctx.pool.startFailure(mcp.name) : undefined;
+    const cooling = failure && Date.now() < failure.nextTryAt ? failure : undefined;
+    const problem = launch.problem
+      ? launch.problem
+      : cooling
+        ? `${cooling.reason} Next try ${new Date(cooling.nextTryAt).toISOString()}.`
+        : undefined;
     return {
       mcp,
       meta,
-      ...(launch.problem ? { problem: launch.problem } : {}),
+      ...(problem ? { problem } : {}),
       ...(launch.worktree ? { worktree: launch.worktree } : {}),
-      state: launch.problem ? 'broken' : (running[0]?.state ?? 'idle'),
+      state: launch.problem ? 'broken' : cooling ? 'failing' : (running[0]?.state ?? 'idle'),
       activeInstances: running.length,
       // Never spawn idle MCPs here: live when an instance runs, else the last persisted tool list.
       toolsSource: !meta ? 'none' : running.length > 0 ? 'live' : 'cache',
@@ -162,10 +171,17 @@ export function searchTools(
       args: argSignature(entry.tool.inputSchema),
       description: firstSentence(entry.tool.description),
     }));
-  const text =
-    matches.length === 0
-      ? `"${displaySafe(query, 100)}"에 맞는 도구가 없습니다.`
-      : matches.map((m) => `${m.mcp}.${m.tool}(${m.args}) [${m.risk}] ${m.description}`).join('\n');
+  if (matches.length === 0) {
+    const byMcp = new Map<string, string[]>();
+    for (const entry of catalog) {
+      const names = byMcp.get(entry.mcpName) ?? [];
+      if (names.length < 40) names.push(entry.tool.name);
+      byMcp.set(entry.mcpName, names);
+    }
+    const text = [...byMcp.entries()].map(([mcp, names]) => `${mcp}: ${names.join(', ')}`).join('\n');
+    return reply(text || `"${displaySafe(query, 100)}"에 맞는 도구가 없습니다.`, { query, matches });
+  }
+  const text = matches.map((m) => `${m.mcp}.${m.tool}(${m.args}) [${m.risk}] ${m.description}`).join('\n');
   return reply(text, { query, matches });
 }
 
@@ -209,6 +225,7 @@ export function buildStatus(
     memory: args.includeMemory === false ? undefined : summarizeMemory(ctx, args.includeMemory === true),
     ...(ctx.suggestion && args.includeMemory !== false && !filterMcp ? { suggestion: ctx.suggestion } : {}),
     pendingApprovals: ctx.pendingApprovals.slice(0, 20).map(summarizeApproval),
+    ...(ctx.jobs && ctx.jobs.length > 0 ? { jobs: ctx.jobs } : {}),
     recentLogs:
       args.includeLogs === true
         ? ctx.auditLogger.query({
@@ -278,6 +295,10 @@ function describeMcp(v: McpView, detail: StatusDetail) {
     ...(v.meta?.lastChange?.newHighRisk.length
       ? { newHighRiskTools: v.meta.lastChange.newHighRisk.slice(0, 10) }
       : {}),
+    ...(detail !== 'names' && v.meta?.serverInstructions
+      ? { serverInstructions: v.meta.serverInstructions, serverInstructionsUntrusted: true }
+      : {}),
+    ...(detail !== 'names' && v.meta?.serverInstructionsWithheld ? { serverInstructionsWithheld: true } : {}),
   };
   if (detail === 'names') return { ...base, tools: groupByRisk(v) };
   // Whitelisted fields only: headers, env, url credentials and args are never exposed.
@@ -316,6 +337,7 @@ type StatusPayload = {
   pendingApprovals: Array<ReturnType<typeof summarizeApproval>>;
   suggestion?: string;
   recentLogs?: unknown;
+  jobs?: string[];
 };
 
 function groupByRisk(v: McpView): Partial<Record<RiskLevel, string[]>> {
@@ -405,6 +427,15 @@ function renderStatus(
       }
     }
     if (held.length > 0) lines.push(`  quarantined: ${held.join(' ')}`);
+    if (detail !== 'names' && v.meta?.serverInstructions) {
+      lines.push(`  server instructions (untrusted): ${displaySafe(v.meta.serverInstructions, 400)}`);
+    } else if (detail !== 'names' && v.meta?.serverInstructionsWithheld) {
+      lines.push('  server instructions withheld');
+    }
+  }
+  if (payload.jobs && payload.jobs.length > 0) {
+    lines.push('\njobs:');
+    for (const job of payload.jobs) lines.push(`  ${job}`);
   }
   if (payload.untrustedProject) {
     const u = payload.untrustedProject;

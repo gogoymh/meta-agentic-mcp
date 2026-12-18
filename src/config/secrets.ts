@@ -485,6 +485,49 @@ export class SecretStore {
     }
     return value;
   }
+
+  /**
+   * What a caller is shown. Known secret values, secret-looking patterns, and exact credential
+   * keys are hidden. Page tokens, cursors, counts and types are not. Logs and memory use
+   * `maskUnknown`, which stays stricter.
+   */
+  public maskReply<T>(value: T): T {
+    if (typeof value === 'string') {
+      return this.maskText(value) as unknown as T;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => this.maskReply(item)) as unknown as T;
+    }
+    if (value && typeof value === 'object') {
+      const result: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (isCredentialKey(k) && typeof v === 'string' && v.length > 0) {
+          result[k] = '[REDACTED]';
+        } else {
+          result[k] = this.maskReply(v);
+        }
+      }
+      return result as T;
+    }
+    return value;
+  }
+}
+
+const CREDENTIAL_KEYS = new Set([
+  'accesstoken',
+  'refreshtoken',
+  'idtoken',
+  'clientsecret',
+  'password',
+  'passwd',
+  'apikey',
+  'authorization',
+  'privatekey',
+]);
+
+/** Exact credential names and their spelling variants, not page tokens or counts. */
+export function isCredentialKey(key: string): boolean {
+  return CREDENTIAL_KEYS.has(key.toLowerCase().replace(/[^a-z0-9]/g, ''));
 }
 
 export function looksLikeSecretKey(key: string): boolean {

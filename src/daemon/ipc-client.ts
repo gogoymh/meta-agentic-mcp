@@ -63,6 +63,7 @@ export interface HubHealth {
   /** Missing in builds before the fingerprint was introduced. */
   build?: string;
   warnings?: string[];
+  startFailures?: Array<{ mcpName: string; reason: string; nextTryAt: number }>;
 }
 
 /** The answering daemon, or undefined when none does. */

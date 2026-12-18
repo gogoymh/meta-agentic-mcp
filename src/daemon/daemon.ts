@@ -9,6 +9,7 @@ import {
   JsonRpcResponse,
   CachedToolMetadata,
   McpToolCallResult,
+  McpToolDefinition,
   PendingApproval,
   QuarantineRecord,
   ReverseRequestHandler,
@@ -35,6 +36,9 @@ import { describeLaunch, displaySafe, shellQuote } from '../util/display.js';
 import { DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MAX_LINE_CHARS, LineBuffer } from '../util/line-buffer.js';
 import { buildStatus, describeTool, searchTools, StatusContext, summarizeApproval } from './status.js';
 import { META_TOOLS } from './meta-tools.js';
+import { JobRegistry, jobStatusReply, jobVisible, runningJobReply } from './jobs.js';
+import { buildHubInstructions, connectedNamesBlurb } from './instructions.js';
+import { reapOrphans } from '../mcp/process-group.js';
 import {
   applyIpcPermissions,
   isWindowsNamedPipe,
@@ -126,6 +130,7 @@ export class AgenticDaemon {
   public readonly pool: SubMcpPool;
   public readonly updater: AutoUpdater;
   public readonly router: InternalRouter;
+  public readonly jobs: JobRegistry;
   public config: AgenticConfig;
 
   private unixServer: net.Server | null = null;
@@ -216,6 +221,8 @@ export class AgenticDaemon {
       this.auditLogger,
       this.memoryStore,
     );
+    this.jobs = new JobRegistry(this.config.daemon.cacheDir, this.config.daemon.maxBackgroundJobs ?? 8);
+    this.router.setJobs(this.jobs);
 
     this.results = new ResultStore(path.join(this.config.daemon.cacheDir, 'results'), () => this.config.results);
     this.updater.setCommit((change) => this.changeConfig(change));
@@ -252,6 +259,8 @@ export class AgenticDaemon {
     const lock = new InstanceLock(lockPath, pidPath, socketPath);
     await lock.acquire(this.startedAt);
     this.instanceLock = lock;
+    await reapOrphans(this.config.daemon.cacheDir);
+    this.jobs.loadUnknown();
     this.homeInode = inodeOf(this.configStore.homeDir);
     try {
       await this.listenOnIpc(socketPath);
@@ -453,6 +462,7 @@ export class AgenticDaemon {
       !this.shuttingDown &&
       this.owedReplies() === 0 &&
       !this.approvalManager.hasOpenDecisions() &&
+      !this.jobs.hasRunning() &&
       this.pool.isQuiet(idleMs)
     );
   }
@@ -485,9 +495,10 @@ export class AgenticDaemon {
         message: `Stopping: ${reason}${waiting > 0 ? ` (waiting up to ${limitMs} ms for ${waiting} running request(s))` : ''}`,
       });
       while (!this.skipDrain && Date.now() - start < limitMs) {
-        // Later any moment without debts will do.
+        // Later any moment without debts will do. A background job counts until it finishes.
         const quiet = Date.now() - this.lastMessageAt >= QUIET_BEFORE_CLOSE_MS || Date.now() - start > Math.min(limitMs / 2, MAX_WAIT_FOR_QUIET_MS);
-        if (this.owedReplies() === 0 && quiet) break;
+        const busy = this.pool.hasInFlight() || this.jobs.hasRunning();
+        if (this.owedReplies() === 0 && !busy && quiet) break;
         await new Promise((r) => setTimeout(r, 10));
       }
       await this.stop(reason);
@@ -968,6 +979,7 @@ export class AgenticDaemon {
                 name: 'meta-agentic-mcp',
                 version: packageVersion(),
               },
+              instructions: this.hubInstructions(),
             },
           };
         }
@@ -979,7 +991,7 @@ export class AgenticDaemon {
           return {
             jsonrpc: '2.0',
             id,
-            result: { tools: META_TOOLS },
+            result: { tools: this.metaToolList() },
           };
 
         case 'tools/call': {
@@ -1017,6 +1029,7 @@ export class AgenticDaemon {
               sessions: this.sessions.size,
               warnings: this.warnings(),
               pool: this.pool.getStatusSnapshots(),
+              startFailures: this.pool.listStartFailures(),
               readOnlyMode: this.config.security.readOnlyMode,
             },
           };
@@ -1056,6 +1069,57 @@ export class AgenticDaemon {
     }
   }
 
+  /** Names, a user-set purpose, or a few tool names. Nothing a server wrote about itself. */
+  private hubInstructions(): string {
+    const untrusted = new Set(this.pool.getUntrustedProject()?.mcps ?? []);
+    const entries = Object.values(this.pool.getEffectiveMcps()).map((mcp) => ({
+      mcp,
+      meta: this.pool.getCachedMetadata(mcp),
+      broken: Boolean(!this.pool.isRunning(mcp.name) && this.pool.launchProblem(mcp)) || Boolean(this.pool.startFailure(mcp.name)),
+      untrusted: untrusted.has(mcp.name),
+    }));
+    return buildHubInstructions(entries);
+  }
+
+  /** Built when listed, so the connected names stay current. */
+  private metaToolList(): McpToolDefinition[] {
+    const names = Object.values(this.config.mcps)
+      .filter((mcp) => mcp.enabled)
+      .map((mcp) => mcp.name);
+    const blurb = connectedNamesBlurb(names);
+    if (!blurb) return META_TOOLS;
+    return META_TOOLS.map((tool) =>
+      tool.name === 'agentic_status' ? { ...tool, description: `${tool.description}${blurb}` } : tool,
+    );
+  }
+
+  private async handleJobCall(
+    args: Record<string, unknown>,
+    owner: { sessionId: string; cwd?: string },
+    limit: number,
+  ): Promise<McpToolCallResult> {
+    const id = String(args.job);
+    const job = this.jobs.get(id);
+    if (!job || !jobVisible(job, owner)) {
+      return errorResult(`Job "${displaySafe(id, 40)}" was not found for this session.`);
+    }
+    if (args.cancel === true) {
+      this.jobs.cancel(id);
+      await this.jobs.wait(id, 1_000);
+    } else if (typeof args.waitMs === 'number' && args.waitMs > 0) {
+      await this.jobs.wait(id, args.waitMs);
+    }
+    const current = this.jobs.get(id) ?? job;
+    if (current.state === 'done' || current.state === 'error') {
+      const stored = this.jobs.resultOf(id);
+      if (stored) {
+        const save = () => this.results.save(stored, owner);
+        return fitReply(stored, limit, save);
+      }
+    }
+    return jobStatusReply(current);
+  }
+
   private async handleMetaToolCall(
     toolName: string,
     args: Record<string, unknown>,
@@ -1092,6 +1156,7 @@ export class AgenticDaemon {
       }
 
       case 'agentic_call': {
+        if (typeof args.job === 'string') return this.handleJobCall(args, owner, limit);
         if (typeof args.result === 'string') {
           const kept = this.results.read(args.result, owner);
           if (!kept) {
@@ -1111,9 +1176,11 @@ export class AgenticDaemon {
             return errorResult(err instanceof Error ? err.message : String(err));
           }
         }
+        const background = args.background === true;
         const callOne = (
           step: Partial<Record<'mcp' | 'tool' | 'memory' | 'resource' | 'prompt' | 'arguments', unknown>>,
           onToolProgress?: (update: ProgressUpdate) => void,
+          stepSignal?: AbortSignal,
         ) => {
           const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
           return this.router.callDirect({
@@ -1125,11 +1192,13 @@ export class AgenticDaemon {
             arguments: parseArguments(step.arguments),
             sessionId,
             cwd,
-            signal,
+            signal: stepSignal ?? signal,
             reverseHandler,
             requestApproval,
             onToolProgress,
             viaMacro: macro !== undefined,
+            background: background && batch.calls === undefined,
+            noPromote: batch.calls !== undefined,
           });
         };
         /** The user chose to see everything from this MCP, unless the call itself asks for less. */
@@ -1161,12 +1230,37 @@ export class AgenticDaemon {
           return errorResult(`Batch not started: ${err instanceof Error ? err.message : String(err)}`);
         }
         if (session && !macro) session.lastBatch = batch;
-        const result = await runBatch(plan, callOne, {
-          signal,
-          // Keeps the client's timeout from firing during a long batch.
-          onStep: report && ((progress, total, message) => report({ progress, total, message }, Number.isInteger(progress))),
-          budget: { maxChars: limit, isRaw, save: (full) => this.results.save(full, owner) },
-        });
+        for (const step of plan.steps) {
+          const bad = await this.router.screenStep(step, { cwd, sessionId, signal });
+          if (bad) return bad;
+        }
+        const run = (stepSignal?: AbortSignal) =>
+          runBatch(plan, (step, onProgress) => callOne(step, onProgress, stepSignal), {
+            signal: stepSignal ?? signal,
+            // Keeps the client's timeout from firing during a long batch.
+            onStep: report && ((progress, total, message) => report({ progress, total, message }, Number.isInteger(progress))),
+            budget: { maxChars: limit, isRaw, save: (full) => this.results.save(full, owner) },
+          });
+        if (background) {
+          const launched = this.jobs.launch(
+            {
+              mcpName: plan.steps[0]?.mcp ?? 'batch',
+              toolName: plan.steps[0]?.tool ?? 'calls',
+              sessionId,
+              cwd,
+              label: `batch ${plan.steps.length}`,
+            },
+            (jobSignal) => run(jobSignal),
+          );
+          if ('error' in launched) return errorResult(launched.error);
+          if (!cwd && signal) {
+            const stop = () => this.jobs.cancel(launched.id);
+            if (signal.aborted) stop();
+            else signal.addEventListener('abort', stop, { once: true });
+          }
+          return runningJobReply(launched.id, false);
+        }
+        const result = await run();
         // Very many steps, or long errors: cut the list itself.
         const wantsAll = (step: BatchStep) => step.maxChars === 0 || isRaw(step);
         return plan.steps.some(wantsAll) ? result : fitReply(result, limit, () => this.results.save(result, owner));
@@ -1264,6 +1358,7 @@ export class AgenticDaemon {
       },
       warnings: this.warnings(),
       suggestion: this.suggestMacro(),
+      jobs: this.jobs.lines(),
     };
 
     if (typeof args.tool === 'string') {

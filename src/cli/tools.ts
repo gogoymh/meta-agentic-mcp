@@ -109,6 +109,10 @@ export async function runCallCommand(
       maxChars,
       cwd: cmd.cwd,
     });
+    const started = Date.now();
+    while (result._meta?.jobState === 'running' && typeof result._meta.jobId === 'string' && Date.now() - started < 35 * 60 * 1000) {
+      result = await callMetaTool(hub, 'agentic_call', { job: result._meta.jobId, waitMs: 10_000, cwd: cmd.cwd });
+    }
   } catch (err) {
     const message = (err as Error).message;
     console.error(

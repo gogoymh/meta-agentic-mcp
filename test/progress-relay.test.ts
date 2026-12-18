@@ -50,10 +50,17 @@ test('D2: progress keeps a long call alive and reaches only the session that ask
 test('D2: without progress the timeout stays, and endless progress ends at the overall limit', async () => {
   const h = await startHarness({ fx: slow({ maxCallDurationMs: 3_000 }).config });
   try {
-    await assert.rejects(
-      h.call('agentic_call', { mcp: 'fx', tool: 'sleep', arguments: { ms: 60_000 } }),
-      /timed out after 1500ms/,
-    );
+    const promoted = await h.call('agentic_call', { mcp: 'fx', tool: 'sleep', arguments: { ms: 60_000 } });
+    assert.equal(promoted.isError, undefined);
+    assert.match(textOf(promoted), /still running, do not repeat it/);
+    const jobId = promoted._meta?.jobId;
+    assert.equal(typeof jobId, 'string');
+    let job = promoted;
+    const jobDeadline = Date.now() + 8_000;
+    while (job._meta?.jobState === 'running' && Date.now() < jobDeadline) {
+      job = await h.call('agentic_call', { job: jobId, waitMs: 2_000 });
+    }
+    assert.notEqual(job._meta?.jobState, 'running');
     const started = Date.now();
     await assert.rejects(
       h.call('agentic_call', { mcp: 'fx', tool: 'progress', arguments: { steps: 1_000, every: 100 } }),

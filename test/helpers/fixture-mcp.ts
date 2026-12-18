@@ -3,6 +3,7 @@
  * Stdio MCP server whose definitions come from a JSON file, re-read on every request so a test can
  * change them while it runs. Usage: fixture-mcp.js <spec.json>
  */
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline';
 
@@ -15,10 +16,23 @@ export interface FixtureSpec {
   pageSize?: number;
   /** Every call is appended here as "start <tool> <args>" and "end <tool>". */
   logFile?: string;
+  /** Returned from initialize. The hub treats this as untrusted. */
+  instructions?: string;
+  /** Delay before initialize answers, so a start can time out. */
+  hangInitializeMs?: number;
+  /** Exit during initialize instead of answering. */
+  exitOnInitialize?: boolean;
+  /** A helper process in this same group. Its pid is written here. */
+  helperPidFile?: string;
 }
 
 const specPath = process.argv[2];
 const spec = (): FixtureSpec => JSON.parse(fs.readFileSync(specPath, 'utf8')) as FixtureSpec;
+const helperFile = spec().helperPidFile;
+if (helperFile) {
+  const helper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)'], { stdio: 'ignore' });
+  fs.writeFileSync(helperFile, String(helper.pid ?? ''));
+}
 const send = (msg: Record<string, unknown>) =>
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
 const log = (line: string) => {
@@ -50,6 +64,10 @@ async function callTool(
   progressToken?: unknown,
 ): Promise<Record<string, unknown>> {
   const text = (t: string, extra = {}) => ({ content: [{ type: 'text', text: t }], ...extra });
+  const defined = (spec().tools ?? []).find((t) => t?.name === name);
+  if (typeof defined?.returns === 'string') {
+    return text(defined.returns, defined.returnsError ? { isError: true } : {});
+  }
   switch (name) {
     case 'sleep':
       await sleep(Number(args.ms ?? 100));
@@ -124,6 +142,8 @@ input.on('line', (line) => {
       send({ id, result: { [key]: part, ...rest } });
     };
     if (method === 'initialize') {
+      if (s.hangInitializeMs) await sleep(s.hangInitializeMs);
+      if (s.exitOnInitialize) process.exit(0);
       send({
         id,
         result: {
@@ -134,6 +154,7 @@ input.on('line', (line) => {
             ...(s.prompts ? { prompts: {} } : {}),
           },
           serverInfo: { name: 'fixture', version: '1.0.0' },
+          ...(s.instructions ? { instructions: s.instructions } : {}),
         },
       });
     } else if (method === 'ping') send({ id, result: {} });

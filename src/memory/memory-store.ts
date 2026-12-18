@@ -21,6 +21,15 @@ export interface FastPathMatch {
   arguments: Record<string, unknown>;
   score: number;
   hits: number;
+  schemaHash?: string;
+}
+
+export interface RouteHint {
+  mcpName: string;
+  toolName: string;
+  arguments?: Record<string, unknown>;
+  /** Shown to the planner. These arguments belong to a different request. */
+  note: string;
 }
 
 export interface SaveShortcutInput {
@@ -104,6 +113,78 @@ export function tokenizeForMemory(text: string): string[] {
     .split(/[^a-z0-9가-힣_-]+/)
     .filter((t) => t.length >= 2);
   return Array.from(new Set(raw));
+}
+
+/** Query plus context. Each part is bounded; a different context is a different route. */
+export function routeStorageKey(query: string, context?: string): string {
+  const q = normalizeQueryKey(query);
+  if (!context?.trim()) return q;
+  const c = normalizeQueryKey(context);
+  return c ? `${q}\n${c}` : q;
+}
+
+/**
+ * The text after an exact shortcut name or trigger. Empty is fine. Anything that is not
+ * `key=value` (quotes optional) means this is not the shortcut itself.
+ */
+export function parseKeyValueTail(rest: string): Record<string, string> | null {
+  const text = rest.trim();
+  if (!text) return {};
+  const re = /([A-Za-z_][\w-]*)=(?:"([^"]*)"|'([^']*)'|(\S+))/g;
+  const out: Record<string, string> = {};
+  let last = 0;
+  let matched = false;
+  let found: RegExpExecArray | null;
+  while ((found = re.exec(text))) {
+    if (text.slice(last, found.index).trim()) return null;
+    out[found[1]] = found[2] ?? found[3] ?? found[4] ?? '';
+    last = found.index + found[0].length;
+    matched = true;
+  }
+  if (!matched || text.slice(last).trim()) return null;
+  return out;
+}
+
+function argumentLeaves(value: unknown, out: string[] = []): string[] {
+  if (value === null || value === undefined) return out;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    if (String(value).length > 0) out.push(String(value));
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) argumentLeaves(item, out);
+    return out;
+  }
+  if (typeof value === 'object') {
+    for (const item of Object.values(value as Record<string, unknown>)) argumentLeaves(item, out);
+  }
+  return out;
+}
+
+/** True when every stored value appears as its own token in the query or the context. */
+export function argumentsLiterallyPresent(
+  args: Record<string, unknown> | undefined,
+  query: string,
+  context?: string,
+): boolean {
+  const hay = `${query}\n${context ?? ''}`;
+  for (const leaf of argumentLeaves(args)) {
+    if (leaf === '[REDACTED]') return false;
+    const escaped = leaf.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu');
+    if (!re.test(hay)) return false;
+  }
+  return true;
+}
+
+function routeExecutable(route: RouteMemoryEntry): boolean {
+  return (
+    route.risk === 'read' &&
+    route.singleStep === true &&
+    route.finished === true &&
+    Boolean(route.schemaHash) &&
+    route.masked !== true
+  );
 }
 
 function jaccardSimilarity(a: string[], b: string[]): number {
@@ -302,17 +383,32 @@ export class MemoryStore {
     query: string,
     mcpName: string,
     toolName: string,
-    opts?: { args?: Record<string, unknown>; backendKey?: string; cwd?: string },
+    opts?: {
+      args?: Record<string, unknown>;
+      backendKey?: string;
+      cwd?: string;
+      context?: string;
+      risk?: RouteMemoryEntry['risk'];
+      singleStep?: boolean;
+      finished?: boolean;
+      schemaHash?: string;
+    },
   ): RouteMemoryEntry | null {
     if (!this.config.enabled) return null;
     // A shortened argument would be replayed as if it were the real one.
     if (opts?.args && JSON.stringify(opts.args).length > MAX_ROUTE_ARGS_CHARS) return null;
     const maskedQuery = this.secretStore.maskText(query);
-    const key = normalizeQueryKey(maskedQuery);
-    if (!key) return null;
+    const maskedContext = opts?.context ? this.secretStore.maskText(opts.context) : undefined;
+    const key = routeStorageKey(maskedQuery, maskedContext);
+    if (!normalizeQueryKey(maskedQuery)) return null;
 
     const now = new Date().toISOString();
     const maskedArgs = opts?.args ? this.maskObject(opts.args) : undefined;
+    const masked =
+      maskedArgs !== undefined &&
+      (JSON.stringify(maskedArgs) !== JSON.stringify(opts?.args) ||
+        !argumentsLiterallyPresent(maskedArgs, maskedQuery, maskedContext) &&
+          argumentLeaves(maskedArgs).includes('[REDACTED]'));
     const existing = this.data.routes[key];
 
     // If the same query routed to the same mcp.tool, increment hits; otherwise reset to 1
@@ -330,6 +426,11 @@ export class MemoryStore {
       lastBackend: opts?.backendKey ?? existing?.lastBackend,
       cwd: opts?.cwd ?? existing?.cwd,
       lastUsedAt: now,
+      ...(opts?.risk ? { risk: opts.risk } : {}),
+      ...(opts?.singleStep !== undefined ? { singleStep: opts.singleStep } : {}),
+      ...(opts?.finished !== undefined ? { finished: opts.finished } : {}),
+      ...(opts?.schemaHash ? { schemaHash: opts.schemaHash } : {}),
+      ...(masked ? { masked: true } : {}),
     };
 
     this.data.routes[key] = entry;
@@ -360,58 +461,44 @@ export class MemoryStore {
 
   public matchFastPath(
     query: string,
-    opts?: { backendKey?: string; cwd?: string },
+    opts?: { backendKey?: string; cwd?: string; context?: string },
   ): FastPathMatch | null {
     if (!this.config.enabled || !this.config.fastPathEnabled) return null;
-    const normalized = normalizeQueryKey(query);
+    const normalized = normalizeQueryKey(this.secretStore.maskText(query));
     if (!normalized) return null;
-    const queryTokens = tokenizeForMemory(normalized);
 
-    // 1. Check explicitly saved feature shortcuts first (always eligible for fast-path)
-    let bestShortcut: { sc: FeatureShortcutMemory; score: number } | null = null;
+    // A shortcut runs only when the query is exactly its name or a trigger, plus optional key=value.
     for (const sc of Object.values(this.data.shortcuts)) {
-      if (sc.macro) continue; // needs its parameters, so only agentic_call runs it
+      if (sc.macro) continue;
       if (sc.cwd && opts?.cwd && sc.cwd !== opts.cwd) continue;
-      const scName = normalizeQueryKey(sc.name);
-      if (normalized === scName || normalized.startsWith(`${scName} `)) {
-        bestShortcut = { sc, score: 1.0 };
-        break;
-      }
-      for (const trigger of sc.triggers) {
-        const normTrigger = normalizeQueryKey(trigger);
-        if (!normTrigger) continue;
-        if (normalized === normTrigger || normalized.includes(normTrigger)) {
-          const score = normalized === normTrigger ? 1.0 : 0.92;
-          if (!bestShortcut || score > bestShortcut.score) {
-            bestShortcut = { sc, score };
-          }
-          continue;
-        }
-        const sim = jaccardSimilarity(queryTokens, tokenizeForMemory(normTrigger));
-        if (sim >= this.config.similarityThreshold && (!bestShortcut || sim > bestShortcut.score)) {
-          bestShortcut = { sc, score: sim };
-        }
+      const names = [sc.name, ...sc.triggers].map((name) => normalizeQueryKey(name)).filter(Boolean);
+      for (const name of names) {
+        if (normalized !== name && !normalized.startsWith(`${name} `)) continue;
+        const rest = normalized === name ? '' : normalized.slice(name.length + 1);
+        const extra = parseKeyValueTail(rest);
+        if (!extra) continue;
+        return {
+          source: 'shortcut',
+          key: sc.name,
+          mcpName: sc.mcpName,
+          toolName: sc.toolName,
+          arguments: { ...sc.arguments, ...extra },
+          score: 1,
+          hits: sc.hits,
+        };
       }
     }
 
-    if (bestShortcut) {
-      return {
-        source: 'shortcut',
-        key: bestShortcut.sc.name,
-        mcpName: bestShortcut.sc.mcpName,
-        toolName: bestShortcut.sc.toolName,
-        arguments: { ...bestShortcut.sc.arguments },
-        score: bestShortcut.score,
-        hits: bestShortcut.sc.hits,
-      };
-    }
-
-    // 2. Check learned frequent routes
+    // A learned route runs with no model only when every recorded fact still holds.
+    // Entries written by an older build omit those facts and never run.
     const minHits = Math.max(1, this.config.fastPathMinHits);
-    const exact = this.data.routes[normalized];
+    const key = routeStorageKey(normalized, opts?.context ? this.secretStore.maskText(opts.context) : undefined);
+    const exact = this.data.routes[key];
     if (
       exact &&
       exact.hits >= minHits &&
+      routeExecutable(exact) &&
+      argumentsLiterallyPresent(exact.defaultArgs, query, opts?.context) &&
       (!exact.cwd || !opts?.cwd || exact.cwd === opts.cwd) &&
       (!opts?.backendKey || !exact.lastBackend || exact.lastBackend === opts.backendKey)
     ) {
@@ -421,42 +508,81 @@ export class MemoryStore {
         mcpName: exact.mcpName,
         toolName: exact.toolName,
         arguments: { ...(exact.defaultArgs ?? {}) },
-        score: 1.0,
+        score: 1,
         hits: exact.hits,
+        schemaHash: exact.schemaHash,
       };
     }
+    return null;
+  }
 
-    // 3. Check high-similarity learned frequent routes
-    let bestRoute: { route: RouteMemoryEntry; score: number } | null = null;
-    for (const route of Object.values(this.data.routes)) {
-      if (route.hits < minHits) continue;
-      if (route.cwd && opts?.cwd && route.cwd !== opts.cwd) continue;
-      if (opts?.backendKey && route.lastBackend && route.lastBackend !== opts.backendKey) continue;
-      const sim = jaccardSimilarity(queryTokens, route.tokens);
-      if (sim >= this.config.similarityThreshold) {
-        if (
-          !bestRoute ||
-          sim > bestRoute.score ||
-          (sim === bestRoute.score && route.hits > bestRoute.route.hits)
-        ) {
-          bestRoute = { route, score: sim };
-        }
+  /**
+   * Similar routes and shortcuts that must not run by themselves. The planner may look at them.
+   * Their arguments are from another request.
+   */
+  public findRouteHints(query: string, context?: string, cwd?: string): RouteHint[] {
+    if (!this.config.enabled) return [];
+    const normalized = normalizeQueryKey(this.secretStore.maskText(query));
+    if (!normalized) return [];
+    const queryTokens = tokenizeForMemory(normalized);
+    const hints: RouteHint[] = [];
+    const seen = new Set<string>();
+    const push = (hint: RouteHint) => {
+      const id = `${hint.mcpName}.${hint.toolName}`;
+      if (seen.has(id) || hints.length >= 5) return;
+      seen.add(id);
+      hints.push(hint);
+    };
+
+    for (const sc of Object.values(this.data.shortcuts)) {
+      if (sc.macro) continue;
+      if (sc.cwd && cwd && sc.cwd !== cwd) continue;
+      const names = [sc.name, ...sc.triggers].map((name) => normalizeQueryKey(name)).filter(Boolean);
+      const exact = names.some((name) => {
+        if (normalized !== name && !normalized.startsWith(`${name} `)) return false;
+        const rest = normalized === name ? '' : normalized.slice(name.length + 1);
+        return parseKeyValueTail(rest) !== null;
+      });
+      if (exact) continue;
+      const loose = names.some((name) => {
+        if (!name) return false;
+        if (normalized.includes(name)) return true;
+        return jaccardSimilarity(queryTokens, tokenizeForMemory(name)) >= this.config.similarityThreshold;
+      });
+      if (loose) {
+        push({
+          mcpName: sc.mcpName,
+          toolName: sc.toolName,
+          arguments: sc.arguments,
+          note: 'arguments from another request',
+        });
       }
     }
 
-    if (bestRoute) {
-      return {
-        source: 'learned_route',
-        key: bestRoute.route.key,
-        mcpName: bestRoute.route.mcpName,
-        toolName: bestRoute.route.toolName,
-        arguments: { ...(bestRoute.route.defaultArgs ?? {}) },
-        score: bestRoute.score,
-        hits: bestRoute.route.hits,
-      };
+    const exactKey = routeStorageKey(normalized, context ? this.secretStore.maskText(context) : undefined);
+    for (const route of Object.values(this.data.routes)) {
+      if (route.cwd && cwd && route.cwd !== cwd) continue;
+      const sim = jaccardSimilarity(queryTokens, route.tokens);
+      const close = route.key === exactKey || sim >= this.config.similarityThreshold;
+      if (!close) continue;
+      if (
+        route.key === exactKey &&
+        routeExecutable(route) &&
+        argumentsLiterallyPresent(route.defaultArgs, query, context)
+      ) {
+        continue;
+      }
+      push({
+        mcpName: route.mcpName,
+        toolName: route.toolName,
+        arguments: route.defaultArgs,
+        note:
+          route.singleStep === false
+            ? 'arguments from another request; that request used more than one tool'
+            : 'arguments from another request',
+      });
     }
-
-    return null;
+    return hints;
   }
 
   public invalidateRoute(routeKey: string): void {

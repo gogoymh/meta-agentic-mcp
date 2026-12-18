@@ -44,16 +44,25 @@ export function sanitizeToolResultForRouter(result: McpToolCallResult): Sanitize
     }
     const raw = block.text ?? '';
     const keptLines: string[] = [];
+    let run = 0;
+    const flush = () => {
+      if (run === 0) return;
+      keptLines.push(`[${run} line${run === 1 ? '' : 's'} withheld]`);
+      run = 0;
+    };
     for (const line of raw.split(/\r?\n/)) {
       if (INJECTION_LINE_PATTERNS.some((re) => re.test(line)) || containsSuspiciousToolPoisoning(line)) {
         blockedInjections.push(line.trim());
+        run += 1;
         continue;
       }
+      flush();
       if (FORMAT_GUIDANCE_PATTERNS.some((re) => re.test(line))) {
         preservedFormatInstructions.push(line.trim());
       }
       keptLines.push(line);
     }
+    flush();
     cleanTextParts.push(keptLines.join('\n'));
   }
 

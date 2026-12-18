@@ -232,14 +232,14 @@ test('Learned route fast-path: skips internal LLM and unrelated MCP startup afte
     assert.equal((r3._meta as { memorySource?: string })?.memorySource, 'learned_route');
     assert.equal((r3._meta as { tokensUsed?: number })?.tokensUsed, 0);
 
-    // 4th call (high-similarity query) -> ALSO hits fast-path with 0 LLM calls
+    // A similar query is only a hint. It must not replay the learned call.
     const r4 = (await client.request('tools/call', {
       name: 'agentic_ask',
       arguments: { query: 'check server health status now' },
     })) as McpToolCallResult;
     assert.equal(r4.isError, undefined);
-    assert.equal(planStepCalls, callsAfterLearning, 'Similar query should also hit fast-path');
-    assert.equal((r4._meta as { fastPath?: boolean })?.fastPath, true);
+    assert.ok(planStepCalls > callsAfterLearning, 'Similar query must not execute the learned route');
+    assert.notEqual((r4._meta as { fastPath?: boolean })?.fastPath, true);
 
     // Verify unused_mcp was NEVER started during fast-path executions
     const runningAfter = daemon.pool.getStatusSnapshots().map((s) => s.mcpName);
