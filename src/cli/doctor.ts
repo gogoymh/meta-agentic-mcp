@@ -345,11 +345,22 @@ export function runDoctor(homeDir?: string, cwd?: string, live?: HubHealth | nul
                   message: describeWorktree(mcp, launch.worktree),
                   fixCommand: `Point ${mcp.name} at a folder that stays, in ${store.configPath}`,
                 }
-              : {
-                  component: `mcp:${mcp.name}`,
-                  status: 'green',
-                  message: `Configured (${mcp.transport}, autoUpdate=${mcp.autoUpdate}, mode=${mcp.sessionMode})`,
-                },
+              : (live?.startFailures ?? []).some((f) => f.mcpName === mcp.name)
+                ? {
+                    component: `mcp:${mcp.name}`,
+                    status: 'yellow',
+                    message: (() => {
+                      const failure = live?.startFailures?.find((f) => f.mcpName === mcp.name);
+                      return failure
+                        ? `Failing: ${failure.reason} Next try ${new Date(failure.nextTryAt).toISOString()}.`
+                        : 'Failing to start';
+                    })(),
+                  }
+                : {
+                    component: `mcp:${mcp.name}`,
+                    status: 'green',
+                    message: `Configured (${mcp.transport}, autoUpdate=${mcp.autoUpdate}, mode=${mcp.sessionMode})`,
+                  },
         );
       }
     }

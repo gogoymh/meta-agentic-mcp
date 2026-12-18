@@ -9,6 +9,7 @@ import {
 } from '../config/types.js';
 import { packageVersion } from '../util/build-info.js';
 import { LineBuffer, LineTooLongError } from '../util/line-buffer.js';
+import { forgetGroup, rememberGroup, spawnInGroup, stopGroup } from './process-group.js';
 import {
   CallTimer,
   collectPages,
@@ -19,6 +20,7 @@ import {
   normalizeTools,
   parseFeatures,
   parseProgress,
+  parseServerInstructions,
   RequestOptions,
   SubMcpClient,
   ToolCallOptions,
@@ -61,12 +63,19 @@ export class StdioMcpClient implements SubMcpClient {
   private readonly toolsChangedListeners: Array<() => void> = [];
   /** Calls we gave up on that the server may still be running. */
   private readonly abandoned: Map<number, { handler: ReverseRequestHandler; at: number }> = new Map();
+  private readonly groupCacheDir?: string;
+  private serverInstructions = '';
 
-  constructor(config: SubMcpConfig, env: Record<string, string>, effectiveCwd?: string) {
+  constructor(config: SubMcpConfig, env: Record<string, string>, effectiveCwd?: string, groupCacheDir?: string) {
     this.mcpName = config.name;
     this.config = config;
     this.env = env;
     this.effectiveCwd = config.cwd ?? effectiveCwd;
+    this.groupCacheDir = groupCacheDir;
+  }
+
+  public getInstructions(): string {
+    return this.serverInstructions;
   }
 
   public get pid(): number | undefined {
@@ -103,11 +112,15 @@ export class StdioMcpClient implements SubMcpClient {
       throw new Error(`Sub-MCP "${this.mcpName}" has no command configured`);
     }
 
-    this.child = spawn(this.config.command, this.config.args ?? [], {
+    const argv = [this.config.command, ...(this.config.args ?? [])];
+    this.child = spawnInGroup(this.config.command, this.config.args ?? [], {
       cwd: this.effectiveCwd,
       env: this.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    if (this.groupCacheDir) {
+      await rememberGroup(this.groupCacheDir, this.child, argv);
+    }
 
     // Writing to a child that already exited emits 'error' here; unhandled it would crash the daemon.
     this.child.stdin?.on('error', (err) => this.pushDebug(`[stdin] ${err.message}`));
@@ -185,6 +198,7 @@ export class StdioMcpClient implements SubMcpClient {
         spawnError,
       ]);
       this.features = parseFeatures(result);
+      this.serverInstructions = parseServerInstructions(result);
       this.sendNotification('notifications/initialized', {});
       this.connected = true;
     } catch (err) {
@@ -257,34 +271,14 @@ export class StdioMcpClient implements SubMcpClient {
       p.reject(new Error(`Sub-MCP "${this.mcpName}" closed`));
       this.pending.delete(id);
     }
-    if (!child || child.exitCode !== null) return;
-
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (!settled) {
-          settled = true;
-          resolve();
-        }
-      };
-      child.once('exit', done);
-      try {
-        child.stdin?.end();
-        child.kill('SIGTERM');
-      } catch {
-        done();
-      }
-      setTimeout(() => {
-        if (!settled) {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-          done();
-        }
-      }, 1500).unref();
-    });
+    if (!child) return;
+    const pid = child.pid;
+    try {
+      // The leader may already be gone; the group (and any helper) is still stopped.
+      await stopGroup(child);
+    } finally {
+      if (this.groupCacheDir) forgetGroup(this.groupCacheDir, pid);
+    }
   }
 
   private pushDebug(line: string): void {
@@ -483,6 +477,22 @@ export class StdioMcpClient implements SubMcpClient {
       };
 
       const onTimeout = (reason: string) => {
+        const maxDuration = options.maxDurationMs ?? DEFAULT_MAX_CALL_DURATION_MS;
+        const canPromote =
+          options.promoteOnShortTimeout &&
+          reason.startsWith('timed out after ') &&
+          maxDuration > timeoutMs &&
+          this.isConnected();
+        if (canPromote) {
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+          const next = options.onPromote?.();
+          if (next) {
+            if (next.aborted) onAbort();
+            else next.addEventListener('abort', onAbort, { once: true });
+          }
+          entry.timer.pinToDeadline();
+          return;
+        }
         abandon();
         cleanup();
         this.sendNotification('notifications/cancelled', {

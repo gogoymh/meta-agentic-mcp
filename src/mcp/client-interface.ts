@@ -18,6 +18,12 @@ export interface RequestOptions {
   /** Upper limit however much progress is reported. */
   maxDurationMs?: number;
   onProgress?: (update: ProgressUpdate) => void;
+  /**
+   * When the short timeout fires and the server is still connected, keep the call and tell the
+   * hub. The returned signal replaces the caller's signal (a job with a cwd outlives the session).
+   */
+  promoteOnShortTimeout?: boolean;
+  onPromote?: () => AbortSignal | undefined;
 }
 
 export const DEFAULT_MAX_CALL_DURATION_MS = 30 * 60 * 1000;
@@ -40,6 +46,8 @@ export class CallTimer {
   private deadline: number;
   private pausedAt: number | undefined;
   private stopped = false;
+  /** After a short timeout is promoted, only the overall limit remains. */
+  private pinned = false;
 
   constructor(
     private readonly timeoutMs: number,
@@ -55,12 +63,19 @@ export class CallTimer {
     if (this.stopped || this.pausedAt !== undefined) return;
     clearTimeout(this.timer);
     const left = this.deadline - Date.now();
-    const [delay, reason] =
-      left <= this.timeoutMs && this.maxDurationMs > this.timeoutMs
+    const [delay, reason] = this.pinned
+      ? [Math.max(0, left), `timed out: the limit of ${this.maxDurationMs}ms for one call is reached`]
+      : left <= this.timeoutMs && this.maxDurationMs > this.timeoutMs
         ? [Math.max(0, left), `timed out: the limit of ${this.maxDurationMs}ms for one call is reached`]
         : [this.timeoutMs, `timed out after ${this.timeoutMs}ms`];
     this.timer = setTimeout(() => this.onTimeout(reason), delay);
     this.timer.unref();
+  }
+
+  /** The short timeout already fired. Further waits end at the original overall limit. */
+  public pinToDeadline(): void {
+    this.pinned = true;
+    this.restart();
   }
 
   /** The time until `resume` does not count. */
@@ -116,6 +131,8 @@ export interface SubMcpClient {
   getDebugLogs(): string[];
   /** Entries of the last tools/list reply that were no usable definitions. */
   getDroppedToolCount(): number;
+  /** `instructions` from the server's initialize result, at most 2000 characters. */
+  getInstructions(): string;
   onClose(listener: () => void): void;
   /** The server announced that its tool list changed. */
   onToolsListChanged(listener: () => void): void;
@@ -134,6 +151,12 @@ export class McpRpcError extends Error {
 export function parseFeatures(initializeResult: unknown): McpFeature[] {
   const caps = (initializeResult as { capabilities?: Record<string, unknown> } | undefined)?.capabilities;
   return (['resources', 'prompts'] as const).filter((f) => Boolean(caps?.[f]));
+}
+
+/** The server's initialize instructions, bounded. Poison is decided by the pool, not here. */
+export function parseServerInstructions(initializeResult: unknown): string {
+  const text = (initializeResult as { instructions?: unknown } | undefined)?.instructions;
+  return typeof text === 'string' ? text.slice(0, 2000) : '';
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> =>

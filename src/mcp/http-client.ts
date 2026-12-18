@@ -18,6 +18,7 @@ import {
   normalizeTools,
   parseFeatures,
   parseProgress,
+  parseServerInstructions,
   RequestOptions,
   SubMcpClient,
   ToolCallOptions,
@@ -50,6 +51,7 @@ export class HttpMcpClient implements SubMcpClient {
   private protocolVersion: string | undefined;
   private features: McpFeature[] = [];
   private droppedTools = 0;
+  private serverInstructions = '';
   /** A remote server may serve several hubs, so tokens must differ between them. */
   private readonly progressPrefix = `hub-${crypto.randomUUID().slice(0, 8)}-`;
   private nextId = 1;
@@ -84,6 +86,10 @@ export class HttpMcpClient implements SubMcpClient {
 
   public getDroppedToolCount(): number {
     return this.droppedTools;
+  }
+
+  public getInstructions(): string {
+    return this.serverInstructions;
   }
 
   public getDebugLogs(): string[] {
@@ -124,6 +130,7 @@ export class HttpMcpClient implements SubMcpClient {
     )) as { protocolVersion?: string } | undefined;
     this.protocolVersion = result?.protocolVersion ?? REQUESTED_PROTOCOL_VERSION;
     this.features = parseFeatures(result);
+    this.serverInstructions = parseServerInstructions(result);
     await this.sendOneWay({ jsonrpc: '2.0', method: 'notifications/initialized' }, timeoutMs);
     this.connected = true;
     this.lastActiveAt = Date.now();
@@ -289,10 +296,27 @@ export class HttpMcpClient implements SubMcpClient {
     if (externalSignal?.aborted) throw new Error('Request cancelled');
 
     const controller = new AbortController();
-    const timer = new CallTimer(timeoutMs, options.maxDurationMs ?? DEFAULT_MAX_CALL_DURATION_MS, (reason) =>
-      controller.abort(new Error(`HTTP sub-MCP "${this.mcpName}" ${reason} on ${method}`)),
-    );
+    const maxDuration = options.maxDurationMs ?? DEFAULT_MAX_CALL_DURATION_MS;
+    let timer!: CallTimer;
     const onExternalAbort = () => controller.abort(new Error('Request cancelled'));
+    timer = new CallTimer(timeoutMs, maxDuration, (reason) => {
+      const canPromote =
+        options.promoteOnShortTimeout &&
+        reason.startsWith('timed out after ') &&
+        maxDuration > timeoutMs &&
+        this.isConnected();
+      if (canPromote) {
+        externalSignal?.removeEventListener('abort', onExternalAbort);
+        const next = options.onPromote?.();
+        if (next) {
+          if (next.aborted) onExternalAbort();
+          else next.addEventListener('abort', onExternalAbort, { once: true });
+        }
+        timer.pinToDeadline();
+        return;
+      }
+      controller.abort(new Error(`HTTP sub-MCP "${this.mcpName}" ${reason} on ${method}`));
+    });
     externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
     const id = this.nextId++;

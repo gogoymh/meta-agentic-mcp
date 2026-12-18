@@ -28,9 +28,45 @@ const KOREAN_TERMS: Array<[string, string]> = [
   ['되돌', 'undo revert'], ['슬랙', 'slack'], ['깃허브', 'github'], ['노션', 'notion'], ['지도', 'map'],
   ['차트', 'chart graph'], ['그래프', 'graph chart'], ['관계', 'relation edge link'], ['노드', 'node'],
   ['온톨로지', 'ontology'], ['색상', 'color'], ['설정', 'config settings set'],
+  ['송장', 'invoice'], ['합계', 'total sum'], ['레이어', 'layer'], ['합치', 'merge combine'],
+  ['클립', 'clip playback'], ['재생', 'play playback'], ['듣기', 'listen playback'], ['듣', 'listen playback'],
+  ['캐릭터', 'character'], ['애니메이션', 'motion animate'], ['애니메', 'motion'],
+  ['컴파일', 'compile build'], ['논문', 'paper'], ['조인', 'join'], ['경로', 'path route'],
+  ['재고', 'stock'], ['수량', 'count'], ['운송장', 'waybill trace'], ['편지', 'letter'],
+  ['초안', 'draft'], ['작성', 'draft write'], ['일정표', 'agenda'], ['오늘', 'today'],
+  ['회의실', 'room meeting'], ['예약', 'book'], ['회의록', 'minutes meeting'],
+  ['서명', 'sign signature'], ['양식', 'form'], ['길찾기', 'route driving'], ['길찾', 'route'],
+  ['도시', 'city place'], ['고객', 'customer'], ['카드', 'card contact'],
+  ['헤드라인', 'headline digest'], ['뉴스', 'news headline'], ['레시피', 'recipe'],
+  ['인분', 'serving scale'], ['조절', 'scale'], ['화단', 'bed garden'], ['물주', 'water'],
+  ['시료', 'sample'], ['라벨', 'label'], ['무대', 'stage'], ['조명', 'light cue'],
+  ['보관', 'archive box'], ['상자', 'box'], ['내용물', 'contents'], ['주행', 'mileage'],
+  ['차량', 'vehicle'], ['서가', 'shelf'], ['자막', 'caption subtitle'], ['견적', 'quote estimate'],
+  ['첨부', 'attach'], ['트랙', 'track'],
 ];
 
 const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'from', 'this', 'that', 'into', 'all', 'any', 'use', 'of', 'to', 'in', 'on', 'is', 'it', 'my', 'me', 'a', 'an']);
+
+/** Verbs that name half the catalog. A noun in the same query should outrank them. */
+const GENERIC_VERBS = new Set([
+  'create', 'get', 'list', 'search', 'update', 'delete', 'show', 'find', 'set', 'add', 'make', 'new',
+  'run', 'read', 'write', 'send', 'post', 'put', 'call', 'check', 'open', 'view', 'query',
+]);
+
+/** Words a person uses for the words a tool name uses. */
+const SYNONYMS: Record<string, string[]> = {
+  play: ['playback', 'listen'],
+  hear: ['listen', 'playback'],
+  listen: ['playback'],
+  merge: ['combine'],
+  compile: ['build'],
+  animate: ['motion'],
+  animation: ['motion'],
+  subtitle: ['caption'],
+  subtitles: ['caption'],
+  lighting: ['light', 'cue'],
+  lights: ['cue'],
+};
 
 export function toolKey(entry: Pick<ToolCatalogEntry, 'mcpName' | 'tool'>): string {
   return `${entry.mcpName}.${entry.tool.name}`;
@@ -47,9 +83,13 @@ export function searchTokens(text: string): string[] {
 
 function queryTokens(text: string): string[] {
   const tokens = new Set(searchTokens(text));
-  for (const [stem, words] of KOREAN_TERMS) {
-    if (text.includes(stem)) for (const w of words.split(' ')) tokens.add(w);
-  }
+  const matched = KOREAN_TERMS.filter(([stem]) => text.includes(stem));
+  // "컴파일" contains "파일". The longer stem wins, so the short one does not pull in unrelated tools.
+  const kept = matched.filter(
+    ([stem]) => !matched.some(([other]) => other !== stem && other.includes(stem) && other.length > stem.length),
+  );
+  for (const [, words] of kept) for (const w of words.split(' ')) tokens.add(w);
+  for (const token of [...tokens]) for (const extra of SYNONYMS[token] ?? []) tokens.add(extra);
   return [...tokens];
 }
 
@@ -78,8 +118,12 @@ export function rankTools(
   }));
   const scores = docs.map(() => 0);
   for (const token of tokens) {
+    const generic = GENERIC_VERBS.has(token);
+    const nameW = generic ? 1.5 : 8;
+    const mcpW = generic ? 1 : 4;
+    const textW = generic ? 1 : 3;
     const hits = docs.map(
-      (d) => 6 * wordMatch(token, d.name) + 4 * wordMatch(token, d.mcp) + 2 * wordMatch(token, d.text),
+      (d) => nameW * wordMatch(token, d.name) + mcpW * wordMatch(token, d.mcp) + textW * wordMatch(token, d.text),
     );
     const matching = hits.filter((h) => h > 0).length;
     if (matching === 0) continue;

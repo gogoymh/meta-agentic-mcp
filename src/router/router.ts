@@ -15,16 +15,21 @@ import { configuredModel } from '../config/store.js';
 import { CallGate, FeatureItem, featureItemKey, FeatureListing, SubMcpPool } from '../mcp/pool.js';
 import type { ProgressUpdate } from '../mcp/client-interface.js';
 import { MemoryStore } from '../memory/memory-store.js';
+import { JobRegistry, runningJobReply } from '../daemon/jobs.js';
 import { sanitizeToolResultForRouter } from '../security/prompt-guard.js';
+import { fingerprintDefinition } from '../security/risk-labeler.js';
 import { displaySafe } from '../util/display.js';
 import { schemaMismatches } from '../util/schema.js';
+import { checkArguments, redactedPaths, redactedRefusal } from './arg-check.js';
 import { describeCallFailure } from './call-hints.js';
 import { buildShortlist, toolKey } from './shortlist.js';
 import {
   builtInModel,
   createRouterBackend,
   detectSimilarMcpAmbiguity,
+  InvalidPlanError,
   ModelUnavailableError,
+  PlannedCall,
   extractExplicitArguments,
   inferArguments,
   RouterBackend,
@@ -74,7 +79,12 @@ interface GuardedCall {
     requestApproval?: RequestApproval;
     onToolProgress?: (update: ProgressUpdate) => void;
     viaMacro?: boolean;
+    promoteOnShortTimeout?: boolean;
+    onPromote?: () => AbortSignal | undefined;
+    timeoutMs?: number;
   };
+  /** Destructive approval already happened, before a background job was started. */
+  preapproved?: boolean;
   readOnlyReply: (risk: RiskLevel) => McpToolCallResult;
   logNote?: string;
 }
@@ -110,6 +120,10 @@ export interface DirectCallOptions {
   onToolProgress?: (update: ProgressUpdate) => void;
   /** This call is a step of a saved macro. */
   viaMacro?: boolean;
+  /** Return a job id once the gates have passed, and keep the call running. */
+  background?: boolean;
+  /** A step inside a foreground batch. A short timeout stays an error. */
+  noPromote?: boolean;
 }
 
 export class InternalRouter {
@@ -126,6 +140,11 @@ export class InternalRouter {
   /** Backend config -> the backend with its built-in model, after the configured one was refused. */
   private readonly healed = new Map<string, HealedModel>();
   private quarantineHint?: (mcp: SubMcpConfig, meta: CachedToolMetadata) => string;
+  private jobs?: JobRegistry;
+
+  public setJobs(jobs: JobRegistry): void {
+    this.jobs = jobs;
+  }
 
   constructor(
     config: AgenticConfig,
@@ -149,6 +168,7 @@ export class InternalRouter {
 
   public updateConfig(config: AgenticConfig): void {
     this.config = config;
+    this.jobs?.setMax(config.daemon.maxBackgroundJobs ?? 8);
     this.coolingUntil.clear();
     // A model replaced earlier stays replaced while its backend is configured the same way.
     const current = new Set([config.router.primary, ...(config.router.fallbacks ?? [])].map(healKey));
@@ -270,7 +290,7 @@ export class InternalRouter {
   private async executeGuarded(call: GuardedCall): Promise<{ result: McpToolCallResult; blocked: boolean }> {
     const { mcp, toolName, opts } = call;
     let blocked = false;
-    let approved = false;
+    let approved = call.preapproved === true;
     const gate: CallGate = async (meta) => {
       let reply = this.checkStatic(call, meta);
       if (!reply && !approved && this.riskOf(mcp, toolName, meta) === 'destructive') {
@@ -288,6 +308,9 @@ export class InternalRouter {
       onProgress: opts.onToolProgress,
       viaMacro: opts.viaMacro,
       gate,
+      promoteOnShortTimeout: opts.promoteOnShortTimeout,
+      onPromote: opts.onPromote,
+      timeoutMs: opts.timeoutMs,
     });
     return { result, blocked };
   }
@@ -406,6 +429,553 @@ export class InternalRouter {
   }
 
   /**
+   * Literal arguments of a batch or macro step, checked before the first step runs.
+   * A value taken from an earlier step is checked later, once it is known.
+   */
+  public async screenStep(
+    step: {
+      mcp?: string;
+      tool?: string;
+      memory?: string;
+      resource?: string;
+      prompt?: string;
+      arguments: Record<string, unknown>;
+    },
+    opts: { cwd?: string; sessionId?: string; signal?: AbortSignal },
+  ): Promise<McpToolCallResult | null> {
+    if (step.resource !== undefined || step.prompt !== undefined) return null;
+    let mcpName = step.mcp;
+    let toolName = step.tool;
+    let args = { ...step.arguments };
+    if (step.memory && !mcpName && !toolName) {
+      const sc = this.memoryStore.getShortcut(step.memory);
+      if (!sc) {
+        return { isError: true, content: [{ type: 'text', text: `Unknown feature memory shortcut "${step.memory}".` }] };
+      }
+      if (sc.macro) return null;
+      mcpName = sc.mcpName;
+      toolName = sc.toolName;
+      args = { ...sc.arguments, ...args };
+    }
+    if (!mcpName || !toolName) return null;
+    const blocked = this.pool.directStartBlock(mcpName);
+    if (blocked) return { isError: true, content: [{ type: 'text', text: blocked }] };
+    const mcp = this.pool.getEffectiveMcps(opts.cwd)[mcpName];
+    if (!mcp) return null;
+    let meta: CachedToolMetadata;
+    try {
+      meta = await this.pool.ensureToolsKnown(mcpName, { sessionId: opts.sessionId, cwd: opts.cwd });
+    } catch (err) {
+      if (opts.signal?.aborted) throw err;
+      return { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }] };
+    }
+    const tool = meta.tools.find((item) => item.name === toolName);
+    if (!tool) return null;
+    const checked = checkArguments(tool.inputSchema, args);
+    if (checked.refusal) return checked.refusal;
+    const hidden = redactedPaths(args);
+    return hidden.length > 0 ? redactedRefusal(hidden) : null;
+  }
+
+  private callTimeout(mcp: SubMcpConfig): number {
+    return mcp.callTimeoutMs ?? this.config.daemon.defaultCallTimeoutMs;
+  }
+
+  private maxDuration(): number {
+    return this.config.daemon.maxCallDurationMs;
+  }
+
+  private withNote(result: McpToolCallResult, note?: string): McpToolCallResult {
+    if (!note) return result;
+    return { ...result, content: [...result.content, { type: 'text', text: note }] };
+  }
+
+  /** Gates already passed. The call keeps running after this reply. */
+  private startBackground(call: GuardedCall, note?: string): McpToolCallResult {
+    if (!this.jobs) {
+      return { isError: true, content: [{ type: 'text', text: 'Background jobs are not available.' }] };
+    }
+    const { opts } = call;
+    const launched = this.jobs.launch(
+      { mcpName: call.mcp.name, toolName: call.toolName, sessionId: opts.sessionId, cwd: opts.cwd },
+      async (signal, onProgress) => {
+        const { result } = await this.executeGuarded({
+          ...call,
+          preapproved: true,
+          opts: {
+            ...opts,
+            signal,
+            onToolProgress: (update) => {
+              if (update.message) onProgress(update.message);
+              opts.onToolProgress?.(update);
+            },
+            timeoutMs: this.maxDuration(),
+            promoteOnShortTimeout: false,
+          },
+        });
+        return this.maskResult(this.withNote(result, note));
+      },
+    );
+    if ('error' in launched) {
+      return { isError: true, content: [{ type: 'text', text: launched.error }] };
+    }
+    if (!opts.cwd && opts.signal) {
+      const stop = () => this.jobs?.cancel(launched.id);
+      if (opts.signal.aborted) stop();
+      else opts.signal.addEventListener('abort', stop, { once: true });
+    }
+    return runningJobReply(launched.id, false);
+  }
+
+  /**
+   * A short timeout while the sub-MCP is still alive becomes a job. The reply returns then;
+   * the call keeps going until it finishes or the overall limit.
+   */
+  private async runObserved(
+    call: GuardedCall,
+    noPromote: boolean,
+  ): Promise<{ result: McpToolCallResult; blocked: boolean; promoted: boolean }> {
+    const timeoutMs = this.callTimeout(call.mcp);
+    const canPromote = !noPromote && this.jobs !== undefined && this.maxDuration() > timeoutMs;
+    if (!canPromote) {
+      const out = await this.executeGuarded(call);
+      return { ...out, promoted: false };
+    }
+    const abort = new AbortController();
+    if (!call.opts.cwd && call.opts.signal) {
+      if (call.opts.signal.aborted) abort.abort();
+      else call.opts.signal.addEventListener('abort', () => abort.abort(), { once: true });
+    }
+    let resolveJob: (id: string) => void = () => {};
+    const jobReady = new Promise<string>((resolve) => {
+      resolveJob = resolve;
+    });
+    let promotedId: string | undefined;
+    let work!: Promise<{ result: McpToolCallResult; blocked: boolean }>;
+    work = this.executeGuarded({
+      ...call,
+      opts: {
+        ...call.opts,
+        promoteOnShortTimeout: true,
+        onPromote: () => {
+          if (!this.jobs || promotedId) return abort.signal;
+          promotedId = this.jobs.adopt(
+            { mcpName: call.mcp.name, toolName: call.toolName, sessionId: call.opts.sessionId, cwd: call.opts.cwd },
+            work.then((out) => out.result),
+            abort,
+          );
+          resolveJob(promotedId);
+          return abort.signal;
+        },
+      },
+    });
+    const winner = await Promise.race([
+      work
+        .then((out) => ({ kind: 'done' as const, out }))
+        .catch((err: unknown) => ({ kind: 'error' as const, err })),
+      jobReady.then((id) => ({ kind: 'job' as const, id })),
+    ]);
+    if (winner.kind === 'error') throw winner.err;
+    if (winner.kind === 'job') {
+      return { result: runningJobReply(winner.id, true), blocked: false, promoted: true };
+    }
+    return { ...winner.out, promoted: false };
+  }
+
+  private async discoverForAsk(
+    mcps: Record<string, SubMcpConfig>,
+    opts: AskOptions,
+  ): Promise<{ catalog: ToolCatalogEntry[]; skipped: Array<{ name: string; reason: string }> }> {
+    const skipped: Array<{ name: string; reason: string }> = [];
+    const rows = await Promise.all(
+      Object.entries(mcps).map(async ([mcpName, mcp]) => {
+        if (!mcp.enabled) return [];
+        if (!this.pool.isRunning(mcpName, opts.sessionId, opts.cwd) && this.pool.launchProblem(mcp)) return [];
+        const failing = this.pool.askSkips(mcpName);
+        if (failing) {
+          skipped.push({ name: mcpName, reason: failing.reason });
+          return [];
+        }
+        let meta = this.pool.getCachedMetadata(mcp);
+        if (!meta) {
+          meta = await Promise.race([
+            this.pool
+              .ensureToolsKnown(mcpName, { sessionId: opts.sessionId, cwd: opts.cwd })
+              .catch(() => undefined),
+            new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 4_000)),
+          ]);
+          if (!meta) {
+            skipped.push({ name: mcpName, reason: 'tools were not listed in time' });
+            return [];
+          }
+        }
+        const instructions = meta.serverInstructionsWithheld ? undefined : meta.serverInstructions;
+        const mcpMem = this.memoryStore.getMcpUsage(mcpName);
+        return meta.tools
+          .filter((tool) => !meta?.quarantined?.[tool.name])
+          .map((tool) => {
+            const toolMem = this.memoryStore.getToolUsage(mcpName, tool.name);
+            return {
+              mcpName,
+              alias: mcp.alias,
+              purpose: mcp.purpose,
+              tool,
+              risk: this.riskOf(mcp, tool.name, meta as CachedToolMetadata),
+              usageCount: (toolMem?.count ?? 0) + (mcpMem?.count ?? 0),
+              pinned: mcpMem?.pinned ?? false,
+              ...(instructions ? { serverInstructions: instructions } : {}),
+            } satisfies ToolCatalogEntry;
+          });
+      }),
+    );
+    const catalog = rows.flat();
+    catalog.sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return (b.usageCount ?? 0) - (a.usageCount ?? 0);
+    });
+    return { catalog, skipped };
+  }
+
+  /** A learned route is stored only when the ask has finished, and only with the facts that make it safe. */
+  private rememberRoute(
+    opts: AskOptions,
+    backendKey: string,
+    taught: Array<{ mcpName: string; toolName: string; arguments: Record<string, unknown>; risk: RiskLevel; schemaHash: string }>,
+    clean: boolean,
+  ): void {
+    if (taught.length === 0) return;
+    const one = taught[0];
+    this.memoryStore.recordLearnedRoute(opts.query, one.mcpName, one.toolName, {
+      args: one.arguments,
+      context: opts.context,
+      backendKey,
+      cwd: opts.cwd,
+      risk: one.risk,
+      singleStep: clean && taught.length === 1,
+      finished: true,
+      schemaHash: one.schemaHash,
+    });
+  }
+
+  private userExtras(
+    trace: { withheld: number; notes: string[]; skipped: Array<{ name: string; reason: string }>; succeeded: boolean },
+    opts: AskOptions,
+  ): string {
+    const parts: string[] = [];
+    if (trace.notes.length > 0) parts.push(trace.notes.join(' '));
+    if (trace.withheld > 0) {
+      this.auditLogger.log({
+        event: 'security',
+        sessionId: opts.sessionId,
+        cwd: opts.cwd,
+        status: 'blocked',
+        message: `Withheld ${trace.withheld} line(s) from tool output`,
+      });
+      parts.push(
+        `${trace.withheld} line${trace.withheld === 1 ? '' : 's'} withheld. agentic_call shows the original.`,
+      );
+      trace.withheld = 0;
+    }
+    if (!trace.succeeded && trace.skipped.length > 0) {
+      parts.push(
+        `Skipped sub-MCPs: ${trace.skipped.map((item) => `${item.name} (${item.reason})`).join('; ')}.`,
+      );
+    }
+    return parts.length > 0 ? `\n${parts.join(' ')}` : '';
+  }
+
+  private present(result: McpToolCallResult, extra: string): McpToolCallResult {
+    if (!extra) return result;
+    const content = result.content.map((block) => ({ ...block }));
+    const text = content.find((block) => block.type === 'text' && typeof block.text === 'string');
+    if (text) text.text = `${text.text}${extra}`;
+    else content.push({ type: 'text', text: extra.trim() });
+    return { ...result, content };
+  }
+
+  private async runCallTools(
+    calls: PlannedCall[],
+    ctx: {
+      catalog: ToolCatalogEntry[];
+      shortlistTools: ToolCatalogEntry[];
+      mcps: Record<string, SubMcpConfig>;
+      opts: AskOptions;
+      expand: (keys: string[]) => boolean;
+      emit: (progress: number, total: number, message: string) => void;
+    },
+  ): Promise<
+    | { kind: 'expanded' }
+    | { kind: 'stop'; result: McpToolCallResult }
+    | {
+        kind: 'continue';
+        history: Array<{
+          mcpName: string;
+          toolName: string;
+          arguments: Record<string, unknown>;
+          resultText: string;
+          isError?: boolean;
+        }>;
+        nonText: McpContentBlock[];
+        structured?: unknown;
+        formats: string[];
+        withheld: number;
+        notes: string[];
+        taught: Array<{
+          mcpName: string;
+          toolName: string;
+          arguments: Record<string, unknown>;
+          risk: RiskLevel;
+          schemaHash: string;
+        }>;
+        succeeded: boolean;
+        lastRaw?: McpToolCallResult;
+        lastMcp?: string;
+        lastTool?: string;
+        retries: number;
+      }
+  > {
+    if (calls.length > 8) {
+      return {
+        kind: 'stop',
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: 'The router returned a plan that could not be read. Nothing was run.' }],
+        },
+      };
+    }
+    const expandKeys: string[] = [];
+    const prepared: Array<{
+      mcp: SubMcpConfig;
+      entry: ToolCatalogEntry;
+      args: Record<string, unknown>;
+      note?: string;
+    }> = [];
+    for (const spec of calls) {
+      const mcp = ctx.mcps[spec.mcpName];
+      const entry = ctx.catalog.find((item) => item.mcpName === spec.mcpName && item.tool.name === spec.toolName);
+      if (!mcp || !entry) {
+        return {
+          kind: 'continue',
+          history: [
+            {
+              mcpName: spec.mcpName,
+              toolName: spec.toolName,
+              arguments: spec.arguments,
+              resultText: `Tool ${spec.mcpName}.${spec.toolName} not found`,
+              isError: true,
+            },
+          ],
+          nonText: [],
+          formats: [],
+          withheld: 0,
+          notes: [],
+          taught: [],
+          succeeded: false,
+          retries: 0,
+        };
+      }
+      if (
+        !ctx.shortlistTools.includes(entry) &&
+        schemaMismatches(entry.tool.inputSchema, spec.arguments).length > 0
+      ) {
+        expandKeys.push(toolKey(entry));
+      }
+      const guarded: GuardedCall = {
+        mcp,
+        toolName: spec.toolName,
+        arguments: spec.arguments,
+        opts: ctx.opts,
+        readOnlyReply: (risk) => ({
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: `Read-only 안전 모드에서는 \`${spec.mcpName}.${spec.toolName}\` (위험도: ${risk}) 도구를 실행할 수 없습니다.`,
+            },
+          ],
+          _meta: { blockedByReadOnly: true, risk },
+        }),
+      };
+      const meta = this.pool.getCachedMetadata(mcp);
+      const early = meta ? this.checkStatic(guarded, meta) : null;
+      if (early) return { kind: 'stop', result: early };
+      const checked = checkArguments(entry.tool.inputSchema, spec.arguments);
+      if (checked.refusal) return { kind: 'stop', result: checked.refusal };
+      const hidden = redactedPaths(spec.arguments);
+      if (hidden.length > 0) return { kind: 'stop', result: redactedRefusal(hidden) };
+      prepared.push({ mcp, entry, args: spec.arguments, note: checked.note });
+    }
+    if (expandKeys.length > 0 && ctx.expand(expandKeys)) return { kind: 'expanded' };
+    for (const item of prepared) {
+      if (item.entry.risk === 'read') continue;
+      const ambiguity = detectSimilarMcpAmbiguity(ctx.opts.query, item.mcp, item.entry.risk, ctx.mcps);
+      if (ambiguity.ambiguous) {
+        const candidateList = ambiguity.candidates
+          .map((c) => `- ${c.name}${c.alias ? ` (${c.alias})` : ''}${c.purpose ? `: ${c.purpose}` : ''}`)
+          .join('\n');
+        return {
+          kind: 'stop',
+          result: {
+            content: [{ type: 'text', text: `대상 MCP가 모호합니다. 아래 중 어느 MCP로 실행할까요?\n${candidateList}` }],
+            _meta: { clarificationRequired: true, candidates: ambiguity.candidates.map((c) => c.name) },
+          },
+        };
+      }
+      if (item.entry.risk === 'destructive') {
+        const approval = await this.checkDestructive({
+          mcp: item.mcp,
+          toolName: item.entry.tool.name,
+          arguments: item.args,
+          opts: ctx.opts,
+          readOnlyReply: () => ({ isError: true, content: [{ type: 'text', text: 'blocked' }] }),
+        });
+        if (approval) return { kind: 'stop', result: this.maskResult(approval) };
+      }
+    }
+
+    const parallel = prepared.every((item) => item.entry.risk === 'read');
+    const runOne = async (item: (typeof prepared)[number]) => {
+      const guarded: GuardedCall = {
+        mcp: item.mcp,
+        toolName: item.entry.tool.name,
+        arguments: item.args,
+        opts: ctx.opts,
+        preapproved: item.entry.risk === 'destructive',
+        readOnlyReply: () => ({ isError: true, content: [{ type: 'text', text: 'blocked' }] }),
+      };
+      ctx.emit(3, 4, `${item.entry.mcpName}.${item.entry.tool.name} 실행 중...`);
+      try {
+        return await this.runObserved(guarded, false);
+      } catch (err) {
+        if (ctx.opts.signal?.aborted) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          result: { isError: true, content: [{ type: 'text', text: msg }] },
+          blocked: false,
+          promoted: false,
+        };
+      }
+    };
+
+    const finished: Array<{ item: (typeof prepared)[number]; observed: Awaited<ReturnType<typeof runOne>> }> = [];
+    if (parallel) {
+      const observed = await Promise.all(prepared.map((item) => runOne(item)));
+      prepared.forEach((item, i) => finished.push({ item, observed: observed[i] }));
+    } else {
+      for (const item of prepared) {
+        const observed = await runOne(item);
+        finished.push({ item, observed });
+        if (observed.promoted || observed.blocked || observed.result.isError) break;
+      }
+    }
+
+    const promoted = finished.find((row) => row.observed.promoted);
+    if (promoted) return { kind: 'stop', result: this.maskResult(promoted.observed.result) };
+    const blocked = finished.find((row) => row.observed.blocked);
+    if (blocked) return { kind: 'stop', result: this.maskResult(blocked.observed.result) };
+
+    if (!parallel) {
+      const failed = finished.find((row) => row.observed.result.isError);
+      if (failed) {
+        const sanitized = sanitizeToolResultForRouter(failed.observed.result);
+        if (failed.item.entry.risk !== 'read') {
+          return {
+            kind: 'stop',
+            result: this.maskResult({
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    `\`${failed.item.entry.mcpName}.${failed.item.entry.tool.name}\` (위험도: ${failed.item.entry.risk}) 실행 중 오류가 발생했습니다. ` +
+                    `중복 부작용 방지를 위해 자동 재시도하지 않았습니다.\n오류: ${sanitized.safeText}`,
+                },
+              ],
+              _meta: { autoRetrySkipped: true, risk: failed.item.entry.risk },
+            }),
+          };
+        }
+        return {
+          kind: 'stop',
+          result: this.maskResult({
+            isError: true,
+            content: [{ type: 'text', text: sanitized.safeText || 'The call failed.' }],
+          }),
+        };
+      }
+    }
+
+    const history: Array<{
+      mcpName: string;
+      toolName: string;
+      arguments: Record<string, unknown>;
+      resultText: string;
+      isError?: boolean;
+    }> = [];
+    const nonText: McpContentBlock[] = [];
+    const formats: string[] = [];
+    const notes: string[] = [];
+    const taught: Array<{
+      mcpName: string;
+      toolName: string;
+      arguments: Record<string, unknown>;
+      risk: RiskLevel;
+      schemaHash: string;
+    }> = [];
+    let structured: unknown;
+    let withheld = 0;
+    let succeeded = false;
+    let lastRaw: McpToolCallResult | undefined;
+    let retries = 0;
+    for (const row of finished) {
+      if (row.item.note) notes.push(row.item.note);
+      const sanitized = sanitizeToolResultForRouter(row.observed.result);
+      withheld += sanitized.blockedInjections.length;
+      nonText.push(...sanitized.nonTextBlocks);
+      if (sanitized.structuredContent !== undefined) structured = sanitized.structuredContent;
+      formats.push(...sanitized.preservedFormatInstructions);
+      lastRaw = row.observed.result;
+      const isError = row.observed.result.isError === true;
+      if (isError) retries = 1;
+      else {
+        succeeded = true;
+        this.memoryStore.recordToolUsage(row.item.entry.mcpName, row.item.entry.tool.name, {
+          args: row.item.args,
+        });
+        taught.push({
+          mcpName: row.item.entry.mcpName,
+          toolName: row.item.entry.tool.name,
+          arguments: row.item.args,
+          risk: row.item.entry.risk,
+          schemaHash: fingerprintDefinition(row.item.entry.tool),
+        });
+      }
+      history.push({
+        mcpName: row.item.entry.mcpName,
+        toolName: row.item.entry.tool.name,
+        arguments: row.item.args,
+        resultText: sanitized.safeText,
+        isError,
+      });
+    }
+    return {
+      kind: 'continue',
+      history,
+      nonText,
+      structured,
+      formats,
+      withheld,
+      notes,
+      taught,
+      succeeded,
+      lastRaw,
+      lastMcp: finished.at(-1)?.item.entry.mcpName,
+      lastTool: finished.at(-1)?.item.entry.tool.name,
+      retries,
+    };
+  }
+
+  /**
    * Direct pass-through execution (`agentic_call`) without internal LLM inference.
    * Supports direct (mcp + tool) or saved feature shortcut (`memoryName`).
    */
@@ -469,6 +1039,10 @@ export class InternalRouter {
     if (broken) {
       return { isError: true, content: [{ type: 'text', text: broken }], _meta: { brokenMcp: true } };
     }
+    const startBlock = this.pool.directStartBlock(mcpName);
+    if (startBlock) {
+      return { isError: true, content: [{ type: 'text', text: startBlock }] };
+    }
 
     const meta = await this.pool.ensureToolsKnown(mcpName, {
       sessionId: opts.sessionId,
@@ -491,15 +1065,29 @@ export class InternalRouter {
     };
     const early = this.checkStatic(call, meta);
     if (early) return early;
+    const toolDef = meta.tools.find((item) => item.name === toolName);
+    const checked = checkArguments(toolDef?.inputSchema, effectiveArgs);
+    if (checked.refusal) return checked.refusal;
+    const hidden = redactedPaths(effectiveArgs);
+    if (hidden.length > 0) return redactedRefusal(hidden);
+    if (opts.background) {
+      if (this.riskOf(mcp, toolName, meta) === 'destructive') {
+        const approval = await this.checkDestructive(call);
+        if (approval) return this.maskResult(approval);
+      }
+      call.preapproved = true;
+      return this.startBackground(call, checked.note);
+    }
 
     const explain = (errorText: string) =>
       describeCallFailure(mcpName, toolName, effectiveArgs, errorText, this.pool.getCachedMetadata(mcp));
 
     let rawResult: McpToolCallResult;
     try {
-      const { result, blocked } = await this.executeGuarded(call);
-      if (blocked) return this.maskResult(result);
-      rawResult = result;
+      const observed = await this.runObserved(call, opts.noPromote === true);
+      if (observed.promoted) return this.maskResult(this.withNote(observed.result, checked.note));
+      if (observed.blocked) return this.maskResult(observed.result);
+      rawResult = observed.result;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const hint = opts.signal?.aborted ? undefined : explain(message);
@@ -540,7 +1128,7 @@ export class InternalRouter {
         }
       : rawResult;
 
-    return this.maskResult(enriched);
+    return this.maskResult(this.withNote(enriched, checked.note));
   }
 
   /**
@@ -578,6 +1166,7 @@ export class InternalRouter {
     const fastMatch = this.memoryStore.matchFastPath(opts.query, {
       backendKey: primaryBackendKey,
       cwd: opts.cwd,
+      context: opts.context,
     });
     if (fastMatch) {
       const fastResult = await this.tryFastPathExecution(fastMatch, opts, mcps, start, emit);
@@ -587,54 +1176,23 @@ export class InternalRouter {
     }
 
     emit(1, 4, '하위 MCP 목록 및 도구 메타데이터 탐색 중...');
-    const catalog: ToolCatalogEntry[] = [];
-
-    for (const [mcpName, mcp] of Object.entries(mcps)) {
-      if (!mcp.enabled) continue;
-      // A sub-MCP that cannot start is not offered to the router at all.
-      if (!this.pool.isRunning(mcpName, opts.sessionId, opts.cwd) && this.pool.launchProblem(mcp)) continue;
-      try {
-        const meta = await this.pool.ensureToolsKnown(mcpName, {
-          sessionId: opts.sessionId,
-          cwd: opts.cwd,
-        });
-        const mcpMem = this.memoryStore.getMcpUsage(mcpName);
-        for (const tool of meta.tools) {
-          if (meta.quarantined?.[tool.name]) continue;
-          const risk = this.riskOf(mcp, tool.name, meta);
-          const toolMem = this.memoryStore.getToolUsage(mcpName, tool.name);
-          catalog.push({
-            mcpName,
-            alias: mcp.alias,
-            purpose: mcp.purpose,
-            tool,
-            risk,
-            usageCount: (toolMem?.count ?? 0) + (mcpMem?.count ?? 0),
-            pinned: mcpMem?.pinned ?? false,
-          });
-        }
-      } catch {
-        // Isolate broken MCPs so healthy MCPs keep working
-      }
-    }
-
-    // Prioritize pinned and frequently used MCPs/tools at the top of the catalog
-    catalog.sort((a, b) => {
-      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-      return (b.usageCount ?? 0) - (a.usageCount ?? 0);
-    });
+    const { catalog, skipped } = await this.discoverForAsk(mcps, opts);
+    const trace = { withheld: 0, notes: [] as string[], skipped, succeeded: false };
 
     const untrusted = this.pool.getUntrustedProject(opts.cwd);
     const untrustedNote = untrusted
       ? `신뢰하지 않은 프로젝트 파일(${displaySafe(untrusted.file)})의 MCP는 제외했습니다. 사용자가 내용을 확인하고 \`${untrusted.command}\`를 실행해야 사용할 수 있습니다.`
       : undefined;
     if (catalog.length === 0) {
-      return {
-        isError: true,
-        content: [
-          { type: 'text', text: ['사용 가능한 하위 MCP 도구가 없습니다.', untrustedNote].filter(Boolean).join(' ') },
-        ],
-      };
+      return this.present(
+        {
+          isError: true,
+          content: [
+            { type: 'text', text: ['사용 가능한 하위 MCP 도구가 없습니다.', untrustedNote].filter(Boolean).join(' ') },
+          ],
+        },
+        this.userExtras(trace, opts),
+      );
     }
 
     const memoryHints: RouterMemoryHints = {
@@ -656,6 +1214,13 @@ export class InternalRouter {
       arguments: Record<string, unknown>;
       resultText: string;
       isError?: boolean;
+    }> = [];
+    const taught: Array<{
+      mcpName: string;
+      toolName: string;
+      arguments: Record<string, unknown>;
+      risk: RiskLevel;
+      schemaHash: string;
     }> = [];
 
     let totalTokens = 0;
@@ -687,17 +1252,33 @@ export class InternalRouter {
       }
 
       emit(2, 4, `내부 라우터 계획 수립 중 (단계 ${step + 1}/${maxSteps})...`);
-      const { decision, backendUsed } = await this.planWithFallback(
-        {
-          query: opts.query,
-          context: opts.context,
-          catalog,
-          shortlist,
-          memoryHints,
-          history,
-        },
-        opts.signal,
-      );
+      let decision: RouterDecision;
+      let backendUsed: string;
+      try {
+        const planned = await this.planWithFallback(
+          {
+            query: opts.query,
+            context: opts.context,
+            catalog,
+            shortlist,
+            memoryHints,
+            history,
+            routeHints: this.memoryStore.findRouteHints(opts.query, opts.context, opts.cwd),
+          },
+          opts.signal,
+        );
+        decision = planned.decision;
+        backendUsed = planned.backendUsed;
+      } catch (err) {
+        if (opts.signal?.aborted) throw err;
+        if (err instanceof InvalidPlanError) {
+          return this.present(
+            { isError: true, content: [{ type: 'text', text: err.message }] },
+            this.userExtras(trace, opts),
+          );
+        }
+        throw err;
+      }
       totalTokens += decision.tokensUsed ?? 0;
 
       if (decision.action === 'clarify') {
@@ -730,15 +1311,19 @@ export class InternalRouter {
           tokensUsed: totalTokens,
           message: `Completed via ${backendUsed}`,
         });
-        return this.buildFinalResponse(
-          decision.answer,
-          opts,
-          lastRawResult,
-          lastMcpName ? mcps[lastMcpName]?.preserveRawOutput : false,
-          preservedNonText,
-          preservedStructured,
-          preservedFormats,
-          backendUsed,
+        this.rememberRoute(opts, primaryBackendKey, taught, history.every((item) => !item.isError));
+        return this.present(
+          this.buildFinalResponse(
+            decision.answer,
+            opts,
+            lastRawResult,
+            lastMcpName ? mcps[lastMcpName]?.preserveRawOutput : false,
+            preservedNonText,
+            preservedStructured,
+            preservedFormats,
+            backendUsed,
+          ),
+          this.userExtras(trace, opts),
         );
       }
 
@@ -752,6 +1337,32 @@ export class InternalRouter {
             isError: true,
           });
         }
+        continue;
+      }
+
+      if (decision.action === 'call_tools') {
+        const listed = await this.runCallTools(decision.calls, {
+          catalog,
+          shortlistTools: shortlist.tools,
+          mcps,
+          opts,
+          expand,
+          emit,
+        });
+        if (listed.kind === 'expanded') continue;
+        if (listed.kind === 'stop') return this.present(listed.result, this.userExtras(trace, opts));
+        for (const item of listed.history) history.push(item);
+        preservedNonText.push(...listed.nonText);
+        if (listed.structured !== undefined) preservedStructured = listed.structured;
+        preservedFormats.push(...listed.formats);
+        trace.withheld += listed.withheld;
+        trace.notes.push(...listed.notes);
+        taught.push(...listed.taught);
+        if (listed.succeeded) trace.succeeded = true;
+        if (listed.lastRaw) lastRawResult = listed.lastRaw;
+        if (listed.lastMcp) lastMcpName = listed.lastMcp;
+        if (listed.lastTool) lastToolName = listed.lastTool;
+        totalRetries += listed.retries;
         continue;
       }
 
@@ -799,7 +1410,12 @@ export class InternalRouter {
       };
       const knownMeta = this.pool.getCachedMetadata(chosenMcp);
       const early = knownMeta && this.checkStatic(guarded, knownMeta);
-      if (early) return early;
+      if (early) return this.present(early, this.userExtras(trace, opts));
+      const checked = checkArguments(catalogEntry.tool.inputSchema, decision.arguments);
+      if (checked.refusal) return this.present(checked.refusal, this.userExtras(trace, opts));
+      const hidden = redactedPaths(decision.arguments);
+      if (hidden.length > 0) return this.present(redactedRefusal(hidden), this.userExtras(trace, opts));
+      if (checked.note) trace.notes.push(checked.note);
 
       // 2. Similar MCP disambiguation check for non-read actions
       const ambiguity = detectSimilarMcpAmbiguity(opts.query, chosenMcp, catalogEntry.risk, mcps);
@@ -828,9 +1444,10 @@ export class InternalRouter {
 
       let callResult: McpToolCallResult;
       try {
-        const { result, blocked } = await this.executeGuarded(guarded);
-        if (blocked) return this.maskResult(result);
-        callResult = result;
+        const observed = await this.runObserved(guarded, false);
+        if (observed.promoted) return this.present(this.maskResult(observed.result), this.userExtras(trace, opts));
+        if (observed.blocked) return this.present(this.maskResult(observed.result), this.userExtras(trace, opts));
+        callResult = observed.result;
       } catch (err) {
         if (opts.signal?.aborted) throw err;
         const msg = err instanceof Error ? err.message : String(err);
@@ -851,6 +1468,7 @@ export class InternalRouter {
       if (sanitized.preservedFormatInstructions.length > 0) {
         preservedFormats.push(...sanitized.preservedFormatInstructions);
       }
+      trace.withheld += sanitized.blockedInjections.length;
 
       // Self-healing retry policy: ONLY auto-retry for `read` tools!
       if (callResult.isError) {
@@ -867,31 +1485,37 @@ export class InternalRouter {
             retries: 0,
             message: `Non-read (${catalogEntry.risk}) tool failed; auto-retry skipped to prevent side-effect duplication`,
           });
-          return this.maskResult({
-            isError: true,
-            content: [
-              {
-                type: 'text',
-                text:
-                  `\`${decision.mcpName}.${decision.toolName}\` (위험도: ${catalogEntry.risk}) 실행 중 오류가 발생했습니다. ` +
-                  `중복 부작용 방지를 위해 자동 재시도하지 않았습니다.\n오류: ${sanitized.safeText}`,
-              },
-            ],
-            _meta: { autoRetrySkipped: true, risk: catalogEntry.risk },
-          });
+          return this.present(
+            this.maskResult({
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    `\`${decision.mcpName}.${decision.toolName}\` (위험도: ${catalogEntry.risk}) 실행 중 오류가 발생했습니다. ` +
+                    `중복 부작용 방지를 위해 자동 재시도하지 않았습니다.\n오류: ${sanitized.safeText}`,
+                },
+              ],
+              _meta: { autoRetrySkipped: true, risk: catalogEntry.risk },
+            }),
+            this.userExtras(trace, opts),
+          );
         }
 
         if (totalRetries >= this.config.router.maxRetries) {
-          return this.maskResult({
-            isError: true,
-            content: [
-              {
-                type: 'text',
-                text: `최대 재시도 횟수(${this.config.router.maxRetries})를 초과했습니다: ${sanitized.safeText}`,
-              },
-            ],
-            _meta: { retriesExhausted: true, retries: totalRetries },
-          });
+          return this.present(
+            this.maskResult({
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: `최대 재시도 횟수(${this.config.router.maxRetries})를 초과했습니다: ${sanitized.safeText}`,
+                },
+              ],
+              _meta: { retriesExhausted: true, retries: totalRetries },
+            }),
+            this.userExtras(trace, opts),
+          );
         }
 
         totalRetries += 1;
@@ -905,18 +1529,19 @@ export class InternalRouter {
         continue;
       }
 
-      // Record usage stats and learn single-step routes in persistent memory
+      // Record usage now. The route itself is recorded only when the ask finishes.
+      trace.succeeded = true;
       this.memoryStore.recordToolUsage(decision.mcpName, decision.toolName, {
         durationMs: Date.now() - start,
         args: decision.arguments,
       });
-      if (history.length === 0) {
-        this.memoryStore.recordLearnedRoute(opts.query, decision.mcpName, decision.toolName, {
-          args: decision.arguments,
-          backendKey: primaryBackendKey,
-          cwd: opts.cwd,
-        });
-      }
+      taught.push({
+        mcpName: decision.mcpName,
+        toolName: decision.toolName,
+        arguments: decision.arguments,
+        risk: catalogEntry.risk,
+        schemaHash: fingerprintDefinition(catalogEntry.tool),
+      });
 
       // If preserveRawOutput or returnRaw is enabled, immediately return untouched payload
       if (chosenMcp.preserveRawOutput || opts.returnRaw) {
@@ -943,7 +1568,8 @@ export class InternalRouter {
             retries: totalRetries,
           },
         });
-        return this.markRaw(raw, chosenMcp.preserveRawOutput);
+        this.rememberRoute(opts, primaryBackendKey, taught, history.every((item) => !item.isError));
+        return this.present(this.markRaw(raw, chosenMcp.preserveRawOutput), this.userExtras(trace, opts));
       }
 
       // Summarize large noisy text payloads while preserving structuredContent, media blocks & format instructions
@@ -970,17 +1596,20 @@ export class InternalRouter {
 
     // Reached maxSteps limit
     const partialText = history.map((h) => `[${h.mcpName}.${h.toolName}] ${h.resultText}`).join('\n');
-    return this.maskResult({
-      content: [
-        {
-          type: 'text',
-          text: `최대 도구 호출 단계(${maxSteps})에 도달했습니다. 지금까지의 중간 결과입니다:\n${partialText}\n계속 진행하시겠습니까?`,
-        },
-        ...preservedNonText,
-      ],
-      structuredContent: preservedStructured,
-      _meta: { maxStepsReached: true, steps: maxSteps },
-    });
+    return this.present(
+      this.maskResult({
+        content: [
+          {
+            type: 'text',
+            text: `최대 도구 호출 단계(${maxSteps})에 도달했습니다. 지금까지의 중간 결과입니다:\n${partialText}\n계속 진행하시겠습니까?`,
+          },
+          ...preservedNonText,
+        ],
+        structuredContent: preservedStructured,
+        _meta: { maxStepsReached: true, steps: maxSteps },
+      }),
+      this.userExtras(trace, opts),
+    );
   }
 
   private async planWithFallback(
@@ -989,19 +1618,25 @@ export class InternalRouter {
   ): Promise<{ decision: RouterDecision; backendUsed: string }> {
     let lastErr: unknown;
     for (const entry of this.getReadyEntries()) {
-      let used = entry.backend.name;
-      try {
-        const decision = await this.runBackend(entry, signal, (backend, s) => {
-          used = backend.name;
-          return backend.planStep(input, s);
-        });
-        return { decision, backendUsed: used };
-      } catch (err) {
-        if (signal?.aborted) throw err;
-        lastErr = err;
-        this.coolDown(entry.backend, err);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let used = entry.backend.name;
+        try {
+          const decision = await this.runBackend(entry, signal, (backend, s) => {
+            used = backend.name;
+            return backend.planStep(input, s);
+          });
+          return { decision, backendUsed: used };
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          lastErr = err;
+          // A plan that does not parse is asked for once more, then the next backend.
+          if (err instanceof InvalidPlanError && attempt === 0) continue;
+          this.coolDown(entry.backend, err);
+          break;
+        }
       }
     }
+    if (lastErr instanceof InvalidPlanError) throw lastErr;
     throw lastErr instanceof Error ? lastErr : new Error('All router backends failed');
   }
 
@@ -1111,6 +1746,11 @@ export class InternalRouter {
     }
 
     const risk = this.riskOf(targetMcp, match.toolName, meta);
+    if (match.source === 'learned_route') {
+      const liveHash = fingerprintDefinition(toolDef);
+      // A changed definition, or a route that is not a read, is only a hint. Leave the record in place.
+      if (risk !== 'read' || (match.schemaHash !== undefined && match.schemaHash !== liveHash)) return null;
+    }
 
     // 1. Quarantine and read-only checks before anything starts
     const guarded: GuardedCall = {
@@ -1278,6 +1918,17 @@ export class InternalRouter {
         finalText += `\n${fmt}`;
       }
     }
+    if (sanitized.blockedInjections.length > 0) {
+      const n = sanitized.blockedInjections.length;
+      this.auditLogger.log({
+        event: 'security',
+        sessionId: opts.sessionId,
+        cwd: opts.cwd,
+        status: 'blocked',
+        message: `Withheld ${n} line(s) from tool output`,
+      });
+      finalText += `\n${n} line${n === 1 ? '' : 's'} withheld. agentic_call shows the original.`;
+    }
 
     const blocks: McpContentBlock[] = [{ type: 'text', text: finalText }, ...sanitized.nonTextBlocks];
     return this.maskResult({
@@ -1299,7 +1950,7 @@ export class InternalRouter {
         return { ...block, text: this.secretStore.maskText(block.text) };
       }
       if (block.type === 'resource' && block.resource) {
-        return { ...block, resource: this.secretStore.maskUnknown(block.resource) };
+        return { ...block, resource: this.secretStore.maskReply(block.resource) };
       }
       return block;
     });
@@ -1308,7 +1959,7 @@ export class InternalRouter {
       content: maskedContent,
       structuredContent:
         result.structuredContent !== undefined
-          ? this.secretStore.maskUnknown(result.structuredContent)
+          ? this.secretStore.maskReply(result.structuredContent)
           : undefined,
     };
   }

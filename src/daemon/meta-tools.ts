@@ -95,6 +95,13 @@ export const META_TOOLS: McpToolDefinition[] = [
           type: 'string',
           description: 'Current project working directory for project-scoped MCP resolution.',
         },
+        background: {
+          type: 'boolean',
+          description: 'Return a job id at once and keep the call running. Poll with agentic_call(job). Also for a batch or a macro.',
+        },
+        job: { type: 'string', description: 'Job id from a background call. Returns its state, or the result once it has finished.' },
+        waitMs: { type: 'number', description: 'With job: wait up to this many milliseconds for the job to finish.' },
+        cancel: { type: 'boolean', description: 'With job: cancel that job.' },
       },
     },
     annotations: {
@@ -198,7 +205,10 @@ export const META_TOOLS: McpToolDefinition[] = [
       properties: {
         mcp: { type: 'string', description: 'Sub-MCP to look at.' },
         tool: { type: 'string', description: 'Tool whose full definition and inputSchema to return.' },
-        query: { type: 'string', description: 'Words to search for in tool names, arguments and descriptions.' },
+        query: {
+          type: 'string',
+          description: 'Words to search for in tool names, arguments and descriptions. English words work best.',
+        },
         detail: {
           type: 'string',
           enum: ['names', 'tools', 'full'],

@@ -150,6 +150,8 @@ export interface DaemonConfig {
   maxCallDurationMs: number;
   /** How long a stopping daemon waits for running calls. */
   drainTimeoutMs: number;
+  /** Background jobs inside agentic_call that may run at once. */
+  maxBackgroundJobs: number;
   handoff: HandoffConfig;
   capturedPath?: string;
   httpBridge: HttpBridgeConfig;
@@ -228,6 +230,10 @@ export interface CachedToolMetadata {
   projectRoot?: string;
   /** Server features from initialize: 'resources', 'prompts'. */
   features?: string[];
+  /** initialize `instructions` from the server, kept only when they are not poisoned. */
+  serverInstructions?: string;
+  /** The server's instructions looked like an instruction to the model and were withheld. */
+  serverInstructionsWithheld?: boolean;
   /** Tools withheld because their definition carries instructions aimed at the model. */
   quarantined?: Record<string, QuarantineRecord>;
   /** Fingerprints of flagged definitions the user approved. */
@@ -327,7 +333,7 @@ export interface ToolUsageMemory {
 }
 
 export interface RouteMemoryEntry {
-  key: string; // normalized query
+  key: string; // normalized query, plus context when the ask had one
   tokens: string[];
   mcpName: string;
   toolName: string;
@@ -336,6 +342,13 @@ export interface RouteMemoryEntry {
   lastBackend?: string;
   cwd?: string;
   lastUsedAt: string;
+  /** Present only for routes recorded with the facts a fast path needs. Older entries omit them. */
+  risk?: RiskLevel;
+  singleStep?: boolean;
+  finished?: boolean;
+  schemaHash?: string;
+  /** A stored argument was masked. Such a route is never replayed. */
+  masked?: boolean;
 }
 
 /** A saved list of batch steps. Arguments may hold `$param` and `$template` placeholders. */

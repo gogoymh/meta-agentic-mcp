@@ -20,6 +20,8 @@ import {
   isPoisonedDefinition,
   RiskClassifierFn,
 } from '../security/risk-labeler.js';
+import { joinText } from '../router/results.js';
+import { reviewServerInstructions } from '../daemon/instructions.js';
 import { displaySafe } from '../util/display.js';
 import { closestNames } from '../util/similar.js';
 import { McpFeature, McpRpcError, ProgressUpdate, RequestOptions, SubMcpClient } from './client-interface.js';
@@ -89,6 +91,17 @@ export interface PoolInstance {
   lastError?: string;
   idleWaiters: Array<() => void>;
   featureLists: Map<McpFeature, { at: number; listing: FeatureListing }>;
+  /** Set when the owning session left while a call was still running. */
+  closeWhenIdle?: boolean;
+}
+
+export interface StartFailure {
+  mcpName: string;
+  reason: string;
+  attempts: number;
+  failedAt: number;
+  /** Ask skips this MCP until then. A direct call may retry after about 10s. */
+  nextTryAt: number;
 }
 
 export interface PoolStatusSnapshot {
@@ -119,6 +132,10 @@ export class SubMcpPool {
   private onToolsChanged?: (mcpName: string) => void;
   private onQuarantine?: (mcp: SubMcpConfig, records: Record<string, QuarantineRecord>) => void;
   private readonly launchChecks = new Map<string, { launch: string; at: number; result: LaunchCheck }>();
+  private readonly startFailures = new Map<string, StartFailure>();
+  private readonly DIRECT_RETRY_MS = 10_000;
+  private readonly ASK_COOLDOWN_MS = 30_000;
+  private readonly ASK_COOLDOWN_MAX_MS = 5 * 60_000;
 
   constructor(
     config: AgenticConfig,
@@ -155,7 +172,51 @@ export class SubMcpPool {
   public updateConfig(config: AgenticConfig): void {
     this.config = config;
     this.launchChecks.clear();
+    this.startFailures.clear();
     this.background(this.closeUntrustedInstances(), 'closing sub-MCPs after a config change');
+  }
+
+  public startFailure(mcpName: string): StartFailure | undefined {
+    return this.startFailures.get(mcpName);
+  }
+
+  public listStartFailures(): StartFailure[] {
+    return [...this.startFailures.values()];
+  }
+
+  /** A direct call retries after a short pause. Until then it gets the last reason at once. */
+  public directStartBlock(mcpName: string, now = Date.now()): string | undefined {
+    const failure = this.startFailures.get(mcpName);
+    if (!failure || now >= failure.failedAt + this.DIRECT_RETRY_MS) return undefined;
+    return failure.reason;
+  }
+
+  /** Ask skips a failing sub-MCP until a growing cooldown (about 30s, at most 5min) has passed. */
+  public askSkips(mcpName: string, now = Date.now()): StartFailure | undefined {
+    const failure = this.startFailures.get(mcpName);
+    if (!failure || now >= failure.nextTryAt) return undefined;
+    return failure;
+  }
+
+  private noteStartFailure(mcpName: string, reason: string): void {
+    const prev = this.startFailures.get(mcpName);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    const cooldown = Math.min(this.ASK_COOLDOWN_MAX_MS, this.ASK_COOLDOWN_MS * 2 ** (attempts - 1));
+    const now = Date.now();
+    this.startFailures.set(mcpName, {
+      mcpName,
+      reason,
+      attempts,
+      failedAt: now,
+      nextTryAt: now + cooldown,
+    });
+    if (!prev || prev.reason !== reason) {
+      this.auditLogger.log({ event: 'healthcheck', mcpName, status: 'error', message: reason });
+    }
+  }
+
+  private clearStartFailure(mcpName: string): void {
+    this.startFailures.delete(mcpName);
   }
 
   /** For work nobody waits for: a failure is logged instead of ending the process. */
@@ -360,7 +421,7 @@ export class SubMcpPool {
       return new HttpMcpClient(mcp, headers, { secretStore: this.secretStore });
     }
     const env = this.secretStore.buildIsolatedEnv(mcp, this.config.daemon.capturedPath);
-    return new StdioMcpClient(mcp, env, effectiveCwd ?? mcp.projectRoot);
+    return new StdioMcpClient(mcp, env, effectiveCwd ?? mcp.projectRoot, this.config.daemon.cacheDir);
   }
 
   /**
@@ -401,12 +462,13 @@ export class SubMcpPool {
 
     const connectPromise = (async (): Promise<PoolInstance> => {
       const client = this.createClient(mcp, opts?.cwd);
-      await client.connect(mcp.callTimeoutMs ?? this.config.daemon.defaultCallTimeoutMs);
       try {
+        await client.connect(mcp.callTimeoutMs ?? this.config.daemon.defaultCallTimeoutMs);
         // Scan the definitions before anyone can reach the instance.
         await this.refreshMetadataFromClient(mcp, client);
       } catch (err) {
-        await client.close();
+        // A start that hangs or exits still owns a process group. Close it before the error surfaces.
+        await client.close().catch(() => undefined);
         throw err;
       }
       const inst = this.createInstance(key, mcp, client, {
@@ -419,10 +481,22 @@ export class SubMcpPool {
 
     this.pendingConnects.set(key, connectPromise);
     try {
-      return await connectPromise;
+      const inst = await connectPromise;
+      this.clearStartFailure(mcpName);
+      return inst;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.noteStartFailure(mcpName, message);
+      throw err;
     } finally {
       this.pendingConnects.delete(key);
     }
+  }
+
+  public hasInFlight(): boolean {
+    if (this.pendingConnects.size > 0) return true;
+    for (const inst of this.instances.values()) if (inst.inFlight > 0) return true;
+    return false;
   }
 
   private createInstance(
@@ -517,6 +591,13 @@ export class SubMcpPool {
       scope: mcp.scope ?? 'global',
       projectRoot: mcp.projectRoot,
       features: client.getFeatures(),
+      ...(() => {
+        const reviewed = reviewServerInstructions(client.getInstructions());
+        return {
+          ...(reviewed.text ? { serverInstructions: reviewed.text } : {}),
+          ...(reviewed.withheld ? { serverInstructionsWithheld: true } : {}),
+        };
+      })(),
       ...(client.getDroppedToolCount() > 0 ? { droppedTools: client.getDroppedToolCount() } : {}),
       quarantined,
       acceptedFingerprints,
@@ -608,6 +689,8 @@ export class SubMcpPool {
       /** Set for steps of a saved macro, which need no suggestion to save them. */
       viaMacro?: boolean;
       gate?: CallGate;
+      promoteOnShortTimeout?: boolean;
+      onPromote?: () => AbortSignal | undefined;
     },
   ): Promise<McpToolCallResult> {
     let start = Date.now();
@@ -644,10 +727,13 @@ export class SubMcpPool {
         // Asked for even when the client wants none: a tool that reports progress is not stuck.
         onProgress: opts?.onProgress ?? (() => {}),
         reverseHandler: opts?.reverseHandler,
+        promoteOnShortTimeout: opts?.promoteOnShortTimeout,
+        onPromote: opts?.onPromote,
       });
       inst.lastUsedAt = Date.now();
       const droppedBlocks = result._meta?.droppedContentBlocks;
       const riskLevel = this.toolCache[inst.cacheKey]?.riskLabels[toolName];
+      const errorText = result.isError ? this.secretStore.maskText(joinText(result)).slice(0, 300) : undefined;
       this.auditLogger.log({
         event: 'tool_call',
         sessionId: opts?.sessionId,
@@ -657,7 +743,11 @@ export class SubMcpPool {
         riskLevel,
         status: result.isError ? 'error' : 'ok',
         durationMs: Date.now() - start,
-        ...(droppedBlocks ? { message: `Dropped ${droppedBlocks} malformed content block(s)` } : {}),
+        ...(errorText
+          ? { message: errorText }
+          : droppedBlocks
+            ? { message: `Dropped ${droppedBlocks} malformed content block(s)` }
+            : {}),
         ...(opts?.viaMacro ? { details: { macro: true } } : {}),
       });
       return result;
@@ -687,6 +777,16 @@ export class SubMcpPool {
     if (inst.inFlight === 0 && inst.idleWaiters.length > 0) {
       for (const w of inst.idleWaiters.splice(0)) w();
     }
+    if (inst.inFlight === 0 && inst.closeWhenIdle) {
+      inst.closeWhenIdle = false;
+      void this.closeInstance(inst);
+    }
+  }
+
+  private async closeInstance(inst: PoolInstance): Promise<void> {
+    inst.state = 'closed';
+    this.instances.delete(inst.key);
+    await inst.client.close();
   }
 
   /**
@@ -863,12 +963,17 @@ export class SubMcpPool {
   public async releaseSession(sessionId: string): Promise<string[]> {
     const released: string[] = [];
     for (const [key, inst] of this.instances.entries()) {
-      if (inst.sessionId === sessionId) {
-        inst.state = 'closed';
-        await inst.client.close();
-        this.instances.delete(key);
-        released.push(key);
+      if (inst.sessionId !== sessionId) continue;
+      if (inst.inFlight > 0) {
+        // A job with this session's sub-MCP finishes first, then the instance is released.
+        inst.closeWhenIdle = true;
+        continue;
       }
+      inst.state = 'closed';
+      // Drop it before the process-group stop, which waits out the stdin/SIGTERM sequence.
+      this.instances.delete(key);
+      await inst.client.close();
+      released.push(key);
     }
     return released;
   }

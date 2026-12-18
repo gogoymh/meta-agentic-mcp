@@ -85,6 +85,7 @@ export function createDefaultConfig(
       defaultCallTimeoutMs: 30_000,
       maxCallDurationMs: 30 * 60 * 1000,
       drainTimeoutMs: 60_000,
+      maxBackgroundJobs: 8,
       handoff: { enabled: true, checkIntervalMs: 30_000, settleMs: 20_000, idleMs: 15 * 60 * 1000 },
       capturedPath: process.env.PATH,
       httpBridge: {
