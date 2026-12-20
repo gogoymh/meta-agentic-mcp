@@ -5,6 +5,8 @@
 <br />
 
 # meta-agentic-mcp
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-gogoymh-meta-agentic-mcp-b8450c56/badge.svg)](https://www.tensorblock.co/mcp/servers/github-gogoymh-meta-agentic-mcp-b8450c56)
+
 
 **One MCP hub for every AI client — no session restarts for new tools, a hard limit on context per reply, approvals kept out of chat.**  
 Connect **any standard MCP client** to a single shared local daemon that exposes just **4 meta-tools**, routes requests through a pluggable lightweight AI, and protects every call with out-of-band secrets, per-MCP env isolation, approvals that are not given in chat, project trust, and quarantine of poisoned tools.
