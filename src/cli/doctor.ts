@@ -8,6 +8,11 @@ import type { HubHealth } from '../daemon/ipc-client.js';
 import { describeBuild, installedBuild } from '../util/build-info.js';
 import { displaySafe } from '../util/display.js';
 import { checkLaunch, describeWorktree } from '../mcp/launch-check.js';
+import {
+  HIGH_ERROR_RATE_MIN_CALLS,
+  HIGH_ERROR_RATE_THRESHOLD,
+  HIGH_LATENCY_WARN_MS,
+} from '../daemon/status.js';
 import type { SourceState } from '../updater/install-source.js';
 
 export type HealthLight = 'green' | 'yellow' | 'red';
@@ -330,6 +335,13 @@ export function runDoctor(homeDir?: string, cwd?: string, live?: HubHealth | nul
         }
       } else {
         const launch = checkLaunch(mcp, secrets.buildIsolatedEnv(mcp, config.daemon.capturedPath).PATH);
+        const metric = live?.mcpMetrics?.find((m) => m.mcpName === mcp.name);
+        const slowOrErrorProne =
+          metric !== undefined &&
+          metric.calls > 0 &&
+          (metric.avgDurationMs >= HIGH_LATENCY_WARN_MS ||
+            (metric.calls >= HIGH_ERROR_RATE_MIN_CALLS &&
+              metric.errors / metric.calls >= HIGH_ERROR_RATE_THRESHOLD));
         checks.push(
           launch.problem
             ? {
@@ -345,22 +357,34 @@ export function runDoctor(homeDir?: string, cwd?: string, live?: HubHealth | nul
                   message: describeWorktree(mcp, launch.worktree),
                   fixCommand: `Point ${mcp.name} at a folder that stays, in ${store.configPath}`,
                 }
-              : (live?.startFailures ?? []).some((f) => f.mcpName === mcp.name)
+              : metric?.circuitState === 'open'
                 ? {
                     component: `mcp:${mcp.name}`,
-                    status: 'yellow',
-                    message: (() => {
-                      const failure = live?.startFailures?.find((f) => f.mcpName === mcp.name);
-                      return failure
-                        ? `Failing: ${failure.reason} Next try ${new Date(failure.nextTryAt).toISOString()}.`
-                        : 'Failing to start';
-                    })(),
+                    status: 'red',
+                    message: `Circuit breaker open (${metric.consecutiveTransportFailures} consecutive transport failures, avg ${metric.avgDurationMs}ms): ${displaySafe(metric.lastError ?? 'transport failure', 240)} (open until ${metric.circuitOpenUntil})`,
                   }
-                : {
-                    component: `mcp:${mcp.name}`,
-                    status: 'green',
-                    message: `Configured (${mcp.transport}, autoUpdate=${mcp.autoUpdate}, mode=${mcp.sessionMode})`,
-                  },
+                : (live?.startFailures ?? []).some((f) => f.mcpName === mcp.name)
+                  ? {
+                      component: `mcp:${mcp.name}`,
+                      status: 'yellow',
+                      message: (() => {
+                        const failure = live?.startFailures?.find((f) => f.mcpName === mcp.name);
+                        return failure
+                          ? `Failing: ${failure.reason} Next try ${new Date(failure.nextTryAt).toISOString()}.`
+                          : 'Failing to start';
+                      })(),
+                    }
+                  : slowOrErrorProne && metric
+                    ? {
+                        component: `mcp:${mcp.name}`,
+                        status: 'yellow',
+                        message: `Degraded (${metric.calls} calls, ${metric.errors} errors, avg ${metric.avgDurationMs}ms, max ${metric.maxDurationMs}ms)${metric.lastError ? `: ${displaySafe(metric.lastError, 180)}` : ''}`,
+                      }
+                    : {
+                        component: `mcp:${mcp.name}`,
+                        status: 'green',
+                        message: `Configured (${mcp.transport}, autoUpdate=${mcp.autoUpdate}, mode=${mcp.sessionMode})`,
+                      },
         );
       }
     }

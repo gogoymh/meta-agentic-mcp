@@ -823,15 +823,21 @@ export class CliBackend implements RouterBackend {
   private invokeCli(prompt: string, signal?: AbortSignal): Promise<string> {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
-        reject(new Error('Request cancelled'));
+        reject(signal.reason instanceof Error ? signal.reason : new Error('Request cancelled'));
         return;
       }
       const cmd = this.cfg.cliCommand ?? this.defaultCommand();
       const args = this.defaultArgs();
+      const timeoutMs = this.cfg.timeoutMs && this.cfg.timeoutMs > 0 ? this.cfg.timeoutMs : 60_000;
+      const killGraceMs = 2_000;
       if (this.workDir) fs.mkdirSync(this.workDir, { recursive: true, mode: 0o700 });
       const child = spawn(cmd, args, { cwd: this.workDir, stdio: ['pipe', 'pipe', 'pipe'] });
       let stdout = '';
       let stderr = '';
+      let settled = false;
+      let exited = false;
+      let killTimer: NodeJS.Timeout | undefined;
+
       child.stdout.setEncoding('utf8');
       child.stderr.setEncoding('utf8');
       child.stdout.on('data', (chunk: string) => {
@@ -841,34 +847,77 @@ export class CliBackend implements RouterBackend {
         stderr += chunk;
       });
 
-      const onAbort = () => {
+      const terminateChild = () => {
+        if (exited) return;
         try {
           child.kill('SIGTERM');
         } catch {
           // ignore
         }
-        reject(new Error('Request cancelled'));
+        if (!killTimer) {
+          killTimer = setTimeout(() => {
+            if (!exited) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                // ignore
+              }
+            }
+          }, killGraceMs);
+          killTimer.unref();
+        }
+      };
+
+      const finish = (err?: Error, value?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (err) reject(err);
+        else resolve(value ?? '');
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        terminateChild();
+        finish(new Error(`Local CLI router "${cmd}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timeoutTimer.unref();
+
+      const onAbort = () => {
+        terminateChild();
+        const reason = signal?.reason;
+        finish(
+          reason instanceof Error && /timed out/i.test(reason.message)
+            ? reason
+            : new Error('Request cancelled'),
+        );
       };
       if (signal) {
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
       child.on('error', (err) => {
-        if (signal) signal.removeEventListener('abort', onAbort);
-        reject(new Error(`Local CLI router "${cmd}" failed to spawn: ${err.message}`));
+        exited = true;
+        if (killTimer) clearTimeout(killTimer);
+        finish(new Error(`Local CLI router "${cmd}" failed to spawn: ${err.message}`));
       });
 
       child.on('close', (code) => {
-        if (signal) signal.removeEventListener('abort', onAbort);
+        exited = true;
+        if (killTimer) clearTimeout(killTimer);
         if (code !== 0) {
           // Some CLIs report failures on stdout and leave stderr empty.
           const detail = [stderr, stdout].map((t) => t.trim().slice(-500)).filter(Boolean).join(' | ');
           const message = `Local CLI router "${cmd}" exited with code ${code}: ${detail}`;
           const model = this.cfg.cliArgs ? undefined : configuredModel(this.cfg);
-          reject(model && isModelUnavailable(detail, model) ? new ModelUnavailableError(message, model) : new Error(message));
+          finish(
+            model && isModelUnavailable(detail, model)
+              ? new ModelUnavailableError(message, model)
+              : new Error(message),
+          );
           return;
         }
-        resolve(stdout.trim());
+        finish(undefined, stdout.trim());
       });
 
       // A CLI that exits before reading the prompt breaks the pipe; 'close' reports the reason.
@@ -878,6 +927,8 @@ export class CliBackend implements RouterBackend {
     });
   }
 }
+
+export { CliBackend as LocalCliBackend };
 
 /**
  * Deterministic lightweight local fallback router.

@@ -16,9 +16,11 @@ export interface ArgCheck {
   refusal?: McpToolCallResult;
 }
 
-/** A batch reference. Its value is not known until that step has run. */
+/** A batch or forEach runtime reference. Its value is not known until that step has run. */
 export function isStepRef(value: unknown): boolean {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && '$from' in (value as object);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return '$from' in obj || '$item' in obj || '$index' in obj;
 }
 
 function allowsAdditional(schema: Record<string, unknown> | undefined): boolean {
@@ -70,6 +72,7 @@ export function checkArguments(
   schema: Record<string, unknown> | undefined,
   args: Record<string, unknown>,
 ): ArgCheck {
+  if (isStepRef(args)) return { ok: true };
   const declared = declaredNames(schema);
   const given = new Set(Object.keys(args));
   const unknown = [...given].filter((name) => !declared.includes(name));

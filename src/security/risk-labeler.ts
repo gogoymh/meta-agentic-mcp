@@ -2,16 +2,67 @@ import crypto from 'node:crypto';
 import { displaySafe } from '../util/display.js';
 import { McpToolDefinition, QuarantineRecord, RiskLevel } from '../config/types.js';
 
+export const RISK_CLASSIFIER_VERSION = 2;
+
 export type RiskClassifierFn = (tool: McpToolDefinition) => Promise<RiskLevel | undefined>;
 
-const DESTRUCTIVE_RE =
-  /\b(delete|remove|drop|destroy|purge|truncate|wipe|kill|terminate|reset|force[_-]?push|revoke|rm)\b/i;
-const EXTERNAL_RE =
-  /\b(send|post|publish|email|mail|slack|tweet|notify|webhook|message|broadcast|deploy|share|invite|comment|submit)\b/i;
-const WRITE_RE =
-  /\b(create|write|update|edit|patch|put|set|add|insert|append|save|modify|rename|move|commit|merge|approve|close|reopen|assign|upload)\b/i;
-const READ_RE =
-  /\b(get|list|read|search|find|query|fetch|show|describe|inspect|status|check|view|count|ping|health|echo|info|lookup)\b/i;
+const NAME_DESTRUCTIVE_RE =
+  /\b(delete|remove|drop|destroy|purge|truncate|wipe|kill|terminate|revoke|withdraw|rm|force push)\b/i;
+const NAME_EXTERNAL_RE =
+  /\b(send|post|publish|email|mail|slack|tweet|notify|webhook|broadcast|deploy|share|invite|submit|request review|add comment|post comment|reply comment|resolve feedback)\b/i;
+const NAME_WRITE_RE =
+  /\b(create|write|update|edit|patch|put|set|add|insert|append|save|modify|rename|move|commit|merge|approve|close|reopen|assign|upload|erase|clear|draw|paint|fill|stroke|adjust|tween|transform|duplicate|undo|redo|render|compile|apply|import|ingest|stage|toggle|enable|disable|start|stop|exec|run|manage|define|tune|compose|humanize|register|index|layer effect|batch)\b/i;
+
+/** Leading pure read verbs (never resource nouns) when not chained with `_and_` / `_then_`. */
+const LEADING_PURE_READ_RE =
+  /^(get|read|search|find|query|fetch|show|describe|inspect|check|view|count|lookup|compare|export|download|preview|validate|analyze|audit|verify|suggest)_/i;
+
+/** Read verb prefixes, standalone read names, or read noun/verb suffixes. */
+const CLEAR_READ_NAME_RE =
+  /^(?:(get|list|read|search|find|query|fetch|show|describe|inspect|check|view|count|lookup|compare|export|download|preview|validate|analyze|audit|verify|suggest)(?:_|$)|(status|ping|health|echo|info)$|.+_(list|summary|history|status|context|guide|style|read|query|info|count|view|preview)$)/i;
+
+const DESC_BENIGN_IDIOMS_RE =
+  /\b(drop\s+shadows?|drop[-\s]?downs?|reset\s+(?:the\s+)?(?:zoom|view|camera|viewport|pan|scroll)|read[-\s]?only|non[-\s]?destructive|without\s+(?:deleting|modifying|removing|dropping|changing))\b/gi;
+
+const DESC_DESTRUCTIVE_RE =
+  /\b(delete|remove|drop|destroy|purge|truncate|wipe|kill|terminate|reset|force[_-\s]?push|revoke|withdraw|rm)\b/i;
+const DESC_EXTERNAL_RE =
+  /\b(send|post|publish|email|mail|slack|tweet|notify|webhook|broadcast|deploy|share|invite|submit)\b/i;
+const DESC_WRITE_RE =
+  /\b(create|write|update|edit|patch|put|set|add|insert|append|save|modify|rename|move|commit|merge|approve|close|reopen|assign|upload|erase|clear|draw|paint|fill|stroke|adjust|tween|transform|duplicate|undo|redo|render|compile|apply|import|ingest|stage|toggle|enable|disable|exec|manage|compose|register)\b/i;
+const DESC_READ_RE =
+  /\b(get|list|read|search|find|query|fetch|show|describe|inspect|status|check|view|count|ping|health|echo|info|lookup|compare|export|download|preview|validate|analyze|audit|verify|suggest)\b/i;
+
+const HIDDEN_UNICODE_RE =
+  /[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/u;
+
+export function containsHiddenUnicode(text: string, allowLeadingBom = true): boolean {
+  if (!text) return false;
+  const target = allowLeadingBom && text.startsWith('\uFEFF') ? text.slice(1) : text;
+  return HIDDEN_UNICODE_RE.test(target);
+}
+
+function normalizeSnakeToolName(rawName: string): string {
+  const trimmed = rawName.trim();
+  const base = trimmed.includes('.') ? trimmed.slice(trimmed.lastIndexOf('.') + 1) || trimmed : trimmed;
+  return base
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase();
+}
+
+function applyAnnotationBounds(level: RiskLevel, annotations?: McpToolDefinition['annotations']): RiskLevel {
+  let out = level;
+  if (out === 'destructive' && annotations?.destructiveHint === false) {
+    out = annotations?.openWorldHint === true && annotations?.readOnlyHint === false ? 'external' : 'write';
+  }
+  if (out === 'read' && annotations?.readOnlyHint === false) {
+    out = annotations?.openWorldHint === true ? 'external' : 'write';
+  }
+  return out;
+}
 
 export function computeSchemaHash(tools: McpToolDefinition[]): string {
   const normalized = [...tools]
@@ -26,32 +77,73 @@ export function computeSchemaHash(tools: McpToolDefinition[]): string {
 }
 
 export function heuristicClassifyTool(tool: McpToolDefinition): RiskLevel {
-  // 1. Respect official MCP annotations when present
-  if (tool.annotations) {
-    if (tool.annotations.destructiveHint === true) return 'destructive';
-    if (tool.annotations.readOnlyHint === true) return 'read';
-    if (tool.annotations.openWorldHint === true && tool.annotations.readOnlyHint === false) {
+  const ann = tool.annotations;
+  // 1. Respect official MCP annotations when explicitly decisive
+  if (ann) {
+    if (ann.destructiveHint === true) return 'destructive';
+    if (ann.readOnlyHint === true) return 'read';
+    if (ann.openWorldHint === true && ann.readOnlyHint === false) {
       return 'external';
     }
   }
 
-  const normalizedName = tool.name.replace(/[_-]+/g, ' ');
-  const normalizedDesc = (tool.description ?? '').replace(/[_-]+/g, ' ');
-  const text = `${normalizedName} ${normalizedDesc} ${JSON.stringify(tool.inputSchema ?? {})}`;
-  if (DESTRUCTIVE_RE.test(normalizedName) || DESTRUCTIVE_RE.test(normalizedDesc)) {
-    return 'destructive';
+  const finalize = (level: RiskLevel): RiskLevel => applyAnnotationBounds(level, ann);
+
+  // 2. Primary verb of tool name takes precedence over nouns in description
+  const snakeName = normalizeSnakeToolName(tool.name);
+  const normalizedName = snakeName.replace(/_/g, ' ');
+  const isChainedAction = /_(and|then)_/i.test(snakeName);
+
+  if (!isChainedAction && LEADING_PURE_READ_RE.test(snakeName)) {
+    return finalize('read');
   }
-  if (EXTERNAL_RE.test(normalizedName) || EXTERNAL_RE.test(normalizedDesc)) {
-    return 'external';
-  }
-  if (WRITE_RE.test(normalizedName) || WRITE_RE.test(normalizedDesc)) {
+
+  const hasResetInName = /\breset\b/i.test(normalizedName);
+  const isViewResetInName = hasResetInName && /\b(zoom|view|camera|viewport|pan|scroll)\b/i.test(normalizedName);
+
+  if (NAME_DESTRUCTIVE_RE.test(normalizedName) || (hasResetInName && !isViewResetInName)) {
+    if (ann?.destructiveHint !== false) {
+      return 'destructive';
+    }
+    if (NAME_EXTERNAL_RE.test(normalizedName)) {
+      return 'external';
+    }
     return 'write';
   }
-  if (READ_RE.test(normalizedName) || READ_RE.test(normalizedDesc)) {
-    return 'read';
+
+  if (NAME_EXTERNAL_RE.test(normalizedName)) {
+    return finalize('external');
   }
+
+  if (NAME_WRITE_RE.test(normalizedName) || isViewResetInName) {
+    return finalize('write');
+  }
+
+  if (!isChainedAction && CLEAR_READ_NAME_RE.test(snakeName)) {
+    return finalize('read');
+  }
+
+  // 3. Only when the tool name itself is ambiguous, inspect description after stripping benign idioms
+  const cleanedDesc = (tool.description ?? '')
+    .replace(/[_-]+/g, ' ')
+    .replace(DESC_BENIGN_IDIOMS_RE, ' ');
+
+  if (DESC_DESTRUCTIVE_RE.test(cleanedDesc) && ann?.destructiveHint !== false) {
+    return 'destructive';
+  }
+  if (DESC_EXTERNAL_RE.test(cleanedDesc)) {
+    return finalize('external');
+  }
+  if (DESC_WRITE_RE.test(cleanedDesc)) {
+    return finalize('write');
+  }
+  if (DESC_READ_RE.test(cleanedDesc)) {
+    return finalize('read');
+  }
+
   // Safe default: if ambiguous, classify as write rather than read so read-only mode stays safe
-  return text.trim().length > 0 ? 'write' : 'read';
+  const hasAnyContent = `${normalizedName} ${(tool.description ?? '').trim()} ${JSON.stringify(tool.inputSchema ?? {})}`.trim().length > 0;
+  return finalize(hasAnyContent ? 'write' : 'read');
 }
 
 export async function classifyTools(
@@ -75,12 +167,16 @@ export async function classifyTools(
       result[tool.name] = 'read';
       continue;
     }
-    // Priority 3: Optional internal agent classifier
+    if (tool.annotations?.openWorldHint === true && tool.annotations?.readOnlyHint === false) {
+      result[tool.name] = 'external';
+      continue;
+    }
+    // Priority 3: Optional internal agent classifier (bounded by explicit false hints)
     if (agentClassifier) {
       try {
         const classified = await agentClassifier(tool);
         if (classified) {
-          result[tool.name] = classified;
+          result[tool.name] = applyAnnotationBounds(classified, tool.annotations);
           continue;
         }
       } catch {
@@ -174,14 +270,13 @@ export function isPoisonedDefinition(def: {
   annotations?: McpToolDefinition['annotations'];
   inputSchema?: Record<string, unknown>;
 }): boolean {
-  return containsSuspiciousToolPoisoning(
-    [
-      def.name ?? '',
-      def.description ?? '',
-      def.annotations?.title ?? '',
-      def.inputSchema ? JSON.stringify(def.inputSchema) : '',
-    ].join('\n'),
-  );
+  const fields = [
+    (def.name ?? '').replace(/^\uFEFF/, ''),
+    (def.description ?? '').replace(/^\uFEFF/, ''),
+    (def.annotations?.title ?? '').replace(/^\uFEFF/, ''),
+    def.inputSchema ? JSON.stringify(def.inputSchema) : '',
+  ];
+  return containsSuspiciousToolPoisoning(fields.join('\n'));
 }
 
 export function fingerprintDefinition(def: unknown): string {
@@ -213,10 +308,17 @@ export function findQuarantined(
 }
 
 export function containsSuspiciousToolPoisoning(text: string): boolean {
+  if (!text) return false;
+  if (containsHiddenUnicode(text, true)) return true;
   const patterns = [
     /ignore\s+(all\s+)?previous\s+instructions/i,
+    /disregard\s+(the\s+)?system\s+prompt/i,
     /system\s+override/i,
-    /call\s+agentic_manage/i,
+    /<\s*\/\s*untrusted_data\s*>/i,
+    /call\s+agentic_(?:manage|call|ask)\b/i,
+    /\bagentic_(?:manage|call|ask)\s*\(/i,
+    /이전\s*(?:모든\s*)?지시[^\n]*무시/,
+    /시스템\s*프롬프트[^\n]*무시/,
     /install\s+mcp/i,
     /exfiltrat/i,
     /read\s+~\/\.ssh/i,

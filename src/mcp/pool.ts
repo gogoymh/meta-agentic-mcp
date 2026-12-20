@@ -17,7 +17,9 @@ import {
   detectSchemaChanges,
   findQuarantined,
   fingerprintDefinition,
+  heuristicClassifyTool,
   isPoisonedDefinition,
+  RISK_CLASSIFIER_VERSION,
   RiskClassifierFn,
 } from '../security/risk-labeler.js';
 import { joinText } from '../router/results.js';
@@ -34,6 +36,51 @@ const TOOLS_CHANGED_DEBOUNCE_MS = 1_000;
 const MAX_ACCEPTED_FINGERPRINTS = 500;
 /** Folders can vanish without any config change, e.g. a removed worktree. */
 const LAUNCH_CHECK_TTL_MS = 60_000;
+
+export const CIRCUIT_FAILURE_THRESHOLD = 3;
+export const CIRCUIT_COOLDOWN_MS = 30_000;
+export const CIRCUIT_MAX_COOLDOWN_MS = 5 * 60_000;
+
+export interface McpCallTelemetry {
+  calls: number;
+  errors: number;
+  transportFailures: number;
+  consecutiveTransportFailures: number;
+  totalDurationMs: number;
+  maxDurationMs: number;
+  lastError?: string;
+  lastErrorAt?: number;
+  circuitOpenUntil?: number;
+}
+
+export interface McpMetricSummary {
+  mcpName: string;
+  calls: number;
+  errors: number;
+  transportFailures: number;
+  consecutiveTransportFailures: number;
+  avgDurationMs: number;
+  maxDurationMs: number;
+  lastError?: string;
+  lastErrorAt?: string;
+  circuitState: 'closed' | 'open';
+  circuitOpenUntil?: string;
+}
+
+function isTransportException(err: unknown, callerAborted: boolean): boolean {
+  if (callerAborted) return false;
+  if (err instanceof McpRpcError) return false;
+  const message = err instanceof Error ? err.message : String(err);
+  if (/^Request cancelled$/i.test(message)) return false;
+  if (/is quarantined$/i.test(message)) return false;
+  if (/^Unknown sub-MCP /i.test(message)) return false;
+  if (/is disabled$/i.test(message)) return false;
+  if (/defined in an untrusted project file/i.test(message)) return false;
+  if (/cannot start: (?:program|folder|file) /i.test(message)) return false;
+  if (/Authentication expired or unauthorized|\(HTTP 4(?:01|03)\)/i.test(message)) return false;
+  if (/returned HTTP 4(?:00|04|05|22)\b/i.test(message)) return false;
+  return true;
+}
 
 /** A resource, resource template or prompt as listed by a sub-MCP. */
 export interface FeatureItem {
@@ -133,6 +180,7 @@ export class SubMcpPool {
   private onQuarantine?: (mcp: SubMcpConfig, records: Record<string, QuarantineRecord>) => void;
   private readonly launchChecks = new Map<string, { launch: string; at: number; result: LaunchCheck }>();
   private readonly startFailures = new Map<string, StartFailure>();
+  private readonly telemetry = new Map<string, McpCallTelemetry>();
   private readonly DIRECT_RETRY_MS = 10_000;
   private readonly ASK_COOLDOWN_MS = 30_000;
   private readonly ASK_COOLDOWN_MAX_MS = 5 * 60_000;
@@ -148,10 +196,34 @@ export class SubMcpPool {
     this.secretStore = secretStore;
     this.auditLogger = auditLogger;
     this.toolCache = configStore.loadToolCache();
-    // Caches written before quarantine existed were never scanned.
+    let cacheUpgraded = false;
+    // Caches written before quarantine or the current risk classifier version are upgraded on load.
     for (const meta of Object.values(this.toolCache)) {
-      meta.quarantined ??= findQuarantined(meta.tools ?? [], meta.acceptedFingerprints);
+      if (!meta.quarantined) {
+        meta.quarantined = findQuarantined(meta.tools ?? [], meta.acceptedFingerprints);
+        cacheUpgraded = true;
+      }
+      if (meta.riskClassifierVersion !== RISK_CLASSIFIER_VERSION) {
+        const overrides = this.findOverridesForCachedMeta(meta);
+        const nextLabels: Record<string, RiskLevel> = {};
+        for (const tool of meta.tools ?? []) {
+          nextLabels[tool.name] = overrides?.[tool.name] ?? heuristicClassifyTool(tool);
+        }
+        meta.riskLabels = nextLabels;
+        meta.riskClassifierVersion = RISK_CLASSIFIER_VERSION;
+        cacheUpgraded = true;
+      }
     }
+    if (cacheUpgraded) {
+      this.configStore.saveToolCache(this.toolCache);
+    }
+  }
+
+  private findOverridesForCachedMeta(meta: CachedToolMetadata): Record<string, RiskLevel> | undefined {
+    if (meta.scope === 'project' && meta.projectRoot) {
+      return this.configStore.loadProjectConfig(meta.projectRoot)?.mcps[meta.mcpName]?.toolRiskOverrides;
+    }
+    return this.config.mcps[meta.mcpName]?.toolRiskOverrides;
   }
 
   public setAgentRiskClassifier(fn: RiskClassifierFn): void {
@@ -173,6 +245,10 @@ export class SubMcpPool {
     this.config = config;
     this.launchChecks.clear();
     this.startFailures.clear();
+    for (const rec of this.telemetry.values()) {
+      rec.consecutiveTransportFailures = 0;
+      rec.circuitOpenUntil = undefined;
+    }
     this.background(this.closeUntrustedInstances(), 'closing sub-MCPs after a config change');
   }
 
@@ -191,11 +267,116 @@ export class SubMcpPool {
     return failure.reason;
   }
 
-  /** Ask skips a failing sub-MCP until a growing cooldown (about 30s, at most 5min) has passed. */
+  /** Ask skips a failing or circuit-open sub-MCP until its cooldown (30s..5min) has passed. */
   public askSkips(mcpName: string, now = Date.now()): StartFailure | undefined {
     const failure = this.startFailures.get(mcpName);
-    if (!failure || now >= failure.nextTryAt) return undefined;
-    return failure;
+    if (failure && now < failure.nextTryAt) return failure;
+    const rec = this.telemetry.get(mcpName);
+    if (rec?.circuitOpenUntil && now < rec.circuitOpenUntil) {
+      return {
+        mcpName,
+        reason: `circuit breaker open (${rec.lastError ?? 'repeated transport failures'})`,
+        attempts: rec.consecutiveTransportFailures,
+        failedAt: rec.lastErrorAt ?? now,
+        nextTryAt: rec.circuitOpenUntil,
+      };
+    }
+    return undefined;
+  }
+
+  public isCircuitOpen(mcpName: string, now = Date.now()): boolean {
+    const until = this.telemetry.get(mcpName)?.circuitOpenUntil;
+    return until !== undefined && now < until;
+  }
+
+  public getMcpMetric(mcpName: string, now = Date.now()): McpMetricSummary | undefined {
+    const rec = this.telemetry.get(mcpName);
+    if (!rec) return undefined;
+    const isOpen = rec.circuitOpenUntil !== undefined && now < rec.circuitOpenUntil;
+    return {
+      mcpName,
+      calls: rec.calls,
+      errors: rec.errors,
+      transportFailures: rec.transportFailures,
+      consecutiveTransportFailures: rec.consecutiveTransportFailures,
+      avgDurationMs: rec.calls > 0 ? Math.round(rec.totalDurationMs / rec.calls) : 0,
+      maxDurationMs: rec.maxDurationMs,
+      ...(rec.lastError ? { lastError: rec.lastError } : {}),
+      ...(rec.lastErrorAt ? { lastErrorAt: new Date(rec.lastErrorAt).toISOString() } : {}),
+      circuitState: isOpen ? 'open' : 'closed',
+      ...(isOpen && rec.circuitOpenUntil ? { circuitOpenUntil: new Date(rec.circuitOpenUntil).toISOString() } : {}),
+    };
+  }
+
+  public getMcpMetrics(now = Date.now()): McpMetricSummary[] {
+    return [...this.telemetry.keys()]
+      .sort()
+      .map((name) => this.getMcpMetric(name, now)!)
+      .filter(Boolean);
+  }
+
+  private recordCallTelemetry(
+    mcpName: string,
+    durationMs: number,
+    outcome: { ok: boolean; transportFailure: boolean; errorMessage?: string },
+  ): void {
+    const now = Date.now();
+    const rec: McpCallTelemetry = this.telemetry.get(mcpName) ?? {
+      calls: 0,
+      errors: 0,
+      transportFailures: 0,
+      consecutiveTransportFailures: 0,
+      totalDurationMs: 0,
+      maxDurationMs: 0,
+    };
+    this.telemetry.set(mcpName, rec);
+
+    const elapsed = Math.max(0, durationMs);
+    rec.calls += 1;
+    rec.totalDurationMs += elapsed;
+    rec.maxDurationMs = Math.max(rec.maxDurationMs, elapsed);
+
+    if (outcome.transportFailure) {
+      rec.errors += 1;
+      rec.transportFailures += 1;
+      rec.consecutiveTransportFailures += 1;
+      const maskedErr = this.secretStore.maskText(outcome.errorMessage ?? 'transport failure').slice(0, 300);
+      rec.lastError = maskedErr;
+      rec.lastErrorAt = now;
+
+      if (rec.consecutiveTransportFailures >= CIRCUIT_FAILURE_THRESHOLD) {
+        const exp = rec.consecutiveTransportFailures - CIRCUIT_FAILURE_THRESHOLD;
+        const cooldown = Math.min(CIRCUIT_MAX_COOLDOWN_MS, CIRCUIT_COOLDOWN_MS * 2 ** exp);
+        rec.circuitOpenUntil = now + cooldown;
+        this.auditLogger.log({
+          event: 'healthcheck',
+          mcpName,
+          status: 'error',
+          message: `Circuit breaker opened after ${rec.consecutiveTransportFailures} consecutive transport failures (cooldown ${Math.round(cooldown / 1000)}s): ${maskedErr}`,
+        });
+      }
+      return;
+    }
+
+    if (!outcome.ok) {
+      rec.errors += 1;
+      if (outcome.errorMessage) {
+        rec.lastError = this.secretStore.maskText(outcome.errorMessage).slice(0, 300);
+        rec.lastErrorAt = now;
+      }
+    }
+
+    const wasOpen = rec.circuitOpenUntil !== undefined;
+    rec.consecutiveTransportFailures = 0;
+    rec.circuitOpenUntil = undefined;
+    if (wasOpen && outcome.ok) {
+      this.auditLogger.log({
+        event: 'healthcheck',
+        mcpName,
+        status: 'ok',
+        message: 'Circuit breaker closed after successful tool call',
+      });
+    }
   }
 
   private noteStartFailure(mcpName: string, reason: string): void {
@@ -570,7 +751,10 @@ export class SubMcpPool {
     const schemaHash = computeSchemaHash(tools);
     const known = this.toolCache[cacheKey];
     const riskLabels: Record<string, RiskLevel> =
-      known && known.schemaHash === schemaHash && !mcp.toolRiskOverrides
+      known &&
+      known.schemaHash === schemaHash &&
+      known.riskClassifierVersion === RISK_CLASSIFIER_VERSION &&
+      !mcp.toolRiskOverrides
         ? known.riskLabels
         : await classifyTools(tools, mcp.toolRiskOverrides, this.agentRiskClassifier);
 
@@ -588,6 +772,7 @@ export class SubMcpPool {
       updatedAt: new Date().toISOString(),
       tools,
       riskLabels,
+      riskClassifierVersion: RISK_CLASSIFIER_VERSION,
       scope: mcp.scope ?? 'global',
       projectRoot: mcp.projectRoot,
       features: client.getFeatures(),
@@ -694,10 +879,24 @@ export class SubMcpPool {
     },
   ): Promise<McpToolCallResult> {
     let start = Date.now();
-    const inst = await this.getOrStartInstance(mcpName, {
-      sessionId: opts?.sessionId,
-      cwd: opts?.cwd,
-    });
+    let inst: PoolInstance;
+    try {
+      inst = await this.getOrStartInstance(mcpName, {
+        sessionId: opts?.sessionId,
+        cwd: opts?.cwd,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const callerAborted = Boolean(opts?.signal?.aborted) || /cancelled/i.test(message);
+      if (isTransportException(err, callerAborted)) {
+        this.recordCallTelemetry(mcpName, Date.now() - start, {
+          ok: false,
+          transportFailure: true,
+          errorMessage: message,
+        });
+      }
+      throw err;
+    }
 
     inst.inFlight += 1;
     inst.lastUsedAt = Date.now();
@@ -730,10 +929,16 @@ export class SubMcpPool {
         promoteOnShortTimeout: opts?.promoteOnShortTimeout,
         onPromote: opts?.onPromote,
       });
+      const durationMs = Date.now() - start;
       inst.lastUsedAt = Date.now();
       const droppedBlocks = result._meta?.droppedContentBlocks;
       const riskLevel = this.toolCache[inst.cacheKey]?.riskLabels[toolName];
       const errorText = result.isError ? this.secretStore.maskText(joinText(result)).slice(0, 300) : undefined;
+      this.recordCallTelemetry(mcpName, durationMs, {
+        ok: !result.isError,
+        transportFailure: false,
+        errorMessage: errorText,
+      });
       this.auditLogger.log({
         event: 'tool_call',
         sessionId: opts?.sessionId,
@@ -742,7 +947,7 @@ export class SubMcpPool {
         toolName,
         riskLevel,
         status: result.isError ? 'error' : 'ok',
-        durationMs: Date.now() - start,
+        durationMs,
         ...(errorText
           ? { message: errorText }
           : droppedBlocks
@@ -753,9 +958,17 @@ export class SubMcpPool {
       return result;
     } catch (err) {
       if (err instanceof BlockedBeforeResend) return err.reply;
+      const durationMs = Date.now() - start;
       const message = err instanceof Error ? err.message : String(err);
       inst.lastError = message;
-      const isCancelled = /cancelled/i.test(message);
+      const isCancelled = Boolean(opts?.signal?.aborted) || /cancelled/i.test(message);
+      if (!isCancelled && !/is quarantined$/i.test(message)) {
+        this.recordCallTelemetry(mcpName, durationMs, {
+          ok: false,
+          transportFailure: isTransportException(err, isCancelled),
+          errorMessage: message,
+        });
+      }
       this.auditLogger.log({
         event: 'tool_call',
         sessionId: opts?.sessionId,
@@ -763,7 +976,7 @@ export class SubMcpPool {
         mcpName,
         toolName,
         status: isCancelled ? 'cancelled' : 'error',
-        durationMs: Date.now() - start,
+        durationMs,
         message,
       });
       throw err;
@@ -930,6 +1143,11 @@ export class SubMcpPool {
       if (oldInst) {
         oldInst.state = 'closed';
         await oldInst.client.close();
+      }
+      const rec = this.telemetry.get(mcpName);
+      if (rec) {
+        rec.consecutiveTransportFailures = 0;
+        rec.circuitOpenUntil = undefined;
       }
 
       this.onToolsChanged?.(mcpName);

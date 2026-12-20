@@ -77,6 +77,7 @@ export interface RouterBackendConfig {
   baseUrl?: string;
   cliCommand?: string;
   cliArgs?: string[];
+  timeoutMs?: number;
 }
 
 export interface RouterConfig {
@@ -226,6 +227,7 @@ export interface CachedToolMetadata {
   updatedAt: string;
   tools: McpToolDefinition[];
   riskLabels: Record<string, RiskLevel>;
+  riskClassifierVersion?: number;
   scope?: 'global' | 'project';
   projectRoot?: string;
   /** Server features from initialize: 'resources', 'prompts'. */

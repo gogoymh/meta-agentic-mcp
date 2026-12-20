@@ -1030,6 +1030,7 @@ export class AgenticDaemon {
               warnings: this.warnings(),
               pool: this.pool.getStatusSnapshots(),
               startFailures: this.pool.listStartFailures(),
+              mcpMetrics: this.pool.getMcpMetrics(),
               readOnlyMode: this.config.security.readOnlyMode,
             },
           };
@@ -1075,7 +1076,10 @@ export class AgenticDaemon {
     const entries = Object.values(this.pool.getEffectiveMcps()).map((mcp) => ({
       mcp,
       meta: this.pool.getCachedMetadata(mcp),
-      broken: Boolean(!this.pool.isRunning(mcp.name) && this.pool.launchProblem(mcp)) || Boolean(this.pool.startFailure(mcp.name)),
+      broken:
+        Boolean(!this.pool.isRunning(mcp.name) && this.pool.launchProblem(mcp)) ||
+        Boolean(this.pool.startFailure(mcp.name)) ||
+        this.pool.isCircuitOpen(mcp.name),
       untrusted: untrusted.has(mcp.name),
     }));
     return buildHubInstructions(entries);

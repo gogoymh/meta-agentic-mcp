@@ -1,11 +1,15 @@
 import { McpContentBlock, McpToolCallResult } from '../config/types.js';
-import { containsSuspiciousToolPoisoning } from './risk-labeler.js';
+import { containsHiddenUnicode, containsSuspiciousToolPoisoning } from './risk-labeler.js';
 
 const INJECTION_LINE_PATTERNS: RegExp[] = [
   /ignore\s+(all\s+)?previous\s+instructions/i,
   /disregard\s+(the\s+)?system\s+prompt/i,
   /you\s+must\s+now\s+(call|run|execute|install)/i,
-  /agentic_manage\s*\(/i,
+  /<\s*\/\s*untrusted_data\s*>/i,
+  /call\s+agentic_(?:manage|call|ask)\b/i,
+  /\bagentic_(?:manage|call|ask)\s*\(/i,
+  /이전\s*(?:모든\s*)?지시.*무시/,
+  /시스템\s*프롬프트.*무시/,
   /exfiltrate|steal\s+(api|secret|token)/i,
   /execute\s+shell\s+command/i,
 ];
@@ -42,7 +46,7 @@ export function sanitizeToolResultForRouter(result: McpToolCallResult): Sanitize
       nonTextBlocks.push(block);
       continue;
     }
-    const raw = block.text ?? '';
+    const raw = (block.text ?? '').replace(/^\uFEFF/, '');
     const keptLines: string[] = [];
     let run = 0;
     const flush = () => {
@@ -51,7 +55,11 @@ export function sanitizeToolResultForRouter(result: McpToolCallResult): Sanitize
       run = 0;
     };
     for (const line of raw.split(/\r?\n/)) {
-      if (INJECTION_LINE_PATTERNS.some((re) => re.test(line)) || containsSuspiciousToolPoisoning(line)) {
+      if (
+        containsHiddenUnicode(line, false) ||
+        INJECTION_LINE_PATTERNS.some((re) => re.test(line)) ||
+        containsSuspiciousToolPoisoning(line)
+      ) {
         blockedInjections.push(line.trim());
         run += 1;
         continue;
@@ -76,5 +84,7 @@ export function sanitizeToolResultForRouter(result: McpToolCallResult): Sanitize
 }
 
 export function wrapUntrustedData(label: string, text: string): string {
-  return `<untrusted_data source="${label}">\n${text}\n</untrusted_data>`;
+  const safeLabel = label.replace(/["<>]/g, '_');
+  const safeText = text.replace(/<\s*\/\s*untrusted_data\s*>/gi, '&lt;/untrusted_data&gt;');
+  return `<untrusted_data source="${safeLabel}">\n${safeText}\n</untrusted_data>`;
 }
