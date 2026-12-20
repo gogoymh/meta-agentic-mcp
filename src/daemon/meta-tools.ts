@@ -55,7 +55,7 @@ export const META_TOOLS: McpToolDefinition[] = [
           type: 'array',
           maxItems: 50,
           description:
-            'Batch: up to 50 steps in one request. Any argument value may be {"$from": "<earlier step id>", "path": "items[0].id"} to use that step\'s result (its structuredContent or JSON text); without `path` it is the whole text. A step waits for the steps it refers to and is skipped if one failed.',
+            'Batch: up to 50 steps in one request. Any argument value may be {"$from": "<earlier step id>", "path": "items[0].id", "default": "fallback"} to use that step\'s result (or `default` when null/undefined; without `path` it is the whole text). Optional `when` skips a step when a condition on an earlier step is false (without triggering stopOnError). Optional `forEach` fans out over an array from an earlier step (capped at 20 items) substituting {"$item": "sub.path"} ("" for the whole item) and {"$index": true} in `arguments`.',
           items: {
             type: 'object',
             properties: {
@@ -66,6 +66,29 @@ export const META_TOOLS: McpToolDefinition[] = [
               resource: { type: 'string' },
               prompt: { type: 'string' },
               arguments: { type: 'object' },
+              when: {
+                type: 'object',
+                description: 'Run only when the referenced earlier step meets this condition.',
+                properties: {
+                  $from: { type: 'string' },
+                  path: { type: 'string' },
+                  exists: { type: 'boolean' },
+                  nonEmpty: { type: 'boolean' },
+                  equals: {},
+                  notEquals: {},
+                },
+                required: ['$from'],
+              },
+              forEach: {
+                type: 'object',
+                description: 'Fan out over an array from an earlier step (max 20 items).',
+                properties: {
+                  $from: { type: 'string' },
+                  path: { type: 'string' },
+                  limit: { type: 'number' },
+                },
+                required: ['$from'],
+              },
               select: { type: 'array', items: { type: 'string' } },
               maxChars: { type: 'number' },
             },

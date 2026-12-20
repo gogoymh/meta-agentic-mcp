@@ -13,11 +13,28 @@ const only = (v: Record<string, unknown>, key: string): string | undefined =>
 
 /** Rewrites every value bottom-up; `replace` returns undefined to leave a value as it is. */
 function rewrite(value: unknown, replace: (v: unknown) => { value: unknown } | undefined): unknown {
+  if (isObject(value)) {
+    // Preserve step-reference and loop-placeholder directives while allowing parameters in value slots.
+    if (typeof value.$from === 'string' || typeof value.$from === 'number') {
+      const out: Record<string, unknown> = { ...value };
+      if (Object.hasOwn(out, 'default')) out.default = rewrite(out.default, replace);
+      if (Object.hasOwn(out, 'equals')) out.equals = rewrite(out.equals, replace);
+      if (Object.hasOwn(out, 'notEquals')) out.notEquals = rewrite(out.notEquals, replace);
+      return out;
+    }
+    if (Object.hasOwn(value, '$item')) {
+      const out: Record<string, unknown> = { ...value };
+      if (Object.hasOwn(out, 'default')) out.default = rewrite(out.default, replace);
+      return out;
+    }
+    if (Object.hasOwn(value, '$index')) {
+      return value;
+    }
+  }
   const replaced = replace(value);
   if (replaced) return replaced.value;
   if (Array.isArray(value)) return value.map((v) => rewrite(v, replace));
-  // A reference to an earlier step is no argument text.
-  if (!isObject(value) || typeof value.$from === 'string') return value;
+  if (!isObject(value)) return value;
   return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, rewrite(v, replace)]));
 }
 
@@ -85,8 +102,12 @@ export function buildMacro(args: Record<string, unknown>, lastBatch?: Record<str
     calls = parameterizeSteps(calls as unknown[], args.replace);
   }
   parseBatch({ ...source, calls }); // the same rules as for running it
-  if ((calls as Array<Record<string, unknown>>).some((c) => placeholders({ ...c, arguments: undefined }).size > 0)) {
-    throw new Error('Parameters can only be used inside `arguments`.');
+  if (
+    (calls as Array<Record<string, unknown>>).some(
+      (c) => placeholders({ ...c, arguments: undefined, when: undefined }).size > 0,
+    )
+  ) {
+    throw new Error('Parameters can only be used inside `arguments` or `when`.');
   }
   const used = placeholders(calls);
   const declared = args.parameters === undefined ? {} : args.parameters;
@@ -120,10 +141,18 @@ function parameterizeArguments(value: unknown): unknown {
 
 function parameterizeSteps(calls: unknown[], replace: Record<string, unknown>): unknown[] {
   const replaced = parameterize(
-    calls.map((c) => (isObject(c) ? c.arguments : undefined)),
+    calls.map((c) => (isObject(c) ? { arguments: c.arguments, when: c.when } : undefined)),
     replace,
-  ) as unknown[];
-  return calls.map((c, i) => (isObject(c) ? { ...c, ...(c.arguments === undefined ? {} : { arguments: replaced[i] }) } : c));
+  ) as Array<{ arguments?: unknown; when?: unknown } | undefined>;
+  return calls.map((c, i) =>
+    isObject(c)
+      ? {
+          ...c,
+          ...(c.arguments === undefined ? {} : { arguments: replaced[i]?.arguments }),
+          ...(c.when === undefined ? {} : { when: replaced[i]?.when }),
+        }
+      : c,
+  );
 }
 
 function pick(source: Record<string, unknown>, keys: string[]): Record<string, unknown> {

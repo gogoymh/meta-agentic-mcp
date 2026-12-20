@@ -5,11 +5,20 @@ import { execFileSync } from 'node:child_process';
 import { SubMcpConfig } from './types.js';
 
 const SECRET_REF_REGEX = /\$\{secret:([A-Za-z0-9_.-]+)\}/g;
+const URL_CREDENTIAL_PATTERN = /(https?:\/\/)([^:\s/@]+):([^@\s/]+)@/gi;
 const GENERIC_SECRET_PATTERNS: RegExp[] = [
-  /\bsk-[A-Za-z0-9_-]{12,}\b/g,
-  /\bsk-ant-[A-Za-z0-9_-]{12,}\b/g,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
   /\bghp_[A-Za-z0-9]{20,}\b/g,
   /\bgho_[A-Za-z0-9]{20,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+  /\b[sr]k_live_[A-Za-z0-9]{16,}\b/g,
+  /\bhf_[A-Za-z0-9]{20,}\b/g,
+  /https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+/g,
+  /\bsk-ant-[A-Za-z0-9_-]{12,}\b/g,
+  /\bsk-[A-Za-z0-9_-]{12,}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
   /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/gi,
 ];
@@ -103,7 +112,12 @@ export class SecretStore {
   private readonly execCommand: SecretCommandRunner;
   private readonly useKeychain: boolean;
   private readonly keychainService: string;
-  private cache: Map<string, string> = new Map();
+  private readonly envCache: Map<string, string> = new Map();
+  private readonly keychainCache: Map<string, string> = new Map();
+  private envFileMtimeMs = -1;
+  private envFileCtimeMs = -1;
+  private envFileSize = -1;
+  private envFileIno = -1;
 
   constructor(options: SecretStoreOptions) {
     this.homeDir = options.homeDir;
@@ -117,7 +131,7 @@ export class SecretStore {
       this.platform === 'darwin' || this.platform === 'linux' || this.platform === 'win32';
     this.useKeychain = disabledByEnv ? false : (options.useKeychain ?? supportedPlatform);
     this.keychainService = options.keychainService ?? 'meta-agentic-mcp';
-    this.loadFromEnvFile();
+    this.loadFromEnvFile(true);
   }
 
   public getKeychainBackend(): KeychainBackend {
@@ -135,12 +149,29 @@ export class SecretStore {
       : [this.keychainService];
   }
 
-  private loadFromEnvFile(): void {
-    this.cache.clear();
-    if (!fs.existsSync(this.envFilePath)) {
+  private loadFromEnvFile(force = false): void {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(this.envFilePath);
+    } catch {
+      this.envCache.clear();
+      this.envFileMtimeMs = -1;
+      this.envFileCtimeMs = -1;
+      this.envFileSize = -1;
+      this.envFileIno = -1;
+      return;
+    }
+    if (
+      !force &&
+      stat.mtimeMs === this.envFileMtimeMs &&
+      stat.ctimeMs === this.envFileCtimeMs &&
+      stat.size === this.envFileSize &&
+      stat.ino === this.envFileIno
+    ) {
       return;
     }
     const content = fs.readFileSync(this.envFilePath, 'utf8');
+    this.envCache.clear();
     for (const rawLine of content.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line || line.startsWith('#')) continue;
@@ -154,14 +185,18 @@ export class SecretStore {
       } else if (val.length > 1 && val.startsWith("'") && val.endsWith("'")) {
         val = val.slice(1, -1);
       }
-      this.cache.set(key, val);
+      this.envCache.set(key, val);
     }
+    this.envFileMtimeMs = stat.mtimeMs;
+    this.envFileCtimeMs = stat.ctimeMs;
+    this.envFileSize = stat.size;
+    this.envFileIno = stat.ino;
   }
 
   private persistEnvFile(): void {
     fs.mkdirSync(path.dirname(this.envFilePath), { recursive: true, mode: 0o700 });
     const lines = ['# meta-agentic-mcp managed secrets (mode 0600)'];
-    for (const [k, v] of [...this.cache.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    for (const [k, v] of [...this.envCache.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
       const escaped = v.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       lines.push(`${k}="${escaped}"`);
     }
@@ -181,6 +216,18 @@ export class SecretStore {
       } catch {
         // ignore on filesystems without POSIX chmod
       }
+    }
+    try {
+      const stat = fs.statSync(this.envFilePath);
+      this.envFileMtimeMs = stat.mtimeMs;
+      this.envFileCtimeMs = stat.ctimeMs;
+      this.envFileSize = stat.size;
+      this.envFileIno = stat.ino;
+    } catch {
+      this.envFileMtimeMs = -1;
+      this.envFileCtimeMs = -1;
+      this.envFileSize = -1;
+      this.envFileIno = -1;
     }
   }
 
@@ -368,12 +415,15 @@ export class SecretStore {
 
   public get(key: string): string | undefined {
     this.loadFromEnvFile();
-    if (this.cache.has(key)) {
-      return this.cache.get(key);
+    if (this.envCache.has(key)) {
+      return this.envCache.get(key);
+    }
+    if (this.keychainCache.has(key)) {
+      return this.keychainCache.get(key);
     }
     const kc = this.readKeychain(key);
     if (kc !== undefined) {
-      this.cache.set(key, kc);
+      this.keychainCache.set(key, kc);
       return kc;
     }
     return undefined;
@@ -382,18 +432,23 @@ export class SecretStore {
   public set(key: string, value: string): { storedIn: 'keychain' | 'env' } {
     this.loadFromEnvFile();
     const savedInKeychain = this.writeKeychain(key, value);
-    // Always keep in cache and .env (0600) if keychain is disabled/unavailable
-    this.cache.set(key, value);
-    if (!savedInKeychain) {
-      this.persistEnvFile();
-      return { storedIn: 'env' };
+    if (savedInKeychain) {
+      this.keychainCache.set(key, value);
+      if (this.envCache.delete(key) && fs.existsSync(this.envFilePath)) {
+        this.persistEnvFile();
+      }
+      return { storedIn: 'keychain' };
     }
-    return { storedIn: 'keychain' };
+    this.keychainCache.delete(key);
+    this.envCache.set(key, value);
+    this.persistEnvFile();
+    return { storedIn: 'env' };
   }
 
   public delete(key: string): void {
     this.loadFromEnvFile();
-    this.cache.delete(key);
+    this.envCache.delete(key);
+    this.keychainCache.delete(key);
     this.deleteKeychain(key);
     if (fs.existsSync(this.envFilePath)) {
       this.persistEnvFile();
@@ -402,12 +457,19 @@ export class SecretStore {
 
   public listKeys(): string[] {
     this.loadFromEnvFile();
-    return [...this.cache.keys()].sort();
+    return [...new Set([...this.envCache.keys(), ...this.keychainCache.keys()])].sort();
   }
 
   public getAllValues(): string[] {
     this.loadFromEnvFile();
-    return [...this.cache.values()].filter((v) => v.length >= 4);
+    const all = new Set<string>();
+    for (const v of this.envCache.values()) {
+      if (v.length >= 4) all.add(v);
+    }
+    for (const v of this.keychainCache.values()) {
+      if (v.length >= 4) all.add(v);
+    }
+    return [...all].sort((a, b) => b.length - a.length);
   }
 
   public resolveTemplate(input: string): string {
@@ -459,7 +521,10 @@ export class SecretStore {
         masked = masked.split(secretVal).join('[REDACTED]');
       }
     }
+    URL_CREDENTIAL_PATTERN.lastIndex = 0;
+    masked = masked.replace(URL_CREDENTIAL_PATTERN, '$1[REDACTED]@');
     for (const pattern of GENERIC_SECRET_PATTERNS) {
+      pattern.lastIndex = 0;
       masked = masked.replace(pattern, '[REDACTED]');
     }
     return masked;
@@ -541,8 +606,11 @@ export function isSecretReference(value: string): boolean {
 
 export function looksLikeSecretValue(value: string): boolean {
   if (!value || isSecretReference(value)) return false;
+  const withoutRefs = value.replace(SECRET_REF_REGEX, '');
+  URL_CREDENTIAL_PATTERN.lastIndex = 0;
+  if (URL_CREDENTIAL_PATTERN.test(withoutRefs)) return true;
   return GENERIC_SECRET_PATTERNS.some((re) => {
     re.lastIndex = 0;
-    return re.test(value);
+    return re.test(withoutRefs);
   });
 }

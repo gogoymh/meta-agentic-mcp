@@ -1,5 +1,6 @@
 import net from 'node:net';
 import { LineBuffer } from '../util/line-buffer.js';
+import type { McpMetricSummary } from '../mcp/pool.js';
 import { canProbeIpcPath } from './ipc.js';
 
 /** One request over its own connection. `timeoutMs` 0 waits as long as the daemon does. */
@@ -64,6 +65,7 @@ export interface HubHealth {
   build?: string;
   warnings?: string[];
   startFailures?: Array<{ mcpName: string; reason: string; nextTryAt: number }>;
+  mcpMetrics?: McpMetricSummary[];
 }
 
 /** The answering daemon, or undefined when none does. */

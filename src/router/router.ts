@@ -20,7 +20,7 @@ import { sanitizeToolResultForRouter } from '../security/prompt-guard.js';
 import { fingerprintDefinition } from '../security/risk-labeler.js';
 import { displaySafe } from '../util/display.js';
 import { schemaMismatches } from '../util/schema.js';
-import { checkArguments, redactedPaths, redactedRefusal } from './arg-check.js';
+import { checkArguments, isStepRef, redactedPaths, redactedRefusal } from './arg-check.js';
 import { describeCallFailure } from './call-hints.js';
 import { buildShortlist, toolKey } from './shortlist.js';
 import {
@@ -471,6 +471,7 @@ export class InternalRouter {
     }
     const tool = meta.tools.find((item) => item.name === toolName);
     if (!tool) return null;
+    if (isStepRef(args)) return null;
     const checked = checkArguments(tool.inputSchema, args);
     if (checked.refusal) return checked.refusal;
     const hidden = redactedPaths(args);

@@ -9,7 +9,7 @@ import {
 } from '../config/types.js';
 import { UntrustedProject } from '../config/store.js';
 import { AuditLogger } from '../logging/audit.js';
-import { SubMcpPool, toolCacheKey } from '../mcp/pool.js';
+import { McpMetricSummary, SubMcpPool, toolCacheKey } from '../mcp/pool.js';
 import { MemoryStore } from '../memory/memory-store.js';
 import { describeParameters } from '../router/macros.js';
 import { rankTools } from '../router/shortlist.js';
@@ -21,6 +21,9 @@ import { argSignature } from '../util/schema.js';
 
 /** Ceiling for the whole default reply: text plus structuredContent. */
 export const DEFAULT_STATUS_BUDGET_CHARS = 10_000;
+export const HIGH_LATENCY_WARN_MS = 5_000;
+export const HIGH_ERROR_RATE_MIN_CALLS = 3;
+export const HIGH_ERROR_RATE_THRESHOLD = 0.5;
 const SEARCH_RESULTS = 10;
 const RISK_ORDER: RiskLevel[] = ['read', 'write', 'destructive', 'external'];
 
@@ -55,10 +58,11 @@ interface McpView {
   state: string;
   activeInstances: number;
   toolsSource: 'live' | 'cache' | 'none';
-  /** Why it cannot start; its state is then "broken". */
+  /** Why it cannot start or is degraded. */
   problem?: string;
   /** A worktree it runs from, which other work may replace. */
   worktree?: string;
+  metric?: McpMetricSummary;
 }
 
 function viewMcps(ctx: StatusContext, cwd?: string): McpView[] {
@@ -66,21 +70,26 @@ function viewMcps(ctx: StatusContext, cwd?: string): McpView[] {
   return Object.values(ctx.pool.getEffectiveMcps(cwd)).map((mcp) => {
     const running = snapshots.filter((s) => s.cacheKey === toolCacheKey(mcp));
     const meta = ctx.pool.getCachedMetadata(mcp);
+    const metric = mcp.enabled ? ctx.pool.getMcpMetric(mcp.name) : undefined;
+    const circuitOpen = metric?.circuitState === 'open';
     // Checked without starting anything; a running instance has proven it can start.
     const launch = mcp.enabled && running.length === 0 ? ctx.pool.checkLaunch(mcp) : {};
     const failure = mcp.enabled && running.length === 0 ? ctx.pool.startFailure(mcp.name) : undefined;
     const cooling = failure && Date.now() < failure.nextTryAt ? failure : undefined;
     const problem = launch.problem
       ? launch.problem
-      : cooling
-        ? `${cooling.reason} Next try ${new Date(cooling.nextTryAt).toISOString()}.`
-        : undefined;
+      : circuitOpen
+        ? `Circuit breaker open until ${metric.circuitOpenUntil}: ${metric.lastError ?? 'repeated transport failures'}`
+        : cooling
+          ? `${cooling.reason} Next try ${new Date(cooling.nextTryAt).toISOString()}.`
+          : undefined;
     return {
       mcp,
       meta,
       ...(problem ? { problem } : {}),
       ...(launch.worktree ? { worktree: launch.worktree } : {}),
-      state: launch.problem ? 'broken' : cooling ? 'failing' : (running[0]?.state ?? 'idle'),
+      ...(metric ? { metric } : {}),
+      state: launch.problem ? 'broken' : circuitOpen ? 'degraded' : cooling ? 'failing' : (running[0]?.state ?? 'idle'),
       activeInstances: running.length,
       // Never spawn idle MCPs here: live when an instance runs, else the last persisted tool list.
       toolsSource: !meta ? 'none' : running.length > 0 ? 'live' : 'cache',
@@ -242,15 +251,39 @@ export function buildStatus(
   return fitBudget(views, payload, result);
 }
 
-/** One line per sub-MCP that cannot start or runs from a folder other work may replace. */
+/** One line per sub-MCP that cannot start, tripped its circuit breaker, has high latency/errors, or runs from a worktree. */
 function mcpWarnings(views: McpView[]): string[] {
-  return views.flatMap((v) =>
-    v.problem
-      ? [displaySafe(describeLaunchProblem(v.mcp, v.problem), 600)]
-      : v.worktree
-        ? [displaySafe(describeWorktree(v.mcp, v.worktree), 600)]
-        : [],
-  );
+  return views.flatMap((v) => {
+    if (v.state === 'broken' && v.problem) {
+      return [displaySafe(describeLaunchProblem(v.mcp, v.problem), 600)];
+    }
+    if (v.state === 'degraded' && v.problem) {
+      return [displaySafe(`${v.mcp.name} [degraded]: ${v.problem}`, 600)];
+    }
+    if (v.state === 'failing' && v.problem) {
+      return [displaySafe(describeLaunchProblem(v.mcp, v.problem), 600)];
+    }
+    const out: string[] = [];
+    if (v.worktree) {
+      out.push(displaySafe(describeWorktree(v.mcp, v.worktree), 600));
+    }
+    if (v.metric && v.metric.calls > 0) {
+      const slow = v.metric.avgDurationMs >= HIGH_LATENCY_WARN_MS;
+      const highErrors =
+        v.metric.calls >= HIGH_ERROR_RATE_MIN_CALLS &&
+        v.metric.errors / v.metric.calls >= HIGH_ERROR_RATE_THRESHOLD;
+      if (slow || highErrors) {
+        const errPct = Math.round((v.metric.errors / v.metric.calls) * 100);
+        out.push(
+          displaySafe(
+            `${v.mcp.name}: ${v.metric.calls} calls, ${v.metric.errors} errors (${errPct}%), avg ${v.metric.avgDurationMs}ms, max ${v.metric.maxDurationMs}ms`,
+            300,
+          ),
+        );
+      }
+    }
+    return out;
+  });
 }
 
 /** Keeps the default reply under its ceiling however many tools are connected. */
@@ -267,9 +300,10 @@ function fitBudget(views: McpView[], payload: StatusPayload, result: McpToolCall
     if (JSON.stringify(smaller).length <= DEFAULT_STATUS_BUDGET_CHARS) return smaller;
   }
   const counts = `MCP ${views.length}개, 도구 ${views.reduce((n, v) => n + usableTools(v).length, 0)}개. query, mcp로 좁혀 보세요.`;
-  return reply([...(payload.warnings ?? []), counts].join('\n'), {
+  const cappedWarnings = (payload.warnings ?? []).slice(0, 10).map((w) => displaySafe(w, 240));
+  return reply([...cappedWarnings, counts].join('\n'), {
     daemon: payload.daemon,
-    warnings: payload.warnings,
+    ...(cappedWarnings.length > 0 ? { warnings: cappedWarnings } : {}),
     mcpCount: views.length,
     note: counts,
   });
@@ -288,6 +322,23 @@ function describeMcp(v: McpView, detail: StatusDetail) {
     activeInstances: v.activeInstances,
     toolsSource: v.toolsSource,
     toolCount: tools.length,
+    ...(v.metric &&
+    v.metric.calls > 0 &&
+    (detail !== 'names' ||
+      v.metric.circuitState === 'open' ||
+      v.metric.errors > 0 ||
+      v.metric.avgDurationMs >= HIGH_LATENCY_WARN_MS)
+      ? {
+          metrics: {
+            calls: v.metric.calls,
+            errors: v.metric.errors,
+            avgDurationMs: v.metric.avgDurationMs,
+            maxDurationMs: v.metric.maxDurationMs,
+            circuitState: v.metric.circuitState,
+            ...(v.metric.circuitOpenUntil ? { circuitOpenUntil: v.metric.circuitOpenUntil } : {}),
+          },
+        }
+      : {}),
     ...(v.mcp.currentVersion ? { version: v.mcp.currentVersion } : {}),
     ...(v.meta?.features?.length ? { offers: v.meta.features } : {}),
     ...(quarantined.length > 0 ? { quarantined } : {}),
@@ -407,11 +458,21 @@ function renderStatus(
   for (const v of views) {
     const tools = usableTools(v);
     const held = Object.keys(v.meta?.quarantined ?? {}).map((n) => displaySafe(n, 100));
+    const metricNote =
+      v.metric &&
+      v.metric.calls > 0 &&
+      (detail !== 'names' ||
+        v.metric.circuitState === 'open' ||
+        v.metric.errors > 0 ||
+        v.metric.avgDurationMs >= HIGH_LATENCY_WARN_MS)
+        ? ` · ${v.metric.calls} calls, ${v.metric.errors} errors, avg ${v.metric.avgDurationMs}ms${v.metric.circuitState === 'open' ? ' (circuit open)' : ''}`
+        : '';
     lines.push(
       `\n${v.mcp.name}${v.mcp.alias ? ` (${v.mcp.alias})` : ''} [${v.mcp.enabled ? v.state : 'disabled'}] ${tools.length} tools` +
         (v.toolsSource === 'none' ? ' (not listed yet)' : '') +
         (v.meta?.features?.length ? ` + ${v.meta.features.join(', ')}` : '') +
-        (v.meta?.droppedTools ? ` (${v.meta.droppedTools} malformed definitions ignored)` : ''),
+        (v.meta?.droppedTools ? ` (${v.meta.droppedTools} malformed definitions ignored)` : '') +
+        metricNote,
     );
     if (detail === 'names') {
       let left = maxNamesPerMcp;

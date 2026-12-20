@@ -94,7 +94,7 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 - **Read-Only-Safe Self-Healing Retries** — Automatically diagnoses and corrects parameter errors or transient failures on `read`-labeled tools (with bounded retries), while **never** auto-retrying `write`, `destructive`, or `external` actions to prevent duplicate sends or writes.
 - **Pluggable Router Backends + Fallbacks** — Swap freely between API providers (`anthropic`, `openai`, `xai`, `openrouter`, `gemini`), local/custom LLM servers (`ollama`, `openai-compatible`), locally authenticated CLIs (`cli-claude`, `cli-codex`, `cli-custom`), and a zero-dependency `heuristic` fallback. If the primary backend hits a rate limit, timeout, or auth expiry, fallback routing and direct pass-through keep working seamlessly.
 
-- **Batch Calls** — `agentic_call` takes up to 50 steps at once, in parallel or in order. A step can use fields of an earlier result, and every step passes the same safety checks as a single call.
+- **Batch Calls** — `agentic_call` takes up to 50 steps at once, in parallel or in order. Steps can reference earlier results with `$from` (including fallback `default`), branch conditionally with `when` (`exists`, `nonEmpty`, `equals`, `notEquals`), and fan out over arrays up to 20 items with `forEach` (`$item`, `$index`), while every call passes the same safety gates as a single call.
 - **Parallel Plans** — One planning step can name up to 8 independent calls. Reads run together. If any call is not a read, they run in order and stop at the first failure. Every call passes the same gates as a single call.
 - **Background Jobs** — `agentic_call` with `background: true` (one call, a batch, or a macro) returns a job id at once. A single call that reaches its normal timeout while the sub-MCP is still alive becomes a job too: the reply says `still running, do not repeat it` and gives the id. Poll with `agentic_call(job)`, or `cancel: true` to stop it. The same gates run before the job starts. After a restart, a job that was still running is `outcome unknown` and is not repeated. `agentic_status` lists running and recent jobs, one line each. The terminal `call` command waits for the result.
 - **Macros** — Save a batch with parameters and run all its steps with one call. [How](#macros)
@@ -122,7 +122,8 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 - **Survives Its Own Crash** — The bridge restarts a dead daemon and answers every request that was in flight. [Details](#-survival--handoff)
 - **Damaged Files Do Not Stop It** — An unreadable `config.json`, a full disk or a malformed sub-MCP reply is reported in `status` and `doctor` while calls keep working.
 - **Broken Sub-MCPs Are Named, Not Hidden** — A local sub-MCP whose program, `cwd`, `--directory` or path argument is gone shows as `broken` with the reason, is left out of routing, and a call to it answers at once with the fix. One that fails or hangs at start shows as `failing` with the reason and the next try, is skipped by asks during a growing cooldown, is not green in `doctor`, and a direct call answers at once with the last reason. A config change or reload clears that memory. One that runs from a git worktree or a `.pool/` slot gets a warning, since other work may replace that folder.
-- **Router Model Self-Heal** — When a router backend says its model is retired or unknown, the same ask is retried once with the backend's built-in model (`haiku` for `cli-claude`), and `status` tells you how to set another: `meta-agentic-mcp config set router.primary.model <model>`.
+- **Runtime Circuit Breaker & Telemetry** — Tracks per-MCP call latency, error rate, and transport failures in memory. Three consecutive transport, timeout, or HTTP 5xx failures open an exponential circuit breaker (30 s to 5 m) so `agentic_ask` automatically bypasses the degraded server while logical tool `isError` replies never trip it; one successful direct call closes the circuit immediately, and `agentic_status` and `doctor` surface open circuits, high latency, and error rates within the 10,000-character status budget.
+- **Router Model Self-Heal & CLI Guardrails** — When a router backend says its model is retired or unknown, the same ask is retried once with the backend's built-in model (`haiku` for `cli-claude`), and `status` tells you how to set another: `meta-agentic-mcp config set router.primary.model <model>`. Local CLI router backends enforce a hard timeout (default 60 s) with `SIGTERM` → 2 s `SIGKILL` escalation so hung CLIs never linger.
 - **Offline-First Resilience** — Update checks and remote MCPs run asynchronously with tight timeouts so local stdio MCPs work instantaneously even with no internet connection.
 - **Laptop Sleep/Wake Recovery** — Detects stale half-open remote HTTP/SSE connections after system sleep and reconnects automatically before executing your request.
 - **Noisy `stdout` Tolerance** — Third-party stdio MCPs that print startup banners or plain logs to `stdout` are safely filtered into debug logs without crashing JSON-RPC framing.
@@ -285,14 +286,19 @@ No matter how many sub-MCPs you register (5 or 50), your external AI session onl
 ```json
 {
   "calls": [
-    { "id": "pr", "mcp": "github", "tool": "get_pull_request", "arguments": { "number": 42 } },
+    { "id": "prs", "mcp": "github", "tool": "list_pull_requests", "arguments": { "state": "open" } },
+    { "id": "details", "mcp": "github", "tool": "get_pull_request",
+      "when": { "$from": "prs", "path": "items", "nonEmpty": true },
+      "forEach": { "$from": "prs", "path": "items", "limit": 10 },
+      "arguments": { "number": { "$item": "number" }, "rank": { "$index": true } } },
     { "mcp": "work-slack", "tool": "send_message",
-      "arguments": { "text": { "$from": "pr", "path": "title" } } }
+      "when": { "$from": "details", "nonEmpty": true },
+      "arguments": { "text": { "$from": "details", "path": "[0].title", "default": "No title" } } }
   ]
 }
 ```
 
-Steps run in parallel (8 at a time, up to 16 with `concurrency`) unless they refer to each other. `"mode": "sequential"` keeps the order and stops at the first error (`"stopOnError": false` continues). `$from` without `path` inserts the whole text. The reply lists status, duration and result per step.
+Steps run in parallel (8 at a time, up to 16 with `concurrency`) unless they refer to each other. `"mode": "sequential"` keeps the order and stops at the first error (`"stopOnError": false` continues). `$from` accepts an optional `default` when a path resolves to `null` or `undefined` (without `path` it inserts the whole text). `when` skips a step with `status: "skipped"` (`reason: "Condition not met."`) without triggering `stopOnError`. `forEach` fans out up to 20 items within `concurrency`, substituting `{"$item": "sub.path"}` (`""` for the whole item) and `{"$index": true}` and aggregating results for later `$from` steps. Macros preserve and expand `when`, `forEach`, and `$from.default` as well. The reply lists status, duration and result per step.
 
 ### Macros
 
@@ -344,15 +350,15 @@ Security is engineered into every layer of `meta-agentic-mcp` — from secret in
 ### 1. Out-of-Band Secrets & Inline Secret Rejection
 - **Active inline rejection in chat** — Plaintext API keys or tokens passed in `agentic_manage` arguments (`env`, `headers`, `command`, `args` or `url`) are actively intercepted and rejected by `detectInlineSecretsInManageArgs` (`src/security/approval.ts`), preventing credentials from ever entering external LLM chat logs.
 - **Out-of-band storage** — Configs only store `${secret:KEY_NAME}` references. Secrets are collected exclusively out-of-band via `meta-agentic-mcp auth <mcp>` (persisted to an atomic `0600` `~/.meta-agentic-mcp/.env` file) or local OAuth flows (`src/config/secrets.ts`).
-- **Automatic masking & hot-swap continuity** — All audit logs and tool outputs scrub stored secret values and common token formats (`sk-`, `sk-ant-`, `ghp_`, `gho_`, `xox*-`, `Bearer ...` → `[REDACTED]`), while auth state and secret mappings remain intact across zero-downtime MCP hot-swaps.
+- **Automatic masking & hot-swap continuity** — Separate OS Keychain and stat-cached `.env` stores ensure keychain-only and file-backed secrets are redacted across all logs and replies, alongside extended secret patterns (`sk-`, `sk-ant-`, `sk_live_`/`rk_live_`, `ghp_`, `gho_`, `github_pat_`, `AKIA...`, `AIza...`, `hf_`, JWTs, Slack webhooks, PEM private keys, `xox*-`, `Bearer ...`, and `https://user:pass@host` URL credentials → `[REDACTED]`), while auth state and secret mappings remain intact across zero-downtime MCP hot-swaps.
 
 ### 2. Minimal-Privilege Per-MCP Environment Isolation
 - **No parent shell inheritance** — Sub-MCP child processes never inherit the parent shell's full `process.env`.
 - **Explicit allowlist + per-server mapping** — `buildIsolatedEnv` (`src/config/secrets.ts`) forwards only a minimal set of safe runtime variables (`PATH`, `HOME`, `TMPDIR`, proxy/CA settings) together with the specific `env` entries mapped to that sub-MCP, blocking lateral secret access across sibling MCPs or host shell tokens.
 
 ### 3. Prompt-Injection & Tool-Poisoning Isolation
-- **Untrusted data boundary** — Sub-MCP tool descriptions and call results are wrapped in `<untrusted_data source="...">` delimiters (`wrapUntrustedData`) before reaching the internal router (`src/security/prompt-guard.ts`).
-- **Line-by-line directive blocking** — `sanitizeToolResultForRouter` and `containsSuspiciousToolPoisoning` scan output line-by-line to strip executable injection or poisoning payloads (such as attempts to invoke `agentic_manage`, exfiltrate `~/.ssh` or `~/.env`, execute shell commands, or override system prompts).
+- **Untrusted data boundary** — Sub-MCP tool descriptions and call results are wrapped in `<untrusted_data source="...">` delimiters (`wrapUntrustedData`) with embedded `</untrusted_data>` tags escaped before reaching the internal router (`src/security/prompt-guard.ts`).
+- **Line-by-line directive & hidden-Unicode blocking** — `sanitizeToolResultForRouter` and `containsSuspiciousToolPoisoning` scan output and tool definitions for executable injection or poisoning payloads — including invisible zero-width/bidi/Unicode Tag Block characters, `agentic_call`/`agentic_ask`/`agentic_manage` invocations, Korean/English prompt-override directives, `~/.ssh` or `~/.env` exfiltration, and shell execution.
 - **Zero-loss presentation & media fidelity** — Legitimate output-formatting guidance (Markdown tables, JSON schemas, citation links) and non-text / `structuredContent` blocks are preserved intact rather than mangled or dropped.
 
 ### 4. 4-Tier Automatic Risk Labeling & Fail-Safe Read-Only Mode
@@ -361,7 +367,7 @@ Security is engineered into every layer of `meta-agentic-mcp` — from secret in
   2. **Official MCP annotations** (`destructiveHint`, `readOnlyHint`, `openWorldHint`)
   3. **Internal AI classifier**
   4. **Deterministic heuristic classifier**
-- **Fail-safe default for `readOnlyMode`** — When a third-party MCP omits annotations and a tool's intent is ambiguous, the classifier defaults to `write` (never `read`), ensuring `readOnlyMode` blocks unsafe mutations even on unannotated servers.
+- **Primary-verb accuracy & fail-safe default for `readOnlyMode`** — Heuristic labeling prioritizes primary tool-name verbs over incidental nouns or benign idioms (`"drop shadow"`, `"reset zoom"`) in descriptions, honors explicit `destructiveHint: false`, upgrades stale `tools-cache.json` entries automatically via `RISK_CLASSIFIER_VERSION` (while preserving `toolRiskOverrides`), and defaults ambiguous tools to `write` (never `read`).
 - **Side-effect-safe retries** — Self-healing auto-retries are strictly restricted to `read`-labeled tools so transient failures never trigger duplicate `write`, `destructive`, or `external` actions.
 
 ### 5. Project Trust
