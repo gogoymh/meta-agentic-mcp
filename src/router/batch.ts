@@ -151,7 +151,7 @@ function validateValuePlaceholders(value: unknown, stepId: string, allowLoopVars
     return;
   }
   if (!isPlainObject(value)) return;
-  if (Object.hasOwn(value, REF_KEY)) {
+  if (Object.hasOwn(value, REF_KEY) && isRefShaped(value)) {
     if (!asRef(value)) {
       throw new Error(`Step "${stepId}" has an invalid \`$from\` reference (only "$from", "path", and "default" are allowed).`);
     }
@@ -493,12 +493,14 @@ export async function runBatch(
     const { budget } = options;
     const selected =
       step.select && budget ? selectReply(aggResult, step.select, () => budget.save(aggResult)) : aggResult;
+    // With `select`, the report shows the selection only; later steps still see every field.
+    const shownText = step.select && budget ? joinText(selected) : JSON.stringify(aggPayload);
 
     if (failedCount > 0) {
       report({
         status: 'error',
         error: firstError ?? `${failedCount} item(s) failed in forEach.`,
-        text: JSON.stringify(aggPayload),
+        text: shownText,
         structuredContent: selected.structuredContent,
         ...(truncatedItems !== undefined ? { truncatedItems } : {}),
       });
@@ -508,7 +510,7 @@ export async function runBatch(
 
     report({
       status: 'ok',
-      text: JSON.stringify(aggPayload),
+      text: shownText,
       structuredContent: selected.structuredContent,
       ...(truncatedItems !== undefined ? { truncatedItems } : {}),
     });
@@ -706,6 +708,18 @@ function fitSteps(
 function sameJson(text: string, value: unknown): boolean {
   const parsed = tryParse(text);
   return parsed !== undefined && JSON.stringify(parsed) === JSON.stringify(value);
+}
+
+/**
+ * An object whose keys are a subset of {$from, path, default} is a reference. One that also has
+ * `path` or `default` is a reference with a mistake. Any other object that happens to hold `$from`
+ * is literal JSON and is passed on as it is.
+ */
+function isRefShaped(value: object): boolean {
+  const keys = Object.keys(value);
+  if (keys.every((k) => k === REF_KEY || k === 'path' || k === 'default')) return true;
+  // `path` or `default` beside `$from` shows a reference was meant: a typo in it is an error, not data.
+  return keys.includes('path') || keys.includes('default');
 }
 
 /** A reference is an object with `$from`, optional `path`, and optional `default`. */

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   AgenticConfig,
   CachedToolMetadata,
@@ -26,10 +27,12 @@ import { joinText } from '../router/results.js';
 import { reviewServerInstructions } from '../daemon/instructions.js';
 import { displaySafe } from '../util/display.js';
 import { closestNames } from '../util/similar.js';
+import { classifyFailure, failureMessage } from '../logging/failure.js';
 import { McpFeature, McpRpcError, ProgressUpdate, RequestOptions, SubMcpClient } from './client-interface.js';
 import { StdioMcpClient } from './stdio-client.js';
 import { HttpMcpClient } from './http-client.js';
 import { checkLaunch, describeLaunchProblem, LaunchCheck } from './launch-check.js';
+import { describeMovedSource, SourcePins } from './source-pin.js';
 
 const FEATURE_LIST_TTL_MS = 60_000;
 const TOOLS_CHANGED_DEBOUNCE_MS = 1_000;
@@ -179,6 +182,10 @@ export class SubMcpPool {
   private onToolsChanged?: (mcpName: string) => void;
   private onQuarantine?: (mcp: SubMcpConfig, records: Record<string, QuarantineRecord>) => void;
   private readonly launchChecks = new Map<string, { launch: string; at: number; result: LaunchCheck }>();
+  /** Branch and commit of the worktree each sub-MCP was started from. */
+  private sourcePins?: SourcePins;
+  /** The last moved-source problem logged per sub-MCP, so it is logged once. */
+  private readonly movedLogged = new Map<string, string>();
   private readonly startFailures = new Map<string, StartFailure>();
   private readonly telemetry = new Map<string, McpCallTelemetry>();
   private readonly DIRECT_RETRY_MS = 10_000;
@@ -449,7 +456,77 @@ export class SubMcpPool {
    * What can be said about starting a stdio sub-MCP without starting it: a missing program or
    * folder (broken), or a worktree it runs from. Checked again after a config change or a minute.
    */
-  public checkLaunch(mcp: SubMcpConfig, now = Date.now()): LaunchCheck {
+  public checkLaunch(mcp: SubMcpConfig, now = Date.now(), fresh = false): LaunchCheck {
+    const base = this.checkLaunchPaths(mcp, now);
+    if (base.problem || !base.worktree || mcp.allowMovingSource) return base;
+    const moved = this.movedSource(mcp, base.worktree, fresh);
+    return moved ? { ...base, problem: moved } : base;
+  }
+
+  private pins(): SourcePins {
+    this.sourcePins ??= new SourcePins(path.join(this.config.daemon.homeDir, 'source-pins.json'));
+    return this.sourcePins;
+  }
+
+  /**
+   * A worktree is pinned to the branch it had when the sub-MCP first started there. Once another
+   * branch is checked out, the slot belongs to other work and the sub-MCP must not start from it.
+   */
+  private movedSource(mcp: SubMcpConfig, worktree: string, fresh: boolean): string | undefined {
+    const key = toolCacheKey(mcp);
+    const pin = this.pins().get(key);
+    if (!pin || pin.path !== worktree) return undefined;
+    const head = this.pins().head(worktree, fresh);
+    if (!head || head.branch === pin.branch) {
+      this.movedLogged.delete(key);
+      return undefined;
+    }
+    const problem = describeMovedSource(mcp.name, pin, head.branch);
+    if (this.movedLogged.get(key) !== problem) {
+      this.movedLogged.set(key, problem);
+      this.auditLogger.log({
+        event: 'healthcheck',
+        mcpName: mcp.name,
+        status: 'error',
+        message: `Not started: ${problem}`,
+        details: { path: worktree, pinnedBranch: pin.branch, pinnedCommit: pin.commit, branch: head.branch, commit: head.commit },
+      });
+    }
+    return problem;
+  }
+
+  /** Remembers the branch and commit a worktree sub-MCP started from; a new commit on it is only logged. */
+  private pinSource(mcp: SubMcpConfig): void {
+    if (mcp.transport !== 'stdio') return;
+    const { worktree } = this.checkLaunchPaths(mcp);
+    if (!worktree) return;
+    const head = this.pins().head(worktree, true);
+    if (!head) return;
+    const key = toolCacheKey(mcp);
+    const pin = this.pins().get(key);
+    if (pin?.path === worktree && pin.branch === head.branch && pin.commit === head.commit) return;
+    if (pin?.path === worktree && pin.branch === head.branch) {
+      this.auditLogger.log({
+        event: 'healthcheck',
+        mcpName: mcp.name,
+        status: 'ok',
+        message: `Worktree ${worktree} moved on ${head.branch} from ${pin.commit.slice(0, 7)} to ${head.commit.slice(0, 7)}`,
+      });
+    } else {
+      this.auditLogger.log({
+        event: 'healthcheck',
+        mcpName: mcp.name,
+        status: 'ok',
+        message:
+          pin?.path === worktree
+            ? `Worktree ${worktree} changed from ${pin.branch} to ${head.branch}; allowed by allowMovingSource`
+            : `Pinned worktree ${worktree} to ${head.branch} at ${head.commit.slice(0, 7)}`,
+      });
+    }
+    this.pins().set(key, { path: worktree, ...head, at: new Date().toISOString() });
+  }
+
+  private checkLaunchPaths(mcp: SubMcpConfig, now = Date.now()): LaunchCheck {
     if (mcp.transport !== 'stdio') return {};
     const cacheKey = toolCacheKey(mcp);
     const launch = JSON.stringify([mcp.command, mcp.args, mcp.cwd, mcp.projectRoot, mcp.env?.PATH]);
@@ -476,8 +553,8 @@ export class SubMcpPool {
   }
 
   /** The explanation for a sub-MCP that cannot start, or undefined. */
-  public launchProblem(mcp: SubMcpConfig): string | undefined {
-    const { problem } = this.checkLaunch(mcp);
+  public launchProblem(mcp: SubMcpConfig, fresh = false): string | undefined {
+    const { problem } = this.checkLaunch(mcp, Date.now(), fresh);
     return problem ? describeLaunchProblem(mcp, problem) : undefined;
   }
 
@@ -622,7 +699,8 @@ export class SubMcpPool {
     }
 
     const key = this.getInstanceKey(mcp, opts?.sessionId, opts?.cwd);
-    const broken = this.instances.has(key) ? undefined : this.launchProblem(mcp);
+    // Read the worktree's branch again right before a start: it may have changed a moment ago.
+    const broken = this.instances.has(key) && this.instances.get(key)!.state === 'running' ? undefined : this.launchProblem(mcp, true);
     if (broken) throw new Error(broken);
     const existing = this.instances.get(key);
     const usable = existing && existing.client.isConnected() && existing.state === 'running';
@@ -652,6 +730,7 @@ export class SubMcpPool {
         await client.close().catch(() => undefined);
         throw err;
       }
+      this.pinSource(mcp);
       const inst = this.createInstance(key, mcp, client, {
         sessionId: mcp.sessionMode === 'per-session' ? opts?.sessionId : undefined,
         cwd: opts?.cwd ?? mcp.projectRoot,
@@ -912,7 +991,21 @@ export class SubMcpPool {
     try {
       const gateStart = Date.now();
       const blocked = await check('call');
-      if (blocked) return blocked;
+      if (blocked) {
+        this.auditLogger.log({
+          event: 'tool_call',
+          sessionId: opts?.sessionId,
+          cwd: opts?.cwd,
+          mcpName,
+          toolName,
+          riskLevel: this.toolCache[inst.cacheKey]?.riskLabels[toolName],
+          status: 'blocked',
+          errorKind: 'blocked',
+          message: failureMessage(this.secretStore.maskText(joinText(blocked)), 'Blocked before it was sent'),
+          ...(opts?.viaMacro ? { details: { macro: true } } : {}),
+        });
+        return blocked;
+      }
       start += Date.now() - gateStart; // time a person spent deciding is not tool latency
       const result = await inst.client.callTool(toolName, args, {
         revalidate: async () => {
@@ -933,7 +1026,12 @@ export class SubMcpPool {
       inst.lastUsedAt = Date.now();
       const droppedBlocks = result._meta?.droppedContentBlocks;
       const riskLevel = this.toolCache[inst.cacheKey]?.riskLabels[toolName];
-      const errorText = result.isError ? this.secretStore.maskText(joinText(result)).slice(0, 300) : undefined;
+      const errorText = result.isError
+        ? failureMessage(
+            this.secretStore.maskText(joinText(result)),
+            `Sub-MCP returned an error with no text (${result.content.length} content block(s))`,
+          )
+        : undefined;
       this.recordCallTelemetry(mcpName, durationMs, {
         ok: !result.isError,
         transportFailure: false,
@@ -949,7 +1047,7 @@ export class SubMcpPool {
         status: result.isError ? 'error' : 'ok',
         durationMs,
         ...(errorText
-          ? { message: errorText }
+          ? { message: errorText, errorKind: classifyFailure(errorText) }
           : droppedBlocks
             ? { message: `Dropped ${droppedBlocks} malformed content block(s)` }
             : {}),
@@ -977,7 +1075,8 @@ export class SubMcpPool {
         toolName,
         status: isCancelled ? 'cancelled' : 'error',
         durationMs,
-        message,
+        message: failureMessage(this.secretStore.maskText(message), 'The call failed without a message'),
+        ...(isCancelled ? {} : { errorKind: classifyFailure(message) }),
       });
       throw err;
     } finally {

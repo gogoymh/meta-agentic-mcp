@@ -185,7 +185,8 @@ export function expandMacro(name: string, macro: MacroDefinition, values: Record
         .join(' '),
     );
   }
-  const valueOf = (param: string) => values[param] ?? macro.parameters[param]?.default;
+  // Only a missing value takes the default: an explicit null is a value too.
+  const valueOf = (param: string) => (values[param] !== undefined ? values[param] : macro.parameters[param]?.default);
   const calls = rewrite(macro.calls, (v) => {
     if (!isObject(v)) return undefined;
     const param = only(v, '$param');
@@ -208,7 +209,9 @@ const MIN_CALLS = 3;
 const MAX_PATTERN = 20;
 const MAX_CALLS_READ = 2_000;
 
-type CallRecord = Pick<AuditLogEntry, 'event' | 'sessionId' | 'mcpName' | 'toolName' | 'details'>;
+type CallRecord = Pick<AuditLogEntry, 'event' | 'sessionId' | 'mcpName' | 'toolName' | 'details'> & {
+  status?: AuditLogEntry['status'];
+};
 
 /**
  * Finds the sequence of tools that was called one by one again and again. The same tool several
@@ -219,7 +222,7 @@ export function findRepeatedSequence(
   shortcuts: FeatureShortcutMemory[] = [],
 ): { tools: string[]; times: number } | undefined {
   const perSession = new Map<string, Array<{ tool: string; calls: number }>>();
-  for (const e of entries.filter((x) => x.event === 'tool_call' && x.mcpName && x.toolName && !x.details?.macro).slice(-MAX_CALLS_READ)) {
+  for (const e of entries.filter((x) => x.event === 'tool_call' && (x.status ?? 'ok') === 'ok' && x.mcpName && x.toolName && !x.details?.macro).slice(-MAX_CALLS_READ)) {
     const list = perSession.get(e.sessionId ?? '') ?? [];
     perSession.set(e.sessionId ?? '', list);
     const tool = `${e.mcpName}.${e.toolName}`;

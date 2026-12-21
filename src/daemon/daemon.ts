@@ -26,6 +26,15 @@ import { AutoUpdater, VersionResolver } from '../updater/updater.js';
 import { InternalRouter, RequestApproval } from '../router/router.js';
 import { BatchStep, MAX_BATCH_STEPS, parseArguments, parseBatch, runBatch } from '../router/batch.js';
 import { buildMacro, describeParameters, expandMacro, findRepeatedSequence } from '../router/macros.js';
+import {
+  autoMacroToEvict,
+  buildAutoMacro,
+  completedSequence,
+  freeAutoName,
+  isAutoMacro,
+  macroSignature,
+  RecentCalls,
+} from '../router/auto-macro.js';
 import { fitReply, parseMaxChars, parseSelect, readKept, ResultStore, selectReply } from '../router/results.js';
 import { rankTools } from '../router/shortlist.js';
 import { localNameFor, RegistryClient } from '../discovery/registry.js';
@@ -164,6 +173,8 @@ export class AgenticDaemon {
   private skipDrain = false;
   private stopListeners: Array<(reason: string) => void> = [];
   private suggestion: { at: number; text?: string } = { at: 0 };
+  /** Successful direct calls, kept in memory only, to learn macros from. */
+  private readonly recentCalls = new RecentCalls();
   private readonly installSourceCheckMs: number;
   /** Whether the installed build is behind its update source, checked off the call path. */
   private installSource: { at: number; signature: string; checking: boolean; warning?: string; error?: string } = {
@@ -1082,7 +1093,13 @@ export class AgenticDaemon {
         this.pool.isCircuitOpen(mcp.name),
       untrusted: untrusted.has(mcp.name),
     }));
-    return buildHubInstructions(entries);
+    const macros = this.config.memory.enabled
+      ? this.memoryStore
+          .listShortcuts()
+          .filter((sc) => sc.macro)
+          .map((sc) => `${sc.name} (${describeParameters(sc.macro!)})`)
+      : [];
+    return buildHubInstructions(entries, macros);
   }
 
   /** Built when listed, so the connected names stay current. */
@@ -1218,7 +1235,10 @@ export class AgenticDaemon {
         };
 
         if (batch.calls === undefined) {
-          const full = await callOne(args, report && ((update) => report(update, false)));
+          let full = await callOne(args, report && ((update) => report(update, false)));
+          if (macro) this.memoryStore.recordFastPathHit('shortcut', memoryName!);
+          const learned = !macro && !background ? this.learnMacro(sessionId, args, full) : undefined;
+          if (learned) full = { ...full, content: [...full.content, { type: 'text', text: learned.note }], _meta: { ...(full._meta ?? {}), autoMacro: learned.name } };
           const save = () => this.results.save(full, owner);
           const paths = parseSelect(args.select);
           const selected = paths ? selectReply(full, paths, save) : full;
@@ -1265,6 +1285,7 @@ export class AgenticDaemon {
           return runningJobReply(launched.id, false);
         }
         const result = await run();
+        if (macro) this.memoryStore.recordFastPathHit('shortcut', memoryName!);
         // Very many steps, or long errors: cut the list itself.
         const wantsAll = (step: BatchStep) => step.maxChars === 0 || isRaw(step);
         return plan.steps.some(wantsAll) ? result : fitReply(result, limit, () => this.results.save(result, owner));
@@ -1317,15 +1338,82 @@ export class AgenticDaemon {
   private suggestMacro(): string | undefined {
     if (!this.config.memory.enabled) return undefined;
     if (Date.now() - this.suggestion.at > SUGGESTION_CACHE_MS) {
-      const found = findRepeatedSequence(this.auditLogger.tail(SUGGESTION_LOG_BYTES), this.memoryStore.listShortcuts());
+      const shortcuts = this.memoryStore.listShortcuts();
+      // A sequence the hub saved by itself is still shown, with the macro that now does it.
+      const found = findRepeatedSequence(
+        this.auditLogger.tail(SUGGESTION_LOG_BYTES),
+        shortcuts.filter((s) => !isAutoMacro(s)),
+      );
+      const auto = found && shortcuts.find((s) => isAutoMacro(s) && macroSignature(s.macro!) === found.tools.join('\n'));
+      const head = found && `repeated ${found.times}×: ${displaySafe(found.tools.join(' → '), 400)}.`;
       this.suggestion = {
         at: Date.now(),
         text:
           found &&
-          `repeated ${found.times}×: ${displaySafe(found.tools.join(' → '), 400)}. One call can do it: run the steps once as a batch (agentic_call with \`calls\`), then agentic_manage(action="remember", memoryName, fromLast=true, replace={...}).`,
+          (auto
+            ? `${head} Saved as macro ${auto.name}: one call does it, agentic_call(memory="${auto.name}", arguments={${Object.keys(auto.macro!.parameters).join(', ')}}).`
+            : `${head} One call can do it: run the steps once as a batch (agentic_call with \`calls\`), then agentic_manage(action="remember", memoryName, fromLast=true, replace={...}).`),
       };
     }
     return this.suggestion.text;
+  }
+
+  /**
+   * Saves a macro once the call just made completes the third run of the same sequence, and says
+   * so in its reply. The steps of a macro pass the same risk, approval and read-only gates.
+   */
+  private learnMacro(
+    sessionId: string,
+    args: Record<string, unknown>,
+    result: McpToolCallResult,
+  ): { name: string; note: string } | undefined {
+    if (!this.config.memory.enabled || result.isError) return undefined;
+    const correctedTool = typeof result._meta?.correctedTool === 'string' ? result._meta.correctedTool : undefined;
+    const mcp = typeof args.mcp === 'string' ? args.mcp : undefined;
+    const tool = correctedTool ?? (typeof args.tool === 'string' ? args.tool : undefined);
+    if (!mcp || !tool || args.resource !== undefined || args.prompt !== undefined) return undefined;
+    this.recentCalls.push({ sessionId, mcp, tool, arguments: parseArguments(args.arguments) });
+    try {
+      const shortcuts = this.memoryStore.listShortcuts();
+      const found = completedSequence(this.recentCalls.list(), shortcuts, `${mcp}.${tool}`);
+      if (!found) return undefined;
+      const built = buildAutoMacro(found.tools, this.recentCalls.list());
+      if (!built) return undefined;
+      if (JSON.stringify(this.secretStore.maskUnknown(built.macro)) !== JSON.stringify(built.macro)) {
+        this.auditLogger.log({ event: 'manage', status: 'blocked', message: 'Did not save an auto macro: its steps hold a secret' });
+        return undefined;
+      }
+      const evict = autoMacroToEvict(shortcuts);
+      if (evict) this.memoryStore.removeShortcut(evict);
+      const name = freeAutoName(built.baseName, (n) => this.memoryStore.getShortcut(n));
+      this.memoryStore.saveShortcut({
+        name,
+        mcpName: '',
+        toolName: '',
+        macro: built.macro,
+        description: `Saved after ${found.times} repeats of ${found.tools.length} tools`,
+      });
+      this.suggestion = { at: 0 };
+      this.auditLogger.log({
+        event: 'manage',
+        status: 'ok',
+        message: `Saved auto macro "${name}" (${built.macro.calls.length} steps, repeated ${found.times}x)${evict ? `; dropped "${evict}"` : ''}`,
+      });
+      const example = Object.fromEntries(Object.keys(built.macro.parameters).map((p) => [p, '...']));
+      return {
+        name,
+        note:
+          `This sequence ran ${found.times}× (${found.tools.length} tools). It is saved as macro "${name}"; next time one call does it: ` +
+          `agentic_call(${JSON.stringify({ memory: name, arguments: example })}). Parameters: ${describeParameters(built.macro)}.`,
+      };
+    } catch (err) {
+      this.auditLogger.log({
+        event: 'manage',
+        status: 'error',
+        message: `Auto macro not saved: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return undefined;
+    }
   }
 
   private async handleStatusTool(

@@ -11,6 +11,7 @@ import {
 } from '../config/types.js';
 import { SecretStore } from '../config/secrets.js';
 import { AuditLogger } from '../logging/audit.js';
+import { classifyFailure, failureMessage } from '../logging/failure.js';
 import { configuredModel } from '../config/store.js';
 import { CallGate, FeatureItem, featureItemKey, FeatureListing, SubMcpPool } from '../mcp/pool.js';
 import type { ProgressUpdate } from '../mcp/client-interface.js';
@@ -19,9 +20,11 @@ import { JobRegistry, runningJobReply } from '../daemon/jobs.js';
 import { sanitizeToolResultForRouter } from '../security/prompt-guard.js';
 import { fingerprintDefinition } from '../security/risk-labeler.js';
 import { displaySafe } from '../util/display.js';
-import { schemaMismatches } from '../util/schema.js';
+import { argSignature, schemaMismatches } from '../util/schema.js';
+import { closestNames, nameSimilarity } from '../util/similar.js';
 import { checkArguments, isStepRef, redactedPaths, redactedRefusal } from './arg-check.js';
 import { describeCallFailure } from './call-hints.js';
+import { joinText } from './results.js';
 import { buildShortlist, toolKey } from './shortlist.js';
 import {
   builtInModel,
@@ -1036,7 +1039,7 @@ export class InternalRouter {
     }
 
     // Answered at once: starting it would only fail with a less helpful message.
-    const broken = mcp.enabled && !this.pool.isRunning(mcpName, opts.sessionId, opts.cwd) ? this.pool.launchProblem(mcp) : undefined;
+    const broken = mcp.enabled && !this.pool.isRunning(mcpName, opts.sessionId, opts.cwd) ? this.pool.launchProblem(mcp, true) : undefined;
     if (broken) {
       return { isError: true, content: [{ type: 'text', text: broken }], _meta: { brokenMcp: true } };
     }
@@ -1045,10 +1048,47 @@ export class InternalRouter {
       return { isError: true, content: [{ type: 'text', text: startBlock }] };
     }
 
-    const meta = await this.pool.ensureToolsKnown(mcpName, {
+    let meta = await this.pool.ensureToolsKnown(mcpName, {
       sessionId: opts.sessionId,
       cwd: opts.cwd,
     });
+    let correctionNote: string | undefined;
+    if (meta.tools.length > 0 && !meta.tools.some((t) => t.name === toolName)) {
+      // The cached list may be older than the server: look once more before calling it a typo.
+      meta = await this.pool
+        .ensureToolsKnown(mcpName, { sessionId: opts.sessionId, cwd: opts.cwd, forceRefresh: true })
+        .catch(() => meta);
+      if (!meta.tools.some((t) => t.name === toolName)) {
+        const fix = this.correctToolName(mcp, meta, toolName);
+        if (fix?.reply) {
+          this.auditLogger.log({
+            event: 'tool_call',
+            sessionId: opts.sessionId,
+            cwd: opts.cwd,
+            mcpName,
+            toolName,
+            status: 'error',
+            errorKind: 'unknown-tool',
+            durationMs: Date.now() - start,
+            message: failureMessage(joinText(fix.reply), 'Unknown tool'),
+            ...(opts.viaMacro ? { details: { macro: true } } : {}),
+          });
+          return fix.reply;
+        }
+        if (fix?.use) {
+          this.auditLogger.log({
+            event: 'routing',
+            sessionId: opts.sessionId,
+            mcpName,
+            toolName: fix.use,
+            status: 'ok',
+            message: `Corrected unknown read tool "${displaySafe(toolName, 80)}" to "${fix.use}"`,
+          });
+          correctionNote = `Ran \`${mcpName}.${fix.use}\`: "${displaySafe(toolName, 80)}" does not exist and this read tool is the one closest to it.`;
+          toolName = fix.use;
+        }
+      }
+    }
     const call: GuardedCall = {
       mcp,
       toolName,
@@ -1129,7 +1169,45 @@ export class InternalRouter {
         }
       : rawResult;
 
-    return this.maskResult(this.withNote(enriched, checked.note));
+    const corrected: McpToolCallResult = correctionNote
+      ? {
+          ...enriched,
+          content: [...enriched.content, { type: 'text', text: correctionNote }],
+          _meta: { ...(enriched._meta ?? {}), correctedTool: toolName },
+        }
+      : enriched;
+    return this.maskResult(this.withNote(corrected, checked.note));
+  }
+
+  /**
+   * For a tool name the sub-MCP does not have: the one read tool it clearly means, or a reply with
+   * the closest names and the arguments of the closest one. Undefined when nothing is close, so the
+   * call goes on as before. A tool that changes anything is never chosen on the agent's behalf.
+   */
+  private correctToolName(
+    mcp: SubMcpConfig,
+    meta: CachedToolMetadata,
+    toolName: string,
+  ): { use?: string; reply?: McpToolCallResult } | undefined {
+    const usable = meta.tools.filter((t) => !meta.quarantined?.[t.name]);
+    const close = closestNames(toolName, usable.map((t) => t.name));
+    if (close.length === 0) return undefined;
+    const [best, second] = close.map((name) => nameSimilarity(toolName, name));
+    const clear = best >= 0.5 && (close.length === 1 || best - second >= 0.2);
+    if (clear && this.riskOf(mcp, close[0], meta) === 'read') return { use: close[0] };
+    const nearest = usable.find((t) => t.name === close[0]);
+    const risk = this.riskOf(mcp, close[0], meta);
+    const text =
+      `Nothing was run. "${mcp.name}" has no tool "${displaySafe(toolName, 80)}". Closest: ${close.join(', ')}. ` +
+      `${close[0]} (${risk}) takes: ${argSignature(nearest?.inputSchema) || 'no arguments'}.` +
+      (risk === 'read' ? '' : ' Tools that change anything are not picked for you: call it by its exact name.');
+    return {
+      reply: {
+        isError: true,
+        content: [{ type: 'text', text }],
+        _meta: { unknownTool: true, suggestions: close },
+      },
+    };
   }
 
   /**
@@ -1658,6 +1736,10 @@ export class InternalRouter {
       message:
         `Router backend ${backend.name} failed, trying fallback (skipped for ${Math.round(cooldownMs / 1000)}s): ` +
         (err instanceof Error ? err.message : String(err)),
+      errorKind: classifyFailure(err instanceof Error ? err.message : String(err)),
+      ...(err && typeof err === 'object' && 'details' in err && err.details && typeof err.details === 'object'
+        ? { details: { backend: backend.name, ...(err.details as Record<string, unknown>) } }
+        : { details: { backend: backend.name } }),
     });
   }
 

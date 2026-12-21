@@ -665,6 +665,7 @@ export function normalizeSubMcpConfig(
     callTimeoutMs: partial.callTimeoutMs,
     maxCallDurationMs: partial.maxCallDurationMs,
     preserveRawOutput: partial.preserveRawOutput ?? false,
+    ...(partial.allowMovingSource !== undefined ? { allowMovingSource: partial.allowMovingSource } : {}),
     toolRiskOverrides: partial.toolRiskOverrides ? { ...partial.toolRiskOverrides } : undefined,
     source: partial.source,
     scope,

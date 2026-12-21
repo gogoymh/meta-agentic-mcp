@@ -91,6 +91,7 @@ export function checkArguments(
               type: 'text',
               text:
                 `Nothing was run. Unknown argument "${name}" is close to "${close}", which was not given. ` +
+                requiredLine(schema) +
                 `Input schema: ${boundedSchemaJson(schema, 2000)}`,
             },
           ],
@@ -100,6 +101,13 @@ export function checkArguments(
     }
   }
   return { ok: true, note: `Sent unknown argument(s): ${unknown.join(', ')}.` };
+}
+
+/** "Required: a, b. " or nothing. */
+function requiredLine(schema: Record<string, unknown> | undefined): string {
+  const required = (schema as { required?: unknown } | undefined)?.required;
+  const names = Array.isArray(required) ? required.filter((r): r is string => typeof r === 'string') : [];
+  return names.length > 0 ? `Required: ${names.join(', ')}. ` : '';
 }
 
 /** Paths whose value is exactly the redaction placeholder. Those calls are not sent. */

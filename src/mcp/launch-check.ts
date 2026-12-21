@@ -169,11 +169,12 @@ function isScriptArgument(args: string[], index: number): boolean {
 
 /** One line that says why a sub-MCP cannot start and what to do. */
 export function describeLaunchProblem(mcp: Pick<SubMcpConfig, 'name' | 'scope' | 'projectRoot'>, problem: string): string {
-  const fix =
-    mcp.scope === 'project'
+  const fix = /\bFix: /.test(problem)
+    ? ''
+    : mcp.scope === 'project'
       ? `Fix the path in the project file of ${mcp.projectRoot ?? 'this project'}`
       : `Fix the path or remove it: meta-agentic-mcp remove ${mcp.name}`;
-  return `${mcp.name} cannot start: ${problem}. ${fix}`;
+  return `${mcp.name} cannot start: ${problem}.${fix ? ` ${fix}` : ''}`;
 }
 
 export function describeWorktree(mcp: Pick<SubMcpConfig, 'name'>, worktree: string): string {
