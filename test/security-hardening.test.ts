@@ -19,6 +19,7 @@ import {
 import { createFixtureMcp, textOf } from './helpers/fixtures.js';
 import { connectTestClient, createTempDir } from './helpers/test-utils.js';
 import { loadAdjusted } from '../src/util/load.js';
+import { fakeSecrets } from './helpers/fake-secrets.js';
 
 test('Keychain secrets survive getAllValues/loadFromEnvFile, .env avoids redundant reads, and extended token patterns are masked', () => {
   const homeDir = createTempDir('mam-sec-kc-');
@@ -91,15 +92,15 @@ test('Keychain secrets survive getAllValues/loadFromEnvFile, .env avoids redunda
     const samples: Array<{ name: string; raw: string; expected?: string }> = [
       {
         name: 'github_pat',
-        raw: ['github', '_pat_', '11ABCDEFG0123456789abcdef_XYZ9876543210'].join(''),
+        raw: fakeSecrets.githubPat(),
       },
       {
         name: 'aws_akia',
-        raw: ['AK', 'IA', 'IOSFODNN7EXAMPLE'].join(''),
+        raw: fakeSecrets.awsAccessKeyId(),
       },
       {
         name: 'google_aiza',
-        raw: ['AI', 'za', 'SyD-1234567890abcdefGHIJKLMNOPQRSTU'].join(''),
+        raw: fakeSecrets.googleApiKey(),
       },
       {
         name: 'jwt',
@@ -107,23 +108,23 @@ test('Keychain secrets survive getAllValues/loadFromEnvFile, .env avoids redunda
       },
       {
         name: 'stripe_sk_live',
-        raw: ['sk', '_live_', '51H8abcDEF0123456789xyz'].join(''),
+        raw: fakeSecrets.stripeSecretLive(),
       },
       {
         name: 'stripe_rk_live',
-        raw: ['rk', '_live_', '99ZyxWVU9876543210abcd'].join(''),
+        raw: fakeSecrets.stripeRestrictedLive(),
       },
       {
         name: 'huggingface',
-        raw: ['hf', '_', 'abcdefghijklmnopqrstuvwxyz012345'].join(''),
+        raw: fakeSecrets.huggingFace(),
       },
       {
         name: 'slack_webhook',
-        raw: ['https://hooks.', 'slack.com/', 'services/', 'T00000000/B00000000/', 'X'.repeat(24)].join(''),
+        raw: fakeSecrets.slackWebhook(),
       },
       {
         name: 'pem_private_key',
-        raw: ['-----BEGIN RSA ', 'PRIVATE KEY-----\n', 'MIIEpAIBAAKCAQEA0123456789abcdef\n', '-----END RSA ', 'PRIVATE KEY-----'].join(''),
+        raw: fakeSecrets.pemPrivateKey(),
       },
       {
         name: 'url_credentials',

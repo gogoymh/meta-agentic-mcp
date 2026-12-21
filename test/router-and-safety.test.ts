@@ -12,6 +12,7 @@ import {
   SecretStore,
 } from '../src/index.js';
 import { connectTestClient, createTempDir, getMockStdioScriptPath } from './helpers/test-utils.js';
+import { fakeSecrets } from './helpers/fake-secrets.js';
 
 test('Pluggable internal router (Anthropic/OpenAI API + Local CLI + fallback), payload preservation, read-only self-healing retry, risk labeling, read-only mode, similar MCP ambiguity, and reverse Roots/Elicitation relay', async () => {
   const homeDir = createTempDir('agentic-c2-');
@@ -111,7 +112,7 @@ if (stdin.includes('execution_history')) {
   };
 
   const daemon = new AgenticDaemon({ homeDir, config: cfg, useKeychain: false });
-  daemon.secretStore.set('ANTHROPIC_API_KEY', 'sk-ant-test-key-000000000');
+  daemon.secretStore.set('ANTHROPIC_API_KEY', fakeSecrets.anthropic('test-key-000000000'));
   daemon.secretStore.set('OPENAI_API_KEY', 'sk-openai-test-key-000000');
   await daemon.start();
 

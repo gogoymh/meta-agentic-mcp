@@ -13,6 +13,9 @@ import {
 } from '../src/index.js';
 import { connectTestClient, createTempDir, getMockStdioScriptPath } from './helpers/test-utils.js';
 import { runCliAsUser } from './helpers/fixtures.js';
+import { fakeSecrets } from './helpers/fake-secrets.js';
+
+const GITHUB_FAKE_TOKEN = fakeSecrets.githubClassic();
 
 test('Init migration (JSONC + TOML, relative/~ paths, secret extraction, custom autoUpdate:false, self-ref exclusion, conflict detection, dry-run, idempotency), uninstall --restore, doctor, export/import, out-of-band auth, and approval-gated hot-attach install', async () => {
   const userHome = createTempDir('agentic-c5-userhome-');
@@ -33,7 +36,7 @@ test('Init migration (JSONC + TOML, relative/~ paths, secret extraction, custom 
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-github@1.0.0"],
       "env": {
-        "GITHUB_TOKEN": "ghp_1234567890abcdefghijklmno"
+        "GITHUB_TOKEN": "${GITHUB_FAKE_TOKEN}"
       }
     },
     "custom_local": {
@@ -133,9 +136,9 @@ args = ["-y", "@different/github-mcp"]
 
     // Verify plaintext secrets were extracted out of config.json into SecretStore
     const rawConfigText = fs.readFileSync(configStore.configPath, 'utf8');
-    assert.ok(!rawConfigText.includes('ghp_1234567890abcdefghijklmno'), 'Plaintext GitHub token must not be in config.json');
+    assert.ok(!rawConfigText.includes(GITHUB_FAKE_TOKEN), 'Plaintext GitHub token must not be in config.json');
     assert.ok(!rawConfigText.includes('sk-notion-secret-999999999999'), 'Plaintext Notion key must not be in config.json');
-    assert.equal(secretStore.get('GITHUB_GITHUB_TOKEN'), 'ghp_1234567890abcdefghijklmno');
+    assert.equal(secretStore.get('GITHUB_GITHUB_TOKEN'), GITHUB_FAKE_TOKEN);
     assert.equal(secretStore.get('NOTION_NOTION_API_KEY'), 'sk-notion-secret-999999999999');
 
     // Verify client files were replaced with single meta-agentic-mcp entrypoint while preserving header comments & non-MCP settings
@@ -158,7 +161,7 @@ args = ["-y", "@different/github-mcp"]
     const exportFile = path.join(agenticHome, 'portable-export.json');
     assert.equal(await runCli(['export', exportFile, '--home', agenticHome]), 0);
     const exportedText = fs.readFileSync(exportFile, 'utf8');
-    assert.ok(!exportedText.includes('ghp_1234567890abcdefghijklmno'));
+    assert.ok(!exportedText.includes(GITHUB_FAKE_TOKEN));
     assert.ok(!exportedText.includes('sk-notion-secret-999999999999'));
 
     const secondHome = createTempDir('agentic-c5-import-');

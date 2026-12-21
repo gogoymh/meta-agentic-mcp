@@ -12,6 +12,7 @@ import {
 } from '../src/index.js';
 import { createTempDir } from './helpers/test-utils.js';
 import { createFixtureMcp, SIMPLE_TOOLS, startHarness, textOf } from './helpers/fixtures.js';
+import { fakeSecrets } from './helpers/fake-secrets.js';
 
 const RETIRED = 'claude-3-5-haiku-latest';
 const PLAN_INPUT = { query: 'hello', catalog: [], history: [] };
@@ -82,7 +83,7 @@ test('B4: the retired default model is gone, and a saved copy of it counts as no
     assert.ok(!JSON.stringify(cfg.router).includes(RETIRED));
 
     const secrets = new SecretStore({ homeDir, useKeychain: false });
-    secrets.set('ANTHROPIC_API_KEY', 'sk-ant-test-1234567890');
+    secrets.set('ANTHROPIC_API_KEY', fakeSecrets.anthropic('test-1234567890'));
     for (const primary of [{ type: 'anthropic' }, { type: 'anthropic', model: RETIRED }] as RouterBackendConfig[]) {
       const backend = createRouterBackend({ ...primary, baseUrl: model.baseUrl }, secrets);
       await backend.planStep(PLAN_INPUT);
