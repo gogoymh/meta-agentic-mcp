@@ -334,6 +334,28 @@ A reply is limited to 40,000 characters of text and `structuredContent` together
 
 Read on with `select` (JSON paths with `[*]`, slices, `[-1]`), `search` (words) or `offset`. This never runs the tool again. Ask for less up front with `select` or `maxChars` on the call itself; later batch steps still see the full result. Images, audio and resources are not touched, and MCPs with `preserveRawOutput: true` stay uncut unless the call asks. Full results are kept masked in owner-only files for 24 hours (64 MB at most), readable by the same session or the same `cwd`.
 
+### Saving files behind redacted credentials
+
+Some tools answer with a download instead of the file: a URL plus a short-lived credential, such as `pdfDownload: {url, headers: {Authorization: "Bearer …"}, curl, fileName, sizeBytes, sha256, expiresAt}`. The hub masks that credential in every reply, so the agent cannot use the URL itself. Masking stays on. Instead, let the hub fetch the file:
+
+```json
+{ "mcp": "scholar-monster", "tool": "get_compile_result", "arguments": { "project_id": "…", "job_id": "…" },
+  "saveFile": { "from": "pdfDownload", "path": "./cv.pdf" } }
+```
+
+```bash
+meta-agentic-mcp call scholar-monster get_compile_result --args-json '{"project_id":"…","job_id":"…"}' --save-file pdfDownload=./cv.pdf
+```
+
+The reply is the usual masked result plus one line: `Saved /abs/cv.pdf (48213 bytes, sha256 …). Matches the sizeBytes and sha256 of the result.` When a reply had values masked, its last line says which (`pdfDownload.headers.Authorization, pdfDownload.curl`) and how to save the file. The CLI prints these lines on stderr, so stdout stays the tool's data.
+
+- `from` is a JSON path in the result (`structuredContent`, or text that is JSON). `path` is a file, or an existing folder where the result's `fileName` is used. A relative path needs `cwd` (the CLI sends its own).
+- Only `https` is fetched, redirects too (at most 5). When a redirect leaves the first origin, the result's headers are dropped. Only the headers of the result are sent, as they are: no stored secret is added and `${secret:…}` is not resolved.
+- An existing file is replaced only with `"overwrite": true` (`--overwrite`). Symbolic links and the hub home folder are refused.
+- The file is written to a hidden `.part` file next to it, checked against `sizeBytes` and `sha256` when the result has them, then renamed. A non-2xx answer, a mismatch, an expired `expiresAt`, more than 512 MB without a `sizeBytes`, 120 seconds or a cancel leave no file.
+- The credential is used in memory for this one call. The reply, the audit log (a `download` entry with origin, bytes, SHA-256 and redirects), memory and kept results never hold it.
+- Limits: not with `background` or in a `forEach` step. A remote (http or OpenAPI) sub-MCP may point to a loopback, private or link-local IP address only when it is its own host; a DNS name that resolves to such an address is not checked.
+
 ### OpenAPI APIs as sub-MCPs
 
 Any REST API with an OpenAPI 3.x JSON spec becomes a sub-MCP, with no server to write:
@@ -429,6 +451,7 @@ A refused install names the exact command for each value (`meta-agentic-mcp auth
 | `meta-agentic-mcp serve` | Start the lightweight stdio MCP bridge (auto-starts the shared daemon if needed). |
 | `meta-agentic-mcp tools [words]` | List or search every connected tool. `tools <mcp> <tool>` prints its schema. |
 | `meta-agentic-mcp call <mcp> <tool> [--args-json <json>\|-]` | Run a tool from a shell, see [Terminal Use](#terminal-use). |
+| `meta-agentic-mcp call <mcp> <tool> --save-file <from>=<file> [--overwrite]` | Let the hub download the file the result describes, see [Saving files](#saving-files-behind-redacted-credentials). |
 | `meta-agentic-mcp daemon <start\|stop\|status\|run\|check>` | Control or inspect the background shared daemon process. |
 | `meta-agentic-mcp status` | Show live daemon state, read-only mode, and sub-MCP summary (works offline too). |
 | `meta-agentic-mcp add <name> --command <cmd> [--args "a,b"]` | Register and hot-attach a local stdio sub-MCP (supports `--alias`, `--purpose`). |
@@ -459,6 +482,7 @@ Scripts, cron jobs and agents without MCP support can use every connected tool:
 meta-agentic-mcp tools "pull request"
 meta-agentic-mcp call github get_pull_request --args-json '{"number": 42}' --select title
 echo '{"pr": 43}' | meta-agentic-mcp call --memory release-note --args-json -
+meta-agentic-mcp call scholar-monster download_pdf --args-json '{"project_id":"…","job_id":"…"}' --save-file pdfDownload=./cv.pdf
 ```
 
 The result goes to stdout and messages to stderr. The exit status is 0 only when everything succeeded. These calls pass the same checks as calls from chat. Output is complete unless you give `--max-chars`; `--json` prints the raw result.

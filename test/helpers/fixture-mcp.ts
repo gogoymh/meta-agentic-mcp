@@ -12,6 +12,8 @@ export interface FixtureSpec {
   resources?: Array<Record<string, unknown>>;
   resourceTemplates?: Array<Record<string, unknown>>;
   prompts?: Array<Record<string, unknown>>;
+  /** Text a tool returns, kept out of tools/list (unlike a tool's `returns`). */
+  results?: Record<string, string>;
   /** Splits list replies into pages of this size. */
   pageSize?: number;
   /** Every call is appended here as "start <tool> <args>" and "end <tool>". */
@@ -64,6 +66,8 @@ async function callTool(
   progressToken?: unknown,
 ): Promise<Record<string, unknown>> {
   const text = (t: string, extra = {}) => ({ content: [{ type: 'text', text: t }], ...extra });
+  const fixed = spec().results?.[name];
+  if (fixed !== undefined) return text(fixed);
   const defined = (spec().tools ?? []).find((t) => t?.name === name);
   if (typeof defined?.returns === 'string') {
     return text(defined.returns, defined.returnsError ? { isError: true } : {});

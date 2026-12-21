@@ -35,7 +35,7 @@ export const META_TOOLS: McpToolDefinition[] = [
   {
     name: 'agentic_call',
     description:
-      'Directly invoke a known sub-MCP tool or a saved feature memory shortcut (pass-through) without invoking the internal routing LLM. Fastest path when the exact MCP+tool or a saved `memory` shortcut name is known. Unsure about the arguments? Read the schema first with agentic_status(mcp, tool). Two or more calls: send them together in `calls` (one round trip, parallel by default) instead of one by one. Also reads a resource (`mcp` + `resource`) or gets a prompt (`mcp` + `prompt`). Long replies are cut and carry a result id: read the rest with `result` instead of repeating the call, or ask for less up front with `select`.',
+      'Directly invoke a known sub-MCP tool or a saved feature memory shortcut (pass-through) without invoking the internal routing LLM. Fastest path when the exact MCP+tool or a saved `memory` shortcut name is known. Unsure about the arguments? Read the schema first with agentic_status(mcp, tool). Two or more calls: send them together in `calls` (one round trip, parallel by default) instead of one by one. Also reads a resource (`mcp` + `resource`) or gets a prompt (`mcp` + `prompt`). Long replies are cut and carry a result id: read the rest with `result` instead of repeating the call, or ask for less up front with `select`. Credentials in replies are masked as [REDACTED] and the reply ends with a line naming where. When a result describes a download (url + headers, e.g. pdfDownload), pass `saveFile` {from, path} and the hub downloads it with the unmasked values: https only, only the result\'s headers (dropped when a redirect changes origin), checked against sizeBytes/sha256, no overwrite unless `overwrite`: true. The reply gives the path, size and SHA-256, never the credential.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -48,6 +48,17 @@ export const META_TOOLS: McpToolDefinition[] = [
         arguments: {
           type: 'object',
           description: 'Arguments object to pass directly to the sub-MCP tool (merged over shortcut defaults when `memory` is used).',
+        },
+        saveFile: {
+          type: 'object',
+          description:
+            'Download the file this call\'s result describes and write it locally. `from`: JSON path of the download in the result (an object with url, optional headers, sizeBytes, sha256, expiresAt, fileName), e.g. "pdfDownload". `path`: file, or existing folder (uses fileName); relative to `cwd`. `overwrite`: replace an existing file (default false). Not with `background`.',
+          properties: {
+            from: { type: 'string' },
+            path: { type: 'string' },
+            overwrite: { type: 'boolean' },
+          },
+          required: ['from', 'path'],
         },
         resource: { type: 'string', description: 'Resource URI to read from `mcp` instead of calling a tool.' },
         prompt: { type: 'string', description: 'Prompt name to get from `mcp` instead of calling a tool.' },
@@ -91,6 +102,12 @@ export const META_TOOLS: McpToolDefinition[] = [
               },
               select: { type: 'array', items: { type: 'string' } },
               maxChars: { type: 'number' },
+              saveFile: {
+                type: 'object',
+                description: 'As `saveFile` of a single call: download the file this step\'s result describes. Not with `forEach`.',
+                properties: { from: { type: 'string' }, path: { type: 'string' }, overwrite: { type: 'boolean' } },
+                required: ['from', 'path'],
+              },
             },
           },
         },

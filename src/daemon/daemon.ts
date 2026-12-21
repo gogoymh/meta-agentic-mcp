@@ -37,6 +37,7 @@ import {
   RecentCalls,
 } from '../router/auto-macro.js';
 import { fitReply, parseMaxChars, parseSelect, readKept, ResultStore, selectReply } from '../router/results.js';
+import { withRedactionNotice } from '../router/redaction.js';
 import { rankTools } from '../router/shortlist.js';
 import { localNameFor, RegistryClient } from '../discovery/registry.js';
 import { ApprovalManager, detectInlineSecretsInManageArgs, fingerprintCall } from '../security/approval.js';
@@ -132,6 +133,8 @@ export interface DaemonOptions {
   installSourceCheckMs?: number;
   /** The steps of an automatic self-update; tests pass stand-ins. */
   selfUpdater?: SelfUpdater;
+  /** Certificates `saveFile` downloads also trust; tests pass the one of their https server. */
+  downloadCa?: string | Buffer;
 }
 
 /** `self-update --from`, the check that the installed build starts, and `--rollback`. */
@@ -265,6 +268,7 @@ export class AgenticDaemon {
     );
     this.jobs = new JobRegistry(this.config.daemon.cacheDir, this.config.daemon.maxBackgroundJobs ?? 8);
     this.router.setJobs(this.jobs);
+    this.router.setDownloadCa(options.downloadCa);
 
     this.results = new ResultStore(path.join(this.config.daemon.cacheDir, 'results'), () => this.config.results);
     this.updater.setCommit((change) => this.changeConfig(change));
@@ -1263,7 +1267,7 @@ export class AgenticDaemon {
       const stored = this.jobs.resultOf(id);
       if (stored) {
         const save = () => this.results.save(stored, owner);
-        return fitReply(stored, limit, save);
+        return withRedactionNotice(fitReply(stored, limit, save), stored);
       }
     }
     return jobStatusReply(current);
@@ -1313,7 +1317,7 @@ export class AgenticDaemon {
               `Result "${displaySafe(args.result, 60)}" was not found. It may have expired, or it belongs to another session (pass the same \`cwd\` as in the call).`,
             );
           }
-          return readKept(args.result, kept, args, limit);
+          return withRedactionNotice(readKept(args.result, kept, args, limit), kept);
         }
         const memoryName = typeof args.memory === 'string' && !args.mcp && !args.tool ? args.memory : undefined;
         const macro = memoryName && args.calls === undefined ? this.memoryStore.getShortcut(memoryName)?.macro : undefined;
@@ -1327,7 +1331,7 @@ export class AgenticDaemon {
         }
         const background = args.background === true;
         const callOne = (
-          step: Partial<Record<'mcp' | 'tool' | 'memory' | 'resource' | 'prompt' | 'arguments', unknown>>,
+          step: Partial<Record<'mcp' | 'tool' | 'memory' | 'resource' | 'prompt' | 'arguments' | 'saveFile', unknown>>,
           onToolProgress?: (update: ProgressUpdate) => void,
           stepSignal?: AbortSignal,
         ) => {
@@ -1348,6 +1352,7 @@ export class AgenticDaemon {
             viaMacro: macro !== undefined,
             background: background && batch.calls === undefined,
             noPromote: batch.calls !== undefined,
+            saveFile: step.saveFile,
           });
         };
         /** The user chose to see everything from this MCP, unless the call itself asks for less. */
@@ -1370,7 +1375,7 @@ export class AgenticDaemon {
           const save = () => this.results.save(full, owner);
           const paths = parseSelect(args.select);
           const selected = paths ? selectReply(full, paths, save) : full;
-          return isRaw(args) ? selected : fitReply(selected, limit, save);
+          return withRedactionNotice(isRaw(args) ? selected : fitReply(selected, limit, save), full);
         }
         if (!Array.isArray(batch.calls)) {
           return errorResult(`\`calls\` must be an array of up to ${MAX_BATCH_STEPS} steps.`);
@@ -1416,7 +1421,10 @@ export class AgenticDaemon {
         if (macro) this.memoryStore.recordFastPathHit('shortcut', memoryName!);
         // Very many steps, or long errors: cut the list itself.
         const wantsAll = (step: BatchStep) => step.maxChars === 0 || isRaw(step);
-        return plan.steps.some(wantsAll) ? result : fitReply(result, limit, () => this.results.save(result, owner));
+        return withRedactionNotice(
+          plan.steps.some(wantsAll) ? result : fitReply(result, limit, () => this.results.save(result, owner)),
+          result,
+        );
       }
 
       case 'agentic_manage':
