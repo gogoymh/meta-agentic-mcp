@@ -26,6 +26,7 @@ import { AutoUpdater, VersionResolver } from '../updater/updater.js';
 import { InternalRouter, RequestApproval } from '../router/router.js';
 import { BatchStep, MAX_BATCH_STEPS, parseArguments, parseBatch, runBatch } from '../router/batch.js';
 import { buildMacro, describeParameters, expandMacro, findRepeatedSequence } from '../router/macros.js';
+import { openApiConfigFromInput } from '../mcp/openapi-client.js';
 import {
   autoMacroToEvict,
   buildAutoMacro,
@@ -1766,8 +1767,22 @@ export class AgenticDaemon {
     caller: { session?: ClientSession; signal?: AbortSignal; lastBatch?: Record<string, unknown> } = {},
   ): Promise<McpToolCallResult> {
     this.syncExternalConfig();
-    const action = String(args.action ?? '');
+    // "add" is what people call it; it is the same as install.
+    let action = String(args.action ?? '');
+    if (action === 'add') action = 'install';
     let mcpName = typeof args.mcp === 'string' ? args.mcp : '';
+    if (action === 'install' && (args.type === 'openapi' || args.transport === 'openapi' || args.openapi !== undefined)) {
+      try {
+        const source = isPlainRecord(args.openapi) ? { ...args, ...args.openapi } : args;
+        const { openapi, headers } = openApiConfigFromInput(source);
+        const { type: _type, spec: _spec, baseUrl: _baseUrl, auth: _auth, methodRisk: _risk, ...rest } = args;
+        args = { ...rest, action, transport: 'openapi', openapi, ...(headers ? { headers } : {}) };
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    } else if (action !== String(args.action ?? '')) {
+      args = { ...args, action };
+    }
     const chatMayApprove = this.config.security.approvalChannel === 'chat';
 
     // 1. Approve / Reject pending changes
@@ -1842,7 +1857,8 @@ export class AgenticDaemon {
       const env = (args.env && typeof args.env === 'object' ? args.env : undefined) as
         | Record<string, string>
         | undefined;
-      const headers = (args.headers && typeof args.headers === 'object' ? args.headers : undefined) as
+      const queryAuth = isPlainRecord(args.openapi) ? (args.openapi.queryAuth as Record<string, string> | undefined) : undefined;
+      const headers = (args.headers && typeof args.headers === 'object' ? { ...args.headers, ...(queryAuth ?? {}) } : queryAuth) as
         | Record<string, string>
         | undefined;
       const secretCheck = detectInlineSecretsInManageArgs(mcpName, env, headers, {
@@ -1864,6 +1880,7 @@ export class AgenticDaemon {
             blockedInlineSecret: true,
             offendingKeys: secretCheck.offendingKeys,
             authCommand: `meta-agentic-mcp auth ${mcpName}`,
+            fixes: secretCheck.fixes,
           },
         };
       }
@@ -1881,6 +1898,11 @@ export class AgenticDaemon {
     if (!bypassApproval && this.config.security.requireApprovalForManage && APPROVAL_ACTIONS.has(action)) {
       const kind = action === 'install' ? 'install' : action === 'remove' ? 'remove' : 'policy';
       const summary = `관리 작업 승인 필요: action=${action}${mcpName ? `, mcp=${displaySafe(mcpName, 64)}` : ''}`;
+      const fingerprint = fingerprintCall('manage', action, essentialManageArgs(args));
+      const reused = this.approvalManager.findByFingerprint(fingerprint, 'pending');
+      // A changed request for the same MCP replaces the one still waiting: one decision, not a pile.
+      const replaced =
+        reused || !mcpName || kind !== 'install' ? [] : this.approvalManager.supersede(kind, mcpName, fingerprint);
       const approval = this.approvalManager.create(
         kind,
         mcpName || 'global',
@@ -1888,16 +1910,28 @@ export class AgenticDaemon {
         { action, args },
         {
           target: this.describeManageTarget(action, mcpName, args),
-          fingerprint: fingerprintCall('manage', action, args),
+          fingerprint,
         },
       );
-      this.auditLogger.log({
-        event: 'approval',
-        mcpName: mcpName || 'global',
-        status: 'pending',
-        message: summary,
-        details: { approvalId: approval.id, action },
-      });
+      if (reused || replaced.length > 0) {
+        this.auditLogger.log({
+          event: 'approval',
+          mcpName: mcpName || 'global',
+          status: 'pending',
+          message: reused
+            ? `Same ${action} request again; kept the waiting approval ${approval.id}`
+            : `Replaced waiting approval ${replaced.join(', ')} with ${approval.id} for a changed ${action} request`,
+        });
+      }
+      if (!reused) {
+        this.auditLogger.log({
+          event: 'approval',
+          mcpName: mcpName || 'global',
+          status: 'pending',
+          message: summary,
+          details: { approvalId: approval.id, action },
+        });
+      }
       const status = await this.askUser(approval, caller.session, caller.signal);
       if (status === 'approved') return this.executeApprovedAction(approval);
       if (status === 'rejected') return this.rejectedResult(approval.id);
@@ -2018,6 +2052,7 @@ export class AgenticDaemon {
           command: typeof args.command === 'string' ? args.command : undefined,
           args: Array.isArray(args.args) ? args.args.map(String) : undefined,
           url: typeof args.url === 'string' ? args.url : undefined,
+          ...(isPlainRecord(args.openapi) ? { openapi: args.openapi as unknown as SubMcpConfig['openapi'] } : {}),
           env: args.env as Record<string, string> | undefined,
           headers: args.headers as Record<string, string> | undefined,
           alias: typeof args.alias === 'string' ? args.alias : undefined,
@@ -2434,4 +2469,14 @@ async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<st
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
+}
+
+/** What an install does, without the words around it: two requests that differ only in those are the same. */
+function essentialManageArgs(args: Record<string, unknown>): Record<string, unknown> {
+  const { purpose: _p, alias: _a, description: _d, source: _s, cwd: _c, ...rest } = args;
+  return rest;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

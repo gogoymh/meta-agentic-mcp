@@ -225,7 +225,7 @@ export class AutoUpdater {
     }
 
     // Remote HTTP MCPs: refresh tool list / schema changes rather than package version bump
-    if (mcp.transport === 'http') {
+    if (mcp.transport === 'http' || mcp.transport === 'openapi') {
       try {
         const inst = await this.pool.getOrStartInstance(mcpName);
         await this.pool.refreshMetadataFromClient(mcp, inst.client);

@@ -1,4 +1,4 @@
-export type TransportType = 'stdio' | 'http';
+export type TransportType = 'stdio' | 'http' | 'openapi';
 export type SessionMode = 'shared' | 'per-session';
 export type RiskLevel = 'read' | 'write' | 'destructive' | 'external';
 export type RouterBackendType =
@@ -49,6 +49,8 @@ export interface SubMcpConfig {
   headers?: Record<string, string>;
   authType?: 'none' | 'bearer' | 'oauth';
   oauth?: OAuthConfig;
+  /** transport "openapi": a REST API whose operations are served as tools. */
+  openapi?: import('../mcp/openapi-client.js').OpenApiSource;
   // lifecycle & update policy
   enabled: boolean;
   autoUpdate: boolean;

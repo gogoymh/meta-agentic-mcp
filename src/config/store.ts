@@ -630,7 +630,7 @@ export function normalizeSubMcpConfig(
   scope: 'global' | 'project' = 'global',
   projectRoot?: string,
 ): SubMcpConfig {
-  const transport = partial.transport ?? (partial.url ? 'http' : 'stdio');
+  const transport = partial.transport ?? (partial.openapi ? 'openapi' : partial.url ? 'http' : 'stdio');
   const isVersionedPkg = detectVersionedPackage(partial.command, partial.args);
   const autoUpdate =
     partial.autoUpdate !== undefined ? partial.autoUpdate : transport === 'stdio' && isVersionedPkg !== undefined;
@@ -646,6 +646,7 @@ export function normalizeSubMcpConfig(
     env: partial.env ? { ...partial.env } : undefined,
     url: partial.url,
     headers: partial.headers ? { ...partial.headers } : undefined,
+    ...(partial.openapi ? { openapi: structuredClone(partial.openapi) } : {}),
     authType: partial.authType ?? (partial.oauth ? 'oauth' : 'none'),
     oauth: partial.oauth
       ? {

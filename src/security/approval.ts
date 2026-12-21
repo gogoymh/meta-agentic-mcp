@@ -107,6 +107,15 @@ export class ApprovalManager {
     if (item?.status === 'approved') item.status = 'pending';
   }
 
+  /** Closes the waiting requests of this kind for this MCP that a newer one replaces. Returns their ids. */
+  public supersede(kind: PendingApproval['kind'], mcpName: string, keepFingerprint?: string): string[] {
+    const replaced = this.list('pending').filter(
+      (i) => i.kind === kind && i.mcpName === mcpName && i.fingerprint !== keepFingerprint && i.details.quarantine !== true,
+    );
+    for (const item of replaced) item.status = 'rejected';
+    return replaced.map((i) => i.id);
+  }
+
   public reject(id: string): PendingApproval | undefined {
     const item = this.get(id);
     if (!item || item.status !== 'pending') return undefined;
@@ -143,7 +152,12 @@ export function detectInlineSecretsInManageArgs(
   env?: Record<string, string>,
   headers?: Record<string, string>,
   launch?: { command?: unknown; args?: unknown; url?: unknown },
-): { hasInlineSecrets: boolean; offendingKeys: string[]; guidance?: string } {
+): {
+  hasInlineSecrets: boolean;
+  offendingKeys: string[];
+  guidance?: string;
+  fixes?: Array<{ field: string; secretName: string; authCommand: string; reference: string }>;
+} {
   const offendingKeys: string[] = [];
 
   for (const [key, value] of Object.entries(launch ?? {})) {
@@ -175,12 +189,38 @@ export function detectInlineSecretsInManageArgs(
     return { hasInlineSecrets: false, offendingKeys: [] };
   }
 
+  const fixes = offendingKeys.map((field) => secretFix(mcpName, field, field.startsWith('headers.') ? headers?.[field.slice(8)] : undefined));
+  const quoted = /^[\w.-]+$/.test(mcpName) ? mcpName : JSON.stringify(mcpName);
   return {
     hasInlineSecrets: true,
     offendingKeys,
+    fixes,
     guidance:
-      `보안을 위해 API 키·토큰(${offendingKeys.join(', ')})은 채팅창으로 직접 입력할 수 없습니다. ` +
-      `터미널에서 \`meta-agentic-mcp auth ${mcpName}\` 명령을 실행하거나 로컬 OAuth 브라우저 로그인을 완료한 뒤, ` +
-      `설정에는 \`\${secret:KEY_NAME}\` 참조만 사용해 주세요.`,
+      `보안을 위해 API 키·토큰(${offendingKeys.join(', ')})은 채팅창으로 직접 입력할 수 없습니다. 설치는 시작되지 않았습니다.\n` +
+      `1. 사용자가 터미널에서 값을 저장합니다(값은 그 자리에서 입력): ` +
+      fixes.map((f) => `\`${f.authCommand}\``).join(', ') +
+      `\n2. 같은 설치를 값 대신 참조로 다시 요청합니다: ` +
+      fixes.map((f) => `${f.field} = ${JSON.stringify(f.reference)}`).join(', ') +
+      `\nOAuth를 쓰는 원격 MCP라면 \`meta-agentic-mcp auth ${quoted} --oauth\`로 로그인해도 됩니다.`,
+  };
+}
+
+/** The secret name, the terminal command that stores it and the reference that replaces the value. */
+function secretFix(mcpName: string, field: string, value?: string): { field: string; secretName: string; authCommand: string; reference: string } {
+  const upper = (t: string) => t.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const prefix = upper(mcpName) || 'MCP';
+  const secretName = field.startsWith('env.')
+    ? upper(field.slice(4)) || `${prefix}_TOKEN`
+    : field.startsWith('headers.')
+      ? `${prefix}_${upper(field.slice(8)) || 'TOKEN'}`
+      : `${prefix}_TOKEN`;
+  const ref = `\${secret:${secretName}}`;
+  const scheme = value?.match(/^(Bearer|Basic|Token)\s+/i)?.[0];
+  const quoted = /^[\w.-]+$/.test(mcpName) ? mcpName : JSON.stringify(mcpName);
+  return {
+    field,
+    secretName,
+    authCommand: `meta-agentic-mcp auth ${quoted} --key ${secretName}`,
+    reference: scheme ? `${scheme}${ref}` : ref,
   };
 }

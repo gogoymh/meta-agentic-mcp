@@ -31,6 +31,7 @@ import { classifyFailure, failureMessage } from '../logging/failure.js';
 import { McpFeature, McpRpcError, ProgressUpdate, RequestOptions, SubMcpClient } from './client-interface.js';
 import { StdioMcpClient } from './stdio-client.js';
 import { HttpMcpClient } from './http-client.js';
+import { OpenApiClient } from './openapi-client.js';
 import { checkLaunch, describeLaunchProblem, LaunchCheck } from './launch-check.js';
 import { describeMovedSource, SourcePins } from './source-pin.js';
 
@@ -79,7 +80,7 @@ function isTransportException(err: unknown, callerAborted: boolean): boolean {
   if (/^Unknown sub-MCP /i.test(message)) return false;
   if (/is disabled$/i.test(message)) return false;
   if (/defined in an untrusted project file/i.test(message)) return false;
-  if (/cannot start: (?:program|folder|file) /i.test(message)) return false;
+  if (/cannot start: (?:program|folder|file|its worktree) /i.test(message)) return false;
   if (/Authentication expired or unauthorized|\(HTTP 4(?:01|03)\)/i.test(message)) return false;
   if (/returned HTTP 4(?:00|04|05|22)\b/i.test(message)) return false;
   return true;
@@ -158,7 +159,7 @@ export interface PoolStatusSnapshot {
   key: string;
   cacheKey: string;
   mcpName: string;
-  transport: 'stdio' | 'http';
+  transport: 'stdio' | 'http' | 'openapi';
   sessionMode: 'shared' | 'per-session';
   sessionId?: string;
   state: PoolInstance['state'];
@@ -674,6 +675,13 @@ export class SubMcpPool {
   }
 
   public createClient(mcp: SubMcpConfig, effectiveCwd?: string): SubMcpClient {
+    if (mcp.transport === 'openapi') {
+      return new OpenApiClient(
+        mcp,
+        this.secretStore.resolveHeaders(mcp.headers),
+        this.secretStore.resolveHeaders(mcp.openapi?.queryAuth),
+      );
+    }
     if (mcp.transport === 'http') {
       const headers = this.secretStore.resolveHeaders(mcp.headers);
       return new HttpMcpClient(mcp, headers, { secretStore: this.secretStore });
@@ -829,13 +837,23 @@ export class SubMcpPool {
     const cacheKey = toolCacheKey(mcp);
     const schemaHash = computeSchemaHash(tools);
     const known = this.toolCache[cacheKey];
-    const riskLabels: Record<string, RiskLevel> =
-      known &&
+    // A REST operation's risk is its HTTP method, not a guess from its name.
+    const methodLabels = client instanceof OpenApiClient ? { ...client.riskLabels(), ...(mcp.toolRiskOverrides ?? {}) } : undefined;
+    if (client instanceof OpenApiClient && client.getSkippedOperations() > 0) {
+      this.auditLogger.log({
+        event: 'healthcheck',
+        mcpName: mcp.name,
+        status: 'error',
+        message: `OpenAPI spec has more operations than the limit; left out ${client.getSkippedOperations()}`,
+      });
+    }
+    const riskLabels: Record<string, RiskLevel> = methodLabels ??
+      (known &&
       known.schemaHash === schemaHash &&
       known.riskClassifierVersion === RISK_CLASSIFIER_VERSION &&
       !mcp.toolRiskOverrides
         ? known.riskLabels
-        : await classifyTools(tools, mcp.toolRiskOverrides, this.agentRiskClassifier);
+        : await classifyTools(tools, mcp.toolRiskOverrides, this.agentRiskClassifier));
 
     // Read again: another refresh may have finished while the classifier ran.
     const existing = this.toolCache[cacheKey];

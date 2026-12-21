@@ -344,3 +344,42 @@ setInterval(() => {}, 10_000);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('an inline secret is refused with the exact auth command and reference, and repeated installs keep one approval', async () => {
+  const homeDir = createTempDir('mam-sec-install-');
+  const daemon = new AgenticDaemon({ homeDir, useKeychain: false });
+  await daemon.start();
+  try {
+    const client = await connectTestClient(daemon.getSocketPath());
+    const manage = async (args: Record<string, unknown>) =>
+      (await client.request('tools/call', { name: 'agentic_manage', arguments: { action: 'install', ...args } })) as McpToolCallResult;
+    const base = { mcp: 'monid', transport: 'http', url: 'https://example.com/mcp' };
+
+    const refused = await manage({ ...base, headers: { Authorization: 'Bearer abcdEFGH1234ijklMNOP5678qrst' } });
+    assert.equal(refused.isError, true);
+    const text = textOf(refused);
+    assert.match(text, /`meta-agentic-mcp auth monid --key MONID_AUTHORIZATION`/);
+    assert.match(text, /headers\.Authorization = "Bearer \$\{secret:MONID_AUTHORIZATION\}"/);
+    assert.doesNotMatch(text, /abcdEFGH1234/);
+    const fixes = (refused.structuredContent as { fixes: Array<{ reference: string }> }).fixes;
+    assert.equal(fixes[0].reference, 'Bearer ${secret:MONID_AUTHORIZATION}');
+    assert.equal(daemon.approvalManager.list('pending').length, 0, 'a refused install waits for nothing');
+
+    // The agent follows the reply, then asks again, also with other words around it
+    const fixed = { ...base, headers: { Authorization: fixes[0].reference } };
+    const first = await manage(fixed);
+    const again = await manage({ ...fixed, purpose: 'Search monid' });
+    const id = (r: McpToolCallResult) => (r.structuredContent as { approval: { id: string } }).approval.id;
+    assert.equal(id(again), id(first), 'the same request keeps its approval');
+    assert.equal(daemon.approvalManager.list('pending').length, 1);
+
+    // A changed request replaces the waiting one instead of piling up
+    const changed = await manage({ ...fixed, url: 'https://example.com/v2/mcp' });
+    assert.notEqual(id(changed), id(first));
+    assert.deepEqual(daemon.approvalManager.list('pending').map((a) => a.id), [id(changed)]);
+    client.close();
+  } finally {
+    await daemon.stop();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});

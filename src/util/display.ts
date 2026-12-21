@@ -30,7 +30,9 @@ export function collectSecretRefs(mcp: Partial<SubMcpConfig>): string[] {
 /** The exact command or URL a sub-MCP definition would use, with everything that changes what it does. */
 export function describeLaunch(mcp: Partial<SubMcpConfig>): string {
   const parts = [
-    mcp.url
+    mcp.openapi
+      ? `OpenAPI: ${displaySafe(typeof mcp.openapi.spec === 'string' ? mcp.openapi.spec : '(inline spec)')}${mcp.openapi.baseUrl ? ` at ${displaySafe(mcp.openapi.baseUrl)}` : ''}`
+      : mcp.url
       ? `URL: ${displaySafe(mcp.url)}`
       : `command: ${[mcp.command ?? '(none)', ...(mcp.args ?? [])].map((a) => shellQuote(String(a))).join(' ')}`,
   ];

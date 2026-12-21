@@ -110,7 +110,7 @@ export type McpFeature = 'resources' | 'prompts';
 
 export interface SubMcpClient {
   readonly mcpName: string;
-  readonly transport: 'stdio' | 'http';
+  readonly transport: 'stdio' | 'http' | 'openapi';
   readonly pid?: number;
   isConnected(): boolean;
   connect(timeoutMs?: number): Promise<void>;
