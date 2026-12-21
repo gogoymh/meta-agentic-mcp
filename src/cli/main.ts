@@ -53,6 +53,8 @@ Use
   status                           What the hub serves now
   tools [<mcp>] [--json]           List tools
   call <mcp> <tool> [--args-json '{...}'] [--select <path>]
+       [--save-file <from>=<file> [--overwrite]]
+                                   Hub downloads the file the result describes
   approvals | approve <id> | reject <id>
   memory list|save|forget|pin|unpin|clear
   logs [--mcp <name>] [--limit <n>]
@@ -549,6 +551,8 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
           argsJson: flags.argsJson,
           select: flags.select,
           maxChars: flags.maxChars,
+          saveFile: flags.saveFile,
+          overwrite: flags.overwrite,
           json: flags.json,
           cwd: path.resolve(flags.cwd ?? process.cwd()),
         },
@@ -902,6 +906,8 @@ interface ParsedFlags {
   memory?: string;
   select: string[];
   maxChars?: string;
+  saveFile?: string;
+  overwrite: boolean;
   from?: string;
   branch?: string;
   rollback: boolean;
@@ -922,6 +928,7 @@ function parseFlags(argv: string[]): ParsedFlags {
     oauth: false,
     noOpen: false,
     select: [],
+    overwrite: false,
     rollback: false,
     help: false,
     version: false,
@@ -968,6 +975,8 @@ function parseFlags(argv: string[]): ParsedFlags {
     else if (a === '--memory') out.memory = argv[++i];
     else if (a === '--select') out.select.push(argv[++i]);
     else if (a === '--max-chars') out.maxChars = argv[++i];
+    else if (a === '--save-file') out.saveFile = argv[++i];
+    else if (a === '--overwrite') out.overwrite = true;
     else if (a === '--timeout') out.timeout = argv[++i];
     else if (a === '--from') out.from = argv[++i];
     else if (a === '--branch') out.branch = argv[++i];

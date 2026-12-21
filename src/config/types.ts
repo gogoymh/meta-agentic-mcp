@@ -409,7 +409,8 @@ export interface AuditLogEntry {
     | 'approval'
     | 'manage'
     | 'security'
-    | 'daemon';
+    | 'daemon'
+    | 'download';
   sessionId?: string;
   cwd?: string;
   mcpName?: string;

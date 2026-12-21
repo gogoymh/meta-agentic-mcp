@@ -1,3 +1,4 @@
+import type { Redaction } from './redaction.js';
 import { isDeepStrictEqual } from 'node:util';
 import { McpContentBlock, McpToolCallResult } from '../config/types.js';
 import type { ProgressUpdate } from '../mcp/client-interface.js';
@@ -40,6 +41,8 @@ export interface BatchStep {
   /** Show only these JSON paths of the result. Later steps still see all of it. */
   select?: string[];
   maxChars?: number;
+  /** Passed to the call: download the file its result describes. */
+  saveFile?: unknown;
 }
 
 export interface BatchPlan {
@@ -202,6 +205,7 @@ export function parseBatch(args: Record<string, unknown>): BatchPlan {
     if (seen.has(id)) throw new Error(`Duplicate step id "${id}".`);
     const when = c.when !== undefined ? parseCondition(c.when, id, seen) : undefined;
     const forEach = c.forEach !== undefined ? parseForEach(c.forEach, id, seen) : undefined;
+    if (c.saveFile !== undefined && forEach) throw new Error(`Step "${id}" has both \`forEach\` and \`saveFile\`; save one file per step.`);
     const parsedArgs = parseArguments(c.arguments);
     validateValuePlaceholders(parsedArgs, id, forEach !== undefined);
     const step: BatchStep = {
@@ -216,6 +220,7 @@ export function parseBatch(args: Record<string, unknown>): BatchPlan {
       ...(forEach ? { forEach } : {}),
       ...(c.select === undefined ? {} : { select: parseSelect(c.select) }),
       ...(c.maxChars === undefined ? {} : { maxChars: parseMaxChars(c.maxChars) }),
+      ...(c.saveFile === undefined ? {} : { saveFile: c.saveFile }),
     };
     for (const ref of collectRefs(step.arguments)) {
       if (!seen.has(ref)) {
@@ -646,11 +651,16 @@ export async function runBatch(
     shown === steps
       ? {}
       : { note: `Steps with "truncated" show only the beginning. Read the rest: ${readHint('<truncated.result>')}.` };
+  const hidden = plan.steps.flatMap((s) => {
+    const r = results.get(s.id)?._meta?.redacted as Redaction | undefined;
+    const saved = results.get(s.id)?._meta?.savedFile !== undefined;
+    return r ? [{ id: s.id, paths: r.paths, ...(r.count ? { count: r.count } : {}), ...(r.from && !saved ? { from: r.from } : {}) }] : [];
+  });
   return {
     // Partial success is not an error: repeating the whole batch would repeat its side effects.
     ...(summary.ok === 0 ? { isError: true } : {}),
     content: [{ type: 'text', text: JSON.stringify({ ...summary, ...note, steps: shown }) }, ...media],
-    _meta: { batch: summary },
+    _meta: { batch: summary, ...(hidden.length > 0 ? { redacted: { paths: [], steps: hidden } satisfies Redaction } : {}) },
   };
 }
 

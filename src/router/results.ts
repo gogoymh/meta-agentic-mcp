@@ -189,7 +189,7 @@ export function parseSelect(value: unknown): string[] | undefined {
 }
 
 /** The data of a reply as JSON: structuredContent, or text that is a JSON object or list. */
-function jsonOf(result: McpToolCallResult): object | undefined {
+export function jsonOf(result: McpToolCallResult): object | undefined {
   const value = result.structuredContent ?? tryParse(joinText(result));
   return value && typeof value === 'object' ? value : undefined;
 }

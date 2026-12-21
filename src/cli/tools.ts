@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { McpToolCallResult } from '../config/types.js';
 import { isDaemonReachable, sendSingleDaemonRpc } from '../daemon/ipc-client.js';
 import { startDaemonOnce } from '../daemon/launcher.js';
@@ -64,6 +65,9 @@ export interface CallCommand {
   argsJson?: string;
   select: string[];
   maxChars?: string;
+  /** `<from>=<file>`: the hub downloads the file at `from` in the result to `file`. */
+  saveFile?: string;
+  overwrite?: boolean;
   json: boolean;
   cwd: string;
 }
@@ -76,8 +80,21 @@ export async function runCallCommand(
   if (cmd.memory ? cmd.mcp : !cmd.mcp || !cmd.tool) {
     console.error(
       'Usage: meta-agentic-mcp call <mcp> <tool> [--args-json \'{"k":"v"}\' | --args-json -] [--json] [--select <path>] [--max-chars <n>]\n' +
+        '         [--save-file <from>=<file> [--overwrite]]\n' +
         '       meta-agentic-mcp call --memory <name> [--args-json ...]',
     );
+    return 1;
+  }
+  let saveFile: { from: string; path: string; overwrite: boolean } | undefined;
+  if (cmd.saveFile !== undefined) {
+    const at = cmd.saveFile.indexOf('=');
+    if (at <= 0 || at === cmd.saveFile.length - 1) {
+      console.error('--save-file needs <from>=<file>, e.g. --save-file pdfDownload=./cv.pdf');
+      return 1;
+    }
+    saveFile = { from: cmd.saveFile.slice(0, at), path: path.resolve(cmd.cwd, cmd.saveFile.slice(at + 1)), overwrite: cmd.overwrite === true };
+  } else if (cmd.overwrite) {
+    console.error('--overwrite goes with --save-file.');
     return 1;
   }
   let args: unknown = {};
@@ -106,6 +123,7 @@ export async function runCallCommand(
       ...(cmd.memory ? { memory: cmd.memory } : { mcp: cmd.mcp, tool: cmd.tool }),
       arguments: args,
       ...(cmd.select.length > 0 ? { select: cmd.select } : {}),
+      ...(saveFile ? { saveFile } : {}),
       maxChars,
       cwd: cmd.cwd,
     });
@@ -124,7 +142,14 @@ export async function runCallCommand(
   }
   const batch = result._meta?.batch as { ok: number; failed: number; skipped: number } | undefined;
   const incomplete = batch !== undefined && batch.failed + batch.skipped > 0;
-  const text = textOf(result);
+  // Notes about the reply go to stderr, so stdout stays the tool's data.
+  const notes = new Set(
+    [result._meta?.savedFile, result._meta?.redacted]
+      .map((m) => (m && typeof m === 'object' ? (m as { note?: unknown }).note : undefined))
+      .filter((n): n is string => typeof n === 'string'),
+  );
+  const data = cmd.json ? result : { ...result, content: result.content.filter((b) => !(b.type === 'text' && b.text && notes.has(b.text))) };
+  const text = textOf(data);
   if (cmd.json) console.log(JSON.stringify(result));
   else if (!result.isError || batch) {
     if (text) console.log(text);
@@ -133,6 +158,7 @@ export async function runCallCommand(
     if (other > 0) console.error(`${other} block(s) that are not text were left out. Use --json to get them.`);
   }
   if (result.isError && !batch) console.error(text || 'The call failed.');
+  if (!cmd.json) for (const note of notes) console.error(note);
   if (incomplete) console.error(`${batch.ok} step(s) succeeded, ${batch.failed} failed, ${batch.skipped} skipped.`);
   return result.isError || incomplete ? 1 : 0;
 }

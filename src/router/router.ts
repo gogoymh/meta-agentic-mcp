@@ -9,7 +9,7 @@ import {
   RouterBackendConfig,
   SubMcpConfig,
 } from '../config/types.js';
-import { SecretStore } from '../config/secrets.js';
+import { isCredentialKey, SecretStore } from '../config/secrets.js';
 import { AuditLogger } from '../logging/audit.js';
 import { classifyFailure, failureMessage } from '../logging/failure.js';
 import { configuredModel } from '../config/store.js';
@@ -24,7 +24,9 @@ import { argSignature, schemaMismatches } from '../util/schema.js';
 import { closestNames, nameSimilarity } from '../util/similar.js';
 import { checkArguments, isStepRef, redactedPaths, redactedRefusal } from './arg-check.js';
 import { describeCallFailure } from './call-hints.js';
-import { joinText } from './results.js';
+import { joinText, jsonOf, tryParse } from './results.js';
+import { changedLeaves, downloadAround, Redaction } from './redaction.js';
+import { parseSaveFile, resolveTarget, saveDownload, SaveFileRequest, SavedFile } from './save-file.js';
 import { buildShortlist, toolKey } from './shortlist.js';
 import {
   builtInModel,
@@ -127,6 +129,8 @@ export interface DirectCallOptions {
   background?: boolean;
   /** A step inside a foreground batch. A short timeout stays an error. */
   noPromote?: boolean;
+  /** {from, path, overwrite}: download the file the result describes, with the values from before masking. */
+  saveFile?: unknown;
 }
 
 export class InternalRouter {
@@ -138,12 +142,18 @@ export class InternalRouter {
   private customBackends?: RouterBackend[];
   /** Replies that stay whole because the user set preserveRawOutput on the MCP. */
   private readonly userRaw = new WeakSet<McpToolCallResult>();
+  private downloadCa?: string | Buffer;
   /** Backend name -> time until which it is skipped after a failure. */
   private readonly coolingUntil: Map<string, number> = new Map();
   /** Backend config -> the backend with its built-in model, after the configured one was refused. */
   private readonly healed = new Map<string, HealedModel>();
   private quarantineHint?: (mcp: SubMcpConfig, meta: CachedToolMetadata) => string;
   private jobs?: JobRegistry;
+
+  /** Extra certificates `saveFile` trusts (tests). */
+  public setDownloadCa(ca: string | Buffer | undefined): void {
+    this.downloadCa = ca;
+  }
 
   public setJobs(jobs: JobRegistry): void {
     this.jobs = jobs;
@@ -1010,6 +1020,24 @@ export class InternalRouter {
       usedShortcut = sc.name;
     }
 
+    let save: SaveFileRequest | undefined;
+    if (opts.saveFile !== undefined) {
+      const refuse = (text: string): McpToolCallResult => ({
+        isError: true,
+        content: [{ type: 'text', text: `Not called: ${text}` }],
+      });
+      const parsed = parseSaveFile(opts.saveFile);
+      if ('error' in parsed) return refuse(parsed.error);
+      if (opts.background) return refuse('`saveFile` cannot be combined with `background`; the file is saved while the call waits.');
+      if (opts.resourceUri !== undefined || opts.promptName !== undefined) return refuse('`saveFile` works with tool calls only.');
+      try {
+        resolveTarget(parsed, { cwd: opts.cwd, homeDir: this.config.daemon.homeDir });
+      } catch (err) {
+        return refuse(`the file cannot be saved there: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      save = parsed;
+    }
+
     if (mcpName && (opts.resourceUri !== undefined || opts.promptName !== undefined)) {
       if (!this.pool.getEffectiveMcps(opts.cwd)[mcpName]) {
         return { isError: true, content: [{ type: 'text', text: this.pool.describeMissingMcp(mcpName, opts.cwd) }] };
@@ -1126,7 +1154,12 @@ export class InternalRouter {
     let rawResult: McpToolCallResult;
     try {
       const observed = await this.runObserved(call, opts.noPromote === true);
-      if (observed.promoted) return this.maskResult(this.withNote(observed.result, checked.note));
+      if (observed.promoted) {
+        const unsaved = save
+          ? 'The file was not saved: the call became a background job. When it has finished, call again with `saveFile`.'
+          : undefined;
+        return this.maskResult(this.withNote(this.withNote(observed.result, checked.note), unsaved));
+      }
       if (observed.blocked) return this.maskResult(observed.result);
       rawResult = observed.result;
     } catch (err) {
@@ -1176,7 +1209,69 @@ export class InternalRouter {
           _meta: { ...(enriched._meta ?? {}), correctedTool: toolName },
         }
       : enriched;
-    return this.maskResult(this.withNote(corrected, checked.note));
+    const masked = this.maskResult(this.withNote(corrected, checked.note));
+    return save ? this.saveFromResult(rawResult, masked, save, { mcp, toolName, opts }) : masked;
+  }
+
+  /**
+   * Runs `saveFile` on the unmasked result and adds the outcome to the masked reply. The credentials
+   * of the result are used here only: the reply, the audit log and memory get path, size and hash.
+   */
+  private async saveFromResult(
+    raw: McpToolCallResult,
+    masked: McpToolCallResult,
+    save: SaveFileRequest,
+    call: { mcp: SubMcpConfig; toolName: string; opts: DirectCallOptions },
+  ): Promise<McpToolCallResult> {
+    const add = (text: string, meta: Record<string, unknown>, isError = false): McpToolCallResult => ({
+      ...masked,
+      ...(isError ? { isError: true } : {}),
+      content: [...masked.content, { type: 'text', text }],
+      _meta: { ...(masked._meta ?? {}), ...meta },
+    });
+    if (raw.isError) {
+      return add('The file was not saved: the tool failed.', { saveError: 'the tool failed' });
+    }
+    const start = Date.now();
+    let saved: SavedFile;
+    try {
+      saved = await saveDownload(jsonOf(raw), save, {
+        cwd: call.opts.cwd,
+        homeDir: this.config.daemon.homeDir,
+        ca: this.downloadCa,
+        signal: call.opts.signal,
+        mcpHost: remoteHost(call.mcp),
+      });
+    } catch (err) {
+      const reason = this.secretStore.maskText(err instanceof Error ? err.message : String(err));
+      this.auditLogger.log({
+        event: 'download',
+        sessionId: call.opts.sessionId,
+        cwd: call.opts.cwd,
+        mcpName: call.mcp.name,
+        toolName: call.toolName,
+        status: 'error',
+        durationMs: Date.now() - start,
+        message: reason,
+      });
+      const line = `The tool ran, but the file was not saved: ${reason}`;
+      return add(line, { saveError: line }, true);
+    }
+    this.auditLogger.log({
+      event: 'download',
+      sessionId: call.opts.sessionId,
+      cwd: call.opts.cwd,
+      mcpName: call.mcp.name,
+      toolName: call.toolName,
+      status: 'ok',
+      durationMs: Date.now() - start,
+      details: { origin: saved.origin, bytes: saved.sizeBytes, sha256: saved.sha256, redirects: saved.redirects },
+    });
+    const checked = saved.verified.length > 0 ? ` Matches the ${saved.verified.join(' and ')} of the result.` : '';
+    const line = `Saved ${saved.path} (${saved.sizeBytes} bytes, sha256 ${saved.sha256}).${checked}`;
+    return add(line, {
+      savedFile: { path: saved.path, sizeBytes: saved.sizeBytes, sha256: saved.sha256, verified: saved.verified, note: line },
+    });
   }
 
   /**
@@ -2028,22 +2123,54 @@ export class InternalRouter {
   }
 
   private maskResult(result: McpToolCallResult): McpToolCallResult {
+    const mask = (text: string) => this.secretStore.maskText(text);
+    const paths = new Set<string>();
+    let count = 0;
+    let from: string | undefined;
     const maskedContent: McpContentBlock[] = result.content.map((block) => {
       if (block.type === 'text' && typeof block.text === 'string') {
-        return { ...block, text: this.secretStore.maskText(block.text) };
+        const text = mask(block.text);
+        if (text !== block.text) {
+          const json = tryParse(block.text);
+          const found = json && typeof json === 'object' ? changedLeaves(json, (v) => mask(v) !== v) : [];
+          if (found.length === 0) count += 1;
+          for (const p of found) paths.add(p);
+          from ??= found.length > 0 ? downloadAround(json, found) : undefined;
+        }
+        return { ...block, text };
       }
       if (block.type === 'resource' && block.resource) {
         return { ...block, resource: this.secretStore.maskReply(block.resource) };
       }
       return block;
     });
+    let structuredContent = result.structuredContent;
+    if (structuredContent !== undefined) {
+      structuredContent = this.secretStore.maskReply(structuredContent);
+      if (JSON.stringify(structuredContent) !== JSON.stringify(result.structuredContent)) {
+        const found = changedLeaves(
+          result.structuredContent,
+          (v) => mask(v) !== v,
+          (k, v) => isCredentialKey(k) && typeof v === 'string' && v.length > 0,
+        );
+        for (const p of found) paths.add(p);
+        from ??= downloadAround(result.structuredContent, found);
+      }
+    }
+    const hidden = paths.size > 0 || count > 0;
+    const prior = result._meta?.redacted as Redaction | undefined;
     return {
       ...result,
       content: maskedContent,
-      structuredContent:
-        result.structuredContent !== undefined
-          ? this.secretStore.maskReply(result.structuredContent)
-          : undefined,
+      structuredContent,
+      ...(hidden && !prior
+        ? {
+            _meta: {
+              ...(result._meta ?? {}),
+              redacted: { paths: [...paths], ...(count ? { count } : {}), ...(from ? { from } : {}) } satisfies Redaction,
+            },
+          }
+        : {}),
     };
   }
 }
@@ -2091,4 +2218,15 @@ function createBackendCallSignal(
       if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
     },
   };
+}
+
+/** The host of a remote sub-MCP, which may serve its own downloads; undefined for stdio. */
+function remoteHost(mcp: SubMcpConfig): string | undefined {
+  if (mcp.transport === 'stdio') return undefined;
+  const base = mcp.transport === 'http' ? mcp.url : mcp.openapi?.baseUrl ?? (typeof mcp.openapi?.spec === 'string' ? mcp.openapi.spec : undefined);
+  try {
+    return base ? new URL(base).hostname : '';
+  } catch {
+    return '';
+  }
 }

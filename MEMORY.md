@@ -10,6 +10,7 @@
 - Inline secrets are always refused; the refusal names `meta-agentic-mcp auth <mcp> --key <SECRET>` and the `${secret:NAME}` reference. Same install request again = same pending approval.
 - OpenAPI sub-MCPs: GET/HEAD read, POST/PUT/PATCH write, DELETE destructive. Spec ≤2 MB, ≤200 operations.
 - Auto self-update (`selfUpdate.auto`, default true) runs only when no request, job or sub-MCP call runs; failed health check = rollback.
+- `saveFile` reads the unmasked result inside `callDirect` only (before `maskResult`); the credential never reaches the reply, audit log, memory or result store. https only, result headers only, never hub secrets, no overwrite unless asked. Masking itself is never turned off.
 
 ## Tests
 - Full `npm test` runs files in parallel on a loaded machine (load avg 25+ on 18 cores happens). Never use fixed sleeps or fixed budgets: wait for an event (`daemon.installSourceSettled()`) or use `until()`, whose budget scales with load (`src/util/load.ts`).
