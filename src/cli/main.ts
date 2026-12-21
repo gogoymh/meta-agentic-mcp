@@ -21,6 +21,7 @@ import { collectSecretRefs, describeLaunch, displaySafe, shellQuote } from '../u
 import { describeBuild, packageVersion, readBuildInfo, runningBuild } from '../util/build-info.js';
 import { checkInstalledSource } from '../updater/install-source.js';
 import { rollbackInstall, updateFromSource } from '../updater/self-update.js';
+import { openApiConfigFromInput } from '../mcp/openapi-client.js';
 import { isProcessAlive } from '../util/file-lock.js';
 import { formatDoctorReport, runDoctor } from './doctor.js';
 import { HubAddress, runCallCommand, runToolsCommand } from './tools.js';
@@ -42,6 +43,7 @@ With no command it serves MCP over stdio (what AI clients run).
 Setup
   init [--dry-run]                 Move the MCPs of your AI clients into the hub
   add <name> --command <cmd> [--args "a,b"] | --url <url> [--auth oauth]
+  add <name> --type openapi --spec <file|url> [--base-url <url>] [--auth bearer|header|query --key <SECRET> [--auth-name <n>]]
   remove <name>                    Remove a sub-MCP
   pin <name> <version>             Keep a sub-MCP at one version
   auth <mcp> [--oauth | --key <NAME> --value <VALUE>]
@@ -252,6 +254,26 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
           'Usage: meta-agentic-mcp add <name> --command <cmd> [--args "a,b"] | --url <url> [--auth none|bearer|oauth] [--scopes "a,b"] [--client-id <id>]',
         );
         return 1;
+      }
+      if (flags.type === 'openapi' || flags.spec) {
+        let source;
+        try {
+          source = openApiConfigFromInput({
+            spec: flags.spec,
+            baseUrl: flags.baseUrl,
+            ...(flags.key ? { auth: { type: flags.auth ?? 'bearer', name: flags.authName, secret: flags.key } } : {}),
+          });
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          return 1;
+        }
+        const mcp = normalizeSubMcpConfig(name, { transport: 'openapi', ...source, alias: flags.alias, purpose: flags.purpose });
+        configStore.update((config) => {
+          config.mcps[name] = mcp;
+        });
+        await notifyDaemonReload();
+        console.log(`Added OpenAPI MCP "${name}" (${describeLaunch(mcp).split('\n')[0]})`);
+        return 0;
       }
       const authType: SubMcpConfig['authType'] =
         flags.auth === 'oauth' || flags.oauth
@@ -845,6 +867,10 @@ interface ParsedFlags {
   list: boolean;
   positional: string[];
   home?: string;
+  type?: string;
+  spec?: string;
+  baseUrl?: string;
+  authName?: string;
   userHome?: string;
   cwd?: string;
   dryRun: boolean;
@@ -922,6 +948,10 @@ function parseFlags(argv: string[]): ParsedFlags {
     else if (a === '--triggers') out.triggers = argv[++i];
     else if (a === '--description') out.description = argv[++i];
     else if (a === '--url') out.url = argv[++i];
+    else if (a === '--type') out.type = argv[++i];
+    else if (a === '--spec') out.spec = argv[++i];
+    else if (a === '--base-url') out.baseUrl = argv[++i];
+    else if (a === '--auth-name') out.authName = argv[++i];
     else if (a === '--alias') out.alias = argv[++i];
     else if (a === '--purpose') out.purpose = argv[++i];
     else if (a === '--key') out.key = argv[++i];

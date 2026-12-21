@@ -268,6 +268,10 @@ Running and installed build are compared in `status` and `doctor`. Turn the auto
 
 The source of the installed build is kept in `installed-source.json` (`commit`, `branch`, `repo`). The daemon compares it with the repository at start and every 10 minutes, off the call path. A missing folder or a hub that is behind shows as one `WARNING:` line in `status` and as yellow in `doctor`, with the `self-update --from` command to run.
 
+**Self-updating.** A hub that is behind its branch runs that same `self-update --from` pipeline by itself as soon as no request, job or sub-MCP call is running, checks that the installed build starts, and rolls back to the saved package when it does not. The handoff above then moves the daemon to the new build. One try per branch head; every step is in the audit log. Turn it off with `"selfUpdate": { "auto": false }`.
+
+**Sub-MCPs in a worktree.** A sub-MCP whose command or folder lies in a git worktree is pinned to the branch it first started on (`source-pins.json`). When that worktree is on another branch before a restart, the sub-MCP is `broken` with the path, both branches and the fix, and is not started. A new commit on the same branch is only logged. Set `"allowMovingSource": true` on the sub-MCP to follow the worktree.
+
 **Limits:** Work inside a sub-MCP is lost when the daemon is killed, and `per-session` MCPs lose their state on any restart. Clients that connect with a bridge of their own get the draining, but crash recovery only if that bridge implements it. The first update from a version without handoff needs `self-update` once.
 
 ---
@@ -316,6 +320,10 @@ Run the steps once as a batch, then save them. Values become parameters, and not
 
 The first is `agentic_manage`, the second `agentic_call`. You can also pass `calls` yourself with `{"$param": "pr"}` for a value and `{"$template": "notes-{pr}.md"}` inside text, and set defaults in `parameters`. Wrong parameters stop the macro before its first step. Every step passes the same checks as a single call, including your approval for destructive ones. `agentic_status` points out sequences that keep coming back, by tool name only.
 
+**Auto macros.** When the same sequence of direct calls comes back a third time, the hub saves it as `auto:<mcp>-<last tool>` by itself. Arguments that changed between the runs become required parameters, and the reply to the call that completed the third run says how to run it in one call. Auto macros are listed in `agentic_status` and in the hub instructions; at most 20 are kept, the least recently used one goes first. Arguments stay in memory only.
+
+**Typos in tool names.** A tool name the sub-MCP does not have gets the closest names back, with the arguments of the closest one. Only when one name is clearly meant and that tool only reads does the hub run it, and the reply says which tool ran. A tool that changes anything is never picked for you.
+
 ### Long Results
 
 A reply is limited to 40,000 characters of text and `structuredContent` together, for a whole batch too. Above that you get the beginning, the total size and a result id:
@@ -325,6 +333,22 @@ A reply is limited to 40,000 characters of text and `structuredContent` together
 ```
 
 Read on with `select` (JSON paths with `[*]`, slices, `[-1]`), `search` (words) or `offset`. This never runs the tool again. Ask for less up front with `select` or `maxChars` on the call itself; later batch steps still see the full result. Images, audio and resources are not touched, and MCPs with `preserveRawOutput: true` stay uncut unless the call asks. Full results are kept masked in owner-only files for 24 hours (64 MB at most), readable by the same session or the same `cwd`.
+
+### OpenAPI APIs as sub-MCPs
+
+Any REST API with an OpenAPI 3.x JSON spec becomes a sub-MCP, with no server to write:
+
+```json
+{ "action": "add", "mcp": "pets", "type": "openapi", "spec": "https://api.example.com/openapi.json",
+  "auth": { "type": "bearer", "secret": "PETS_TOKEN" } }
+```
+
+```bash
+meta-agentic-mcp auth pets --key PETS_TOKEN        # store the token first, in the terminal
+meta-agentic-mcp add pets --type openapi --spec ./openapi.json --base-url https://api.example.com/v1 --auth bearer --key PETS_TOKEN
+```
+
+Each operation is a tool named by its `operationId` (or `method_path`), with arguments from its parameters and a `body` for the request body. GET and HEAD are `read`, POST, PUT and PATCH `write`, DELETE `destructive`; change that per method with `openapi.methodRisk` or per tool with a risk override. Calls go through the same pool as any sub-MCP: batches, macros, result limits, approvals, read-only mode, secret references (`bearer`, `header` or `query` auth) and the circuit breaker all apply. Specs above 2 MB are refused and only the first 200 operations are served.
 
 ### Discover
 
@@ -350,6 +374,8 @@ Security is engineered into every layer of `meta-agentic-mcp` — from secret in
 | **Local daemon hijacking / CSRF** | Locked-Down Local IPC | Owner-only `0600` Unix domain socket + single-instance file lock; optional `127.0.0.1` HTTP bridge requires random bearer token, an exact loopback `Host` & `Origin` validation |
 
 ### 1. Out-of-Band Secrets & Inline Secret Rejection
+
+A refused install names the exact command for each value (`meta-agentic-mcp auth <name> --key <SECRET>`) and the reference to send instead (`"Bearer ${secret:<SECRET>}"`). Asking again with the same content keeps the one approval that waits; a changed request replaces it.
 - **Active inline rejection in chat** — Plaintext API keys or tokens passed in `agentic_manage` arguments (`env`, `headers`, `command`, `args` or `url`) are actively intercepted and rejected by `detectInlineSecretsInManageArgs` (`src/security/approval.ts`), preventing credentials from ever entering external LLM chat logs.
 - **Out-of-band storage** — Configs only store `${secret:KEY_NAME}` references. Secrets are collected exclusively out-of-band via `meta-agentic-mcp auth <mcp>` (persisted to an atomic `0600` `~/.meta-agentic-mcp/.env` file) or local OAuth flows (`src/config/secrets.ts`).
 - **Automatic masking & hot-swap continuity** — Separate OS Keychain and stat-cached `.env` stores ensure keychain-only and file-backed secrets are redacted across all logs and replies, alongside extended secret patterns (`sk-`, `sk-ant-`, `sk_live_`/`rk_live_`, `ghp_`, `gho_`, `github_pat_`, `AKIA...`, `AIza...`, `hf_`, JWTs, Slack webhooks, PEM private keys, `xox*-`, `Bearer ...`, and `https://user:pass@host` URL credentials → `[REDACTED]`), while auth state and secret mappings remain intact across zero-downtime MCP hot-swaps.

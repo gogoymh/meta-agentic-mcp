@@ -29,9 +29,11 @@ export interface InstructionMcp {
  * What an agent sees on initialize. Names, a user-set purpose, and a few tool names only.
  * Server descriptions and quarantined, broken or untrusted entries stay out.
  */
-export function buildHubInstructions(entries: InstructionMcp[]): string {
+export function buildHubInstructions(entries: InstructionMcp[], macros: string[] = []): string {
+  const shortcutLine = macros.length > 0 ? macroLine(macros) : undefined;
   const lines: string[] = [
     'meta-agentic-mcp is a hub. Look up a tool with agentic_status (query, or mcp and tool) and call it with agentic_call. Use agentic_ask for a request in natural language.',
+    ...(shortcutLine ? [shortcutLine] : []),
     'Connected:',
   ];
   for (const entry of entries) {
@@ -42,9 +44,19 @@ export function buildHubInstructions(entries: InstructionMcp[]): string {
   }
   let text = lines.join('\n');
   if (text.length <= HUB_MAX) return text;
-  while (lines.length > 2 && lines.join('\n').length > HUB_MAX) lines.pop();
+  const fixed = shortcutLine ? 3 : 2;
+  while (lines.length > fixed && lines.join('\n').length > HUB_MAX) lines.pop();
   text = lines.join('\n');
   return text.length <= HUB_MAX ? text : text.slice(0, HUB_MAX);
+}
+
+/** Saved macros, one call each: agentic_call(memory=NAME, arguments={...}). */
+function macroLine(macros: string[]): string | undefined {
+  const clean = macros.map((m) => displaySafe(m, 120)).filter((m) => m && !instructionPoisoned(m));
+  if (clean.length === 0) return undefined;
+  const head = 'Macros (agentic_call with memory=NAME, arguments=parameters): ';
+  while (clean.length > 1 && head.length + clean.join(', ').length > NAMES_MAX) clean.pop();
+  return `${head}${clean.join(', ')}`;
 }
 
 function mcpLine(entry: InstructionMcp): string | undefined {

@@ -142,6 +142,7 @@ export const META_TOOLS: McpToolDefinition[] = [
           type: 'string',
           enum: [
             'install',
+            'add',
             'remove',
             'set_auto_update',
             'pin',
@@ -195,7 +196,19 @@ export const META_TOOLS: McpToolDefinition[] = [
         description: { type: 'string', description: 'Short description for a saved feature memory shortcut.' },
         pinned: { type: 'boolean', description: 'Whether to pin a frequently used MCP for routing priority.' },
         clearRoutes: { type: 'boolean', description: 'When true with action="forget", clears learned route cache.' },
-        transport: { type: 'string', enum: ['stdio', 'http'] },
+        transport: { type: 'string', enum: ['stdio', 'http', 'openapi'] },
+        type: {
+          type: 'string',
+          enum: ['openapi'],
+          description: 'For install/add: "openapi" serves each operation of an OpenAPI 3.x JSON spec as a tool (GET=read, POST/PUT/PATCH=write, DELETE=destructive).',
+        },
+        spec: { description: 'For type "openapi": a spec file path, an http(s) URL, or the JSON document.' },
+        baseUrl: { type: 'string', description: 'For type "openapi": the API base URL when the spec names none or another one.' },
+        auth: {
+          type: 'object',
+          description:
+            'For type "openapi": {"type": "bearer" | "header" | "query", "name"?, "secret": "STORED_SECRET_NAME"}. Store the value first with `meta-agentic-mcp auth <name> --key STORED_SECRET_NAME`.',
+        },
         command: { type: 'string' },
         args: { type: 'array', items: { type: 'string' } },
         url: { type: 'string' },

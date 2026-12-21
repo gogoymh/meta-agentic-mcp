@@ -110,6 +110,35 @@ test('D1: a killed daemon leaves a group the next daemon can verify and stop', {
   assert.equal(isAlive(leader), false);
 });
 
+test('D1: helpers of an exited leader are reaped while long command lines fill the process list', { skip: process.platform === 'win32' }, async () => {
+  // About 1.2 MB of command lines: a listing with commands once overflowed execFile's 1 MB buffer,
+  // and the failure was read as "no members", so the record was dropped and the helper lived on.
+  const filler = Array.from({ length: 10 }, (_, i) =>
+    spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)', `${i}`.padEnd(120_000, 'x')], { stdio: 'ignore' }),
+  );
+  const file = helperPidFile();
+  const leaderScript =
+    "const { spawn } = require('node:child_process'); const fs = require('node:fs');" +
+    "const h = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)'], { stdio: 'ignore' });" +
+    'fs.writeFileSync(process.argv[1], String(h.pid)); process.exit(0);';
+  const leader = spawn(process.execPath, ['-e', leaderScript, file], { stdio: 'ignore', detached: true });
+  const dir = createTempDir('mam-reap-');
+  try {
+    await new Promise((resolve) => leader.once('exit', resolve));
+    const hid = readPid(file);
+    assert.ok(isAlive(hid));
+    fs.writeFileSync(
+      path.join(dir, 'process-groups.json'),
+      JSON.stringify({ groups: [{ pid: leader.pid, startedAt: 'Mon Jan  1 00:00:00 2026', command: `${process.execPath}\0-e` }] }),
+    );
+    assert.equal(await reapOrphans(dir), 1);
+    await until('the helper to exit', () => !isAlive(hid), 5_000);
+  } finally {
+    for (const child of filler) child.kill('SIGKILL');
+    killPid(readPid(file));
+  }
+});
+
 test('D1: a record that does not match the live process is left alone', async () => {
   const stranger = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)'], { stdio: 'ignore' });
   const pid = stranger.pid ?? 0;

@@ -1,12 +1,14 @@
 /** Drives the real program: `serve` sessions and daemons as processes of their own, in temp homes. */
 import { ChildProcess, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
 import type { TestContext } from 'node:test';
 import { createDefaultConfig, McpToolCallResult, normalizeSubMcpConfig } from '../../src/index.js';
 import type { AgenticConfig, SubMcpConfig } from '../../src/index.js';
 import { createTempDir } from './test-utils.js';
+import { loadAdjusted } from '../../src/util/load.js';
 
 export const CLI = path.resolve(import.meta.dirname, '../../src/cli/main.js');
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -28,12 +30,16 @@ export function isAlive(pid: number): boolean {
   }
 }
 
+/**
+ * Waits until `check` returns something. The budget grows with the machine's load, so a full run
+ * next to other work gives the same verdict as a run alone; a passing wait takes no longer.
+ */
 export async function until<T>(what: string, check: () => T | Promise<T>, timeoutMs = 30_000): Promise<NonNullable<T>> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = Date.now() + loadAdjusted(timeoutMs);
   for (;;) {
     const value = await check();
     if (value) return value as NonNullable<T>;
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for: ${what}`);
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for: ${what} (load ${os.loadavg()[0].toFixed(1)})`);
     await sleep(25);
   }
 }

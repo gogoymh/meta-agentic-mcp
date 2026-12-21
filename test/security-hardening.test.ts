@@ -18,6 +18,7 @@ import {
 } from '../src/index.js';
 import { createFixtureMcp, textOf } from './helpers/fixtures.js';
 import { connectTestClient, createTempDir } from './helpers/test-utils.js';
+import { loadAdjusted } from '../src/util/load.js';
 
 test('Keychain secrets survive getAllValues/loadFromEnvFile, .env avoids redundant reads, and extended token patterns are masked', () => {
   const homeDir = createTempDir('mam-sec-kc-');
@@ -313,13 +314,16 @@ setInterval(() => {}, 10_000);
     'utf8',
   );
 
+  // The child must have started and set its SIGTERM handler before the timeout fires, and starting
+  // node takes longer than 200 ms on a loaded machine: the budget follows the load.
+  const timeoutMs = loadAdjusted(300);
   try {
     const backend = new LocalCliBackend(
       {
         type: 'cli-custom',
         cliCommand: process.execPath,
         cliArgs: [scriptPath],
-        timeoutMs: 200,
+        timeoutMs,
       },
       path.join(dir, 'cwd'),
     );
@@ -327,10 +331,10 @@ setInterval(() => {}, 10_000);
     const t0 = Date.now();
     await assert.rejects(
       () => backend.planStep({ query: 'test timeout', catalog: [], history: [] }),
-      /timed out after 200ms/i,
+      new RegExp(`timed out after ${timeoutMs}ms`, 'i'),
     );
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed >= 150 && elapsed < 2_000, `Timeout should reject promptly without waiting for SIGKILL (took ${elapsed}ms)`);
+    assert.ok(elapsed >= timeoutMs - 50 && elapsed < timeoutMs + 1_800, `Timeout should reject promptly without waiting for SIGKILL (took ${elapsed}ms)`);
 
     // Wait up to 3.2s for the 2s SIGKILL escalation timer to kill the stubborn process
     const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
@@ -342,5 +346,44 @@ setInterval(() => {}, 10_000);
     assert.equal(isProcessAlive(pid), false, `Stubborn CLI child (pid=${pid}) must be killed by SIGKILL escalation`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an inline secret is refused with the exact auth command and reference, and repeated installs keep one approval', async () => {
+  const homeDir = createTempDir('mam-sec-install-');
+  const daemon = new AgenticDaemon({ homeDir, useKeychain: false });
+  await daemon.start();
+  try {
+    const client = await connectTestClient(daemon.getSocketPath());
+    const manage = async (args: Record<string, unknown>) =>
+      (await client.request('tools/call', { name: 'agentic_manage', arguments: { action: 'install', ...args } })) as McpToolCallResult;
+    const base = { mcp: 'monid', transport: 'http', url: 'https://example.com/mcp' };
+
+    const refused = await manage({ ...base, headers: { Authorization: 'Bearer abcdEFGH1234ijklMNOP5678qrst' } });
+    assert.equal(refused.isError, true);
+    const text = textOf(refused);
+    assert.match(text, /`meta-agentic-mcp auth monid --key MONID_AUTHORIZATION`/);
+    assert.match(text, /headers\.Authorization = "Bearer \$\{secret:MONID_AUTHORIZATION\}"/);
+    assert.doesNotMatch(text, /abcdEFGH1234/);
+    const fixes = (refused.structuredContent as { fixes: Array<{ reference: string }> }).fixes;
+    assert.equal(fixes[0].reference, 'Bearer ${secret:MONID_AUTHORIZATION}');
+    assert.equal(daemon.approvalManager.list('pending').length, 0, 'a refused install waits for nothing');
+
+    // The agent follows the reply, then asks again, also with other words around it
+    const fixed = { ...base, headers: { Authorization: fixes[0].reference } };
+    const first = await manage(fixed);
+    const again = await manage({ ...fixed, purpose: 'Search monid' });
+    const id = (r: McpToolCallResult) => (r.structuredContent as { approval: { id: string } }).approval.id;
+    assert.equal(id(again), id(first), 'the same request keeps its approval');
+    assert.equal(daemon.approvalManager.list('pending').length, 1);
+
+    // A changed request replaces the waiting one instead of piling up
+    const changed = await manage({ ...fixed, url: 'https://example.com/v2/mcp' });
+    assert.notEqual(id(changed), id(first));
+    assert.deepEqual(daemon.approvalManager.list('pending').map((a) => a.id), [id(changed)]);
+    client.close();
+  } finally {
+    await daemon.stop();
+    fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });

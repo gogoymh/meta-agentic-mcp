@@ -908,13 +908,13 @@ export class CliBackend implements RouterBackend {
         if (code !== 0) {
           // Some CLIs report failures on stdout and leave stderr empty.
           const detail = [stderr, stdout].map((t) => t.trim().slice(-500)).filter(Boolean).join(' | ');
-          const message = `Local CLI router "${cmd}" exited with code ${code}: ${detail}`;
+          const failure = describeCliExit(cmd, args, code, stderr, stdout);
+          const message = `Local CLI router "${cmd}" exited with code ${code}: ${failure.reason}`;
           const model = this.cfg.cliArgs ? undefined : configuredModel(this.cfg);
-          finish(
-            model && isModelUnavailable(detail, model)
-              ? new ModelUnavailableError(message, model)
-              : new Error(message),
-          );
+          const error =
+            model && isModelUnavailable(detail, model) ? new ModelUnavailableError(message, model) : new Error(message);
+          (error as Error & { details?: Record<string, unknown> }).details = failure.details;
+          finish(error);
           return;
         }
         finish(undefined, stdout.trim());
@@ -929,6 +929,55 @@ export class CliBackend implements RouterBackend {
 }
 
 export { CliBackend as LocalCliBackend };
+
+const SECRET_FLAG = /key|token|secret|password|auth|credential/i;
+
+/** The command line as it was run, with values of secret-looking flags hidden. */
+export function displayCommand(cmd: string, args: string[]): string {
+  const shown = args.map((arg, i) => {
+    if (/^-{1,2}[^=]+=/.test(arg) && SECRET_FLAG.test(arg.split('=')[0])) return `${arg.split('=')[0]}=***`;
+    if (i > 0 && /^-/.test(args[i - 1]) && !args[i - 1].includes('=') && SECRET_FLAG.test(args[i - 1])) return '***';
+    return arg === '' ? "''" : /\s/.test(arg) ? JSON.stringify(arg) : arg;
+  });
+  return [cmd, ...shown].join(' ').slice(0, 300);
+}
+
+const lastLine = (text: string): string =>
+  text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .at(-1)
+    ?.slice(0, 300) ?? '';
+
+/**
+ * Why a CLI router ended with a failure, in one line: the last line of stderr, else of stdout.
+ * When stderr is empty that is said too, with the command that was run.
+ */
+export function describeCliExit(
+  cmd: string,
+  args: string[],
+  code: number | null,
+  stderr: string,
+  stdout: string,
+): { reason: string; details: Record<string, unknown> } {
+  const errLine = lastLine(stderr);
+  const outLine = lastLine(stdout);
+  const command = displayCommand(cmd, args);
+  const parts = errLine
+    ? [errLine]
+    : [`stderr was empty`, ...(outLine ? [`stdout: ${outLine}`] : ['stdout was empty']), `ran: ${command}`];
+  return {
+    reason: parts.join('; '),
+    details: {
+      exitCode: code,
+      stderrEmpty: !errLine,
+      ...(errLine ? { stderrLastLine: errLine } : {}),
+      ...(outLine ? { stdoutLastLine: outLine } : {}),
+      command,
+    },
+  };
+}
 
 /**
  * Deterministic lightweight local fallback router.

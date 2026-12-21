@@ -26,12 +26,22 @@ import { AutoUpdater, VersionResolver } from '../updater/updater.js';
 import { InternalRouter, RequestApproval } from '../router/router.js';
 import { BatchStep, MAX_BATCH_STEPS, parseArguments, parseBatch, runBatch } from '../router/batch.js';
 import { buildMacro, describeParameters, expandMacro, findRepeatedSequence } from '../router/macros.js';
+import { openApiConfigFromInput } from '../mcp/openapi-client.js';
+import {
+  autoMacroToEvict,
+  buildAutoMacro,
+  completedSequence,
+  freeAutoName,
+  isAutoMacro,
+  macroSignature,
+  RecentCalls,
+} from '../router/auto-macro.js';
 import { fitReply, parseMaxChars, parseSelect, readKept, ResultStore, selectReply } from '../router/results.js';
 import { rankTools } from '../router/shortlist.js';
 import { localNameFor, RegistryClient } from '../discovery/registry.js';
 import { ApprovalManager, detectInlineSecretsInManageArgs, fingerprintCall } from '../security/approval.js';
 import { wrapUntrustedData } from '../security/prompt-guard.js';
-import { BuildInfo, describeBuild, installedBuild, packageVersion, runningBuild } from '../util/build-info.js';
+import { BuildInfo, describeBuild, installedBuild, PACKAGE_ROOT, packageVersion, runningBuild } from '../util/build-info.js';
 import { describeLaunch, displaySafe, shellQuote } from '../util/display.js';
 import { DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MAX_LINE_CHARS, LineBuffer } from '../util/line-buffer.js';
 import { buildStatus, describeTool, searchTools, StatusContext, summarizeApproval } from './status.js';
@@ -46,6 +56,7 @@ import {
 } from './ipc.js';
 import { InstanceLock } from './instance-lock.js';
 import { checkInstalledSource, installedSourceSignature } from '../updater/install-source.js';
+import { rollbackInstall, UpdateOutcome, updateFromSource } from '../updater/self-update.js';
 import { clearStartClaim } from './launcher.js';
 
 /** Long enough for a person to notice, read and decide. */
@@ -119,7 +130,25 @@ export interface DaemonOptions {
   housekeepingMs?: number;
   /** How often installed-source.json is compared with its repository. */
   installSourceCheckMs?: number;
+  /** The steps of an automatic self-update; tests pass stand-ins. */
+  selfUpdater?: SelfUpdater;
 }
+
+/** `self-update --from`, the check that the installed build starts, and `--rollback`. */
+export interface SelfUpdater {
+  update(options: { homeDir: string; from: string; branch?: string }): Promise<UpdateOutcome>;
+  healthCheck(homeDir: string): Promise<{ ok: boolean; error?: string }>;
+  rollback(homeDir: string): Promise<UpdateOutcome>;
+}
+
+const defaultSelfUpdater: SelfUpdater = {
+  update: (options) => updateFromSource(options),
+  healthCheck: async (homeDir) => {
+    const { checkInstalledBuild } = await import('./runner.js');
+    return checkInstalledBuild(path.join(PACKAGE_ROOT, 'dist', 'src', 'cli', 'main.js'), homeDir);
+  },
+  rollback: (homeDir) => rollbackInstall(homeDir),
+};
 
 export class AgenticDaemon {
   public readonly configStore: ConfigStore;
@@ -164,13 +193,25 @@ export class AgenticDaemon {
   private skipDrain = false;
   private stopListeners: Array<(reason: string) => void> = [];
   private suggestion: { at: number; text?: string } = { at: 0 };
+  /** Successful direct calls, kept in memory only, to learn macros from. */
+  private readonly recentCalls = new RecentCalls();
   private readonly installSourceCheckMs: number;
   /** Whether the installed build is behind its update source, checked off the call path. */
-  private installSource: { at: number; signature: string; checking: boolean; warning?: string; error?: string } = {
+  private installSource: {
+    at: number;
+    signature: string;
+    checking: boolean;
+    warning?: string;
+    error?: string;
+    update?: { repo: string; branch: string; head: string; behind: number };
+  } = {
     at: 0,
     signature: '',
     checking: false,
   };
+  private readonly selfUpdater: SelfUpdater;
+  /** The automatic self-update: one try per branch head, never two at once. */
+  private selfUpdate: { running: boolean; tried?: string; done?: Promise<void> } = { running: false };
 
   constructor(options: DaemonOptions = {}) {
     this.platform = options.platform ?? process.platform;
@@ -179,6 +220,7 @@ export class AgenticDaemon {
     this.elicitationTimeoutMs = options.elicitationTimeoutMs ?? ELICITATION_TIMEOUT_MS;
     this.housekeepingMs = options.housekeepingMs ?? HOUSEKEEPING_MS;
     this.installSourceCheckMs = options.installSourceCheckMs ?? INSTALL_SOURCE_CHECK_MS;
+    this.selfUpdater = options.selfUpdater ?? defaultSelfUpdater;
     this.configStore = new ConfigStore(options.homeDir);
     this.configStore.ensureDirs();
     this.configSignature = options.config ? '' : this.configStore.signature();
@@ -259,7 +301,10 @@ export class AgenticDaemon {
     const lock = new InstanceLock(lockPath, pidPath, socketPath);
     await lock.acquire(this.startedAt);
     this.instanceLock = lock;
-    await reapOrphans(this.config.daemon.cacheDir);
+    const reaped = await reapOrphans(this.config.daemon.cacheDir);
+    if (reaped > 0) {
+      this.auditLogger.log({ event: 'daemon', status: 'ok', message: `Stopped ${reaped} process group(s) left by a daemon that was killed` });
+    }
     this.jobs.loadUnknown();
     this.homeInode = inodeOf(this.configStore.homeDir);
     try {
@@ -407,6 +452,7 @@ export class AgenticDaemon {
    */
   private watchInstallSource(): void {
     const state = this.installSource;
+    this.maybeSelfUpdate();
     if (state.checking) return;
     const signature = installedSourceSignature(this.configStore.homeDir);
     if (signature === state.signature && Date.now() - state.at < this.installSourceCheckMs) return;
@@ -427,13 +473,106 @@ export class AgenticDaemon {
           }
           state.warning = result.warning;
           state.error = result.error;
+          state.update = result.update;
         })
         .finally(() => {
           state.at = Date.now();
           state.checking = false;
+          for (const settle of this.installSourceWaiters.splice(0)) settle();
+          this.maybeSelfUpdate();
         }),
       'comparing the installed build with its update source',
     );
+  }
+
+  private readonly installSourceWaiters: Array<() => void> = [];
+
+  /**
+   * Resolves once installed-source.json as it is now has been compared with its repository, and
+   * any automatic self-update that comparison started has ended. For tests and tools that must
+   * not guess how long git takes on a busy machine.
+   */
+  public async installSourceSettled(): Promise<void> {
+    for (;;) {
+      const state = this.installSource;
+      if (!state.checking) this.maybeSelfUpdate();
+      const current = installedSourceSignature(this.configStore.homeDir);
+      if (!state.checking && state.at > 0 && state.signature === current && !this.selfUpdate.running) return;
+      if (this.selfUpdate.running && this.selfUpdate.done) {
+        await this.selfUpdate.done;
+        continue;
+      }
+      const next = new Promise<void>((resolve) => this.installSourceWaiters.push(resolve));
+      if (!state.checking) {
+        state.at = 0;
+        this.watchInstallSource();
+      }
+      await next;
+    }
+  }
+
+  /**
+   * When the hub is behind its branch and nothing runs, installs the branch head the way
+   * `self-update --from` does, proves that the installed build starts, and rolls back when it does
+   * not. The handoff then moves the daemon to the new build once it is idle.
+   */
+  private maybeSelfUpdate(): void {
+    const target = this.installSource.update;
+    if (!target || this.config.selfUpdate?.auto === false || this.selfUpdate.running || !this.started) return;
+    const key = `${target.repo}@${target.head}`;
+    if (this.selfUpdate.tried === key) return;
+    // Retried on the next housekeeping tick: an update never starts under a running request.
+    if (this.shuttingDown || this.owedReplies() > 0 || this.pool.hasInFlight() || this.jobs.hasRunning()) return;
+    this.selfUpdate = { running: true, tried: key };
+    this.auditLogger.log({
+      event: 'update',
+      status: 'pending',
+      message: `Self-update started: ${target.behind} commit(s) behind ${target.branch} of ${target.repo}, installing ${target.head.slice(0, 7)}`,
+    });
+    const done = this.runSelfUpdate(target).finally(() => {
+      this.selfUpdate.running = false;
+      this.installSource.at = 0; // compare again: the record changed, or the warning should stay
+      for (const settle of this.installSourceWaiters.splice(0)) settle();
+    });
+    this.selfUpdate.done = done;
+    this.background(done, 'updating the hub from its source');
+  }
+
+  private async runSelfUpdate(target: { repo: string; branch: string; head: string }): Promise<void> {
+    const homeDir = this.configStore.homeDir;
+    const started = Date.now();
+    const outcome = await this.selfUpdater.update({ homeDir, from: target.repo, branch: target.branch });
+    if (!outcome.ok) {
+      this.auditLogger.log({
+        event: 'update',
+        status: 'error',
+        durationMs: Date.now() - started,
+        message: `Self-update stopped at step "${outcome.step}"; the installed hub was not changed: ${outcome.output.split('\n').slice(-3).join(' | ').slice(0, 300)}`,
+      });
+      return;
+    }
+    const health = await this.selfUpdater.healthCheck(homeDir).catch((err: unknown) => ({
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    }));
+    if (!health.ok) {
+      const back = await this.selfUpdater.rollback(homeDir);
+      this.auditLogger.log({
+        event: 'rollback',
+        status: back.ok ? 'rolled_back' : 'error',
+        durationMs: Date.now() - started,
+        message: back.ok
+          ? `Self-update to ${outcome.source.commit.slice(0, 7)} did not pass its health check (${health.error ?? 'unknown'}); reinstalled the previous build`
+          : `Self-update to ${outcome.source.commit.slice(0, 7)} did not pass its health check (${health.error ?? 'unknown'}) and the rollback failed at "${back.step}": ${back.output.slice(0, 200)}. Run: meta-agentic-mcp self-update --rollback`,
+      });
+      return;
+    }
+    this.auditLogger.log({
+      event: 'update',
+      status: 'ok',
+      durationMs: Date.now() - started,
+      message: `Self-update installed ${outcome.source.branch ?? target.branch} at ${outcome.source.commit.slice(0, 7)} from ${outcome.source.repo}; the daemon moves to it when idle`,
+    });
   }
 
   private async closeServers(): Promise<void> {
@@ -1082,7 +1221,13 @@ export class AgenticDaemon {
         this.pool.isCircuitOpen(mcp.name),
       untrusted: untrusted.has(mcp.name),
     }));
-    return buildHubInstructions(entries);
+    const macros = this.config.memory.enabled
+      ? this.memoryStore
+          .listShortcuts()
+          .filter((sc) => sc.macro)
+          .map((sc) => `${sc.name} (${describeParameters(sc.macro!)})`)
+      : [];
+    return buildHubInstructions(entries, macros);
   }
 
   /** Built when listed, so the connected names stay current. */
@@ -1218,7 +1363,10 @@ export class AgenticDaemon {
         };
 
         if (batch.calls === undefined) {
-          const full = await callOne(args, report && ((update) => report(update, false)));
+          let full = await callOne(args, report && ((update) => report(update, false)));
+          if (macro) this.memoryStore.recordFastPathHit('shortcut', memoryName!);
+          const learned = !macro && !background ? this.learnMacro(sessionId, args, full) : undefined;
+          if (learned) full = { ...full, content: [...full.content, { type: 'text', text: learned.note }], _meta: { ...(full._meta ?? {}), autoMacro: learned.name } };
           const save = () => this.results.save(full, owner);
           const paths = parseSelect(args.select);
           const selected = paths ? selectReply(full, paths, save) : full;
@@ -1265,6 +1413,7 @@ export class AgenticDaemon {
           return runningJobReply(launched.id, false);
         }
         const result = await run();
+        if (macro) this.memoryStore.recordFastPathHit('shortcut', memoryName!);
         // Very many steps, or long errors: cut the list itself.
         const wantsAll = (step: BatchStep) => step.maxChars === 0 || isRaw(step);
         return plan.steps.some(wantsAll) ? result : fitReply(result, limit, () => this.results.save(result, owner));
@@ -1317,15 +1466,82 @@ export class AgenticDaemon {
   private suggestMacro(): string | undefined {
     if (!this.config.memory.enabled) return undefined;
     if (Date.now() - this.suggestion.at > SUGGESTION_CACHE_MS) {
-      const found = findRepeatedSequence(this.auditLogger.tail(SUGGESTION_LOG_BYTES), this.memoryStore.listShortcuts());
+      const shortcuts = this.memoryStore.listShortcuts();
+      // A sequence the hub saved by itself is still shown, with the macro that now does it.
+      const found = findRepeatedSequence(
+        this.auditLogger.tail(SUGGESTION_LOG_BYTES),
+        shortcuts.filter((s) => !isAutoMacro(s)),
+      );
+      const auto = found && shortcuts.find((s) => isAutoMacro(s) && macroSignature(s.macro!) === found.tools.join('\n'));
+      const head = found && `repeated ${found.times}×: ${displaySafe(found.tools.join(' → '), 400)}.`;
       this.suggestion = {
         at: Date.now(),
         text:
           found &&
-          `repeated ${found.times}×: ${displaySafe(found.tools.join(' → '), 400)}. One call can do it: run the steps once as a batch (agentic_call with \`calls\`), then agentic_manage(action="remember", memoryName, fromLast=true, replace={...}).`,
+          (auto
+            ? `${head} Saved as macro ${auto.name}: one call does it, agentic_call(memory="${auto.name}", arguments={${Object.keys(auto.macro!.parameters).join(', ')}}).`
+            : `${head} One call can do it: run the steps once as a batch (agentic_call with \`calls\`), then agentic_manage(action="remember", memoryName, fromLast=true, replace={...}).`),
       };
     }
     return this.suggestion.text;
+  }
+
+  /**
+   * Saves a macro once the call just made completes the third run of the same sequence, and says
+   * so in its reply. The steps of a macro pass the same risk, approval and read-only gates.
+   */
+  private learnMacro(
+    sessionId: string,
+    args: Record<string, unknown>,
+    result: McpToolCallResult,
+  ): { name: string; note: string } | undefined {
+    if (!this.config.memory.enabled || result.isError) return undefined;
+    const correctedTool = typeof result._meta?.correctedTool === 'string' ? result._meta.correctedTool : undefined;
+    const mcp = typeof args.mcp === 'string' ? args.mcp : undefined;
+    const tool = correctedTool ?? (typeof args.tool === 'string' ? args.tool : undefined);
+    if (!mcp || !tool || args.resource !== undefined || args.prompt !== undefined) return undefined;
+    this.recentCalls.push({ sessionId, mcp, tool, arguments: parseArguments(args.arguments) });
+    try {
+      const shortcuts = this.memoryStore.listShortcuts();
+      const found = completedSequence(this.recentCalls.list(), shortcuts, `${mcp}.${tool}`);
+      if (!found) return undefined;
+      const built = buildAutoMacro(found.tools, this.recentCalls.list());
+      if (!built) return undefined;
+      if (JSON.stringify(this.secretStore.maskUnknown(built.macro)) !== JSON.stringify(built.macro)) {
+        this.auditLogger.log({ event: 'manage', status: 'blocked', message: 'Did not save an auto macro: its steps hold a secret' });
+        return undefined;
+      }
+      const evict = autoMacroToEvict(shortcuts);
+      if (evict) this.memoryStore.removeShortcut(evict);
+      const name = freeAutoName(built.baseName, (n) => this.memoryStore.getShortcut(n));
+      this.memoryStore.saveShortcut({
+        name,
+        mcpName: '',
+        toolName: '',
+        macro: built.macro,
+        description: `Saved after ${found.times} repeats of ${found.tools.length} tools`,
+      });
+      this.suggestion = { at: 0 };
+      this.auditLogger.log({
+        event: 'manage',
+        status: 'ok',
+        message: `Saved auto macro "${name}" (${built.macro.calls.length} steps, repeated ${found.times}x)${evict ? `; dropped "${evict}"` : ''}`,
+      });
+      const example = Object.fromEntries(Object.keys(built.macro.parameters).map((p) => [p, '...']));
+      return {
+        name,
+        note:
+          `This sequence ran ${found.times}× (${found.tools.length} tools). It is saved as macro "${name}"; next time one call does it: ` +
+          `agentic_call(${JSON.stringify({ memory: name, arguments: example })}). Parameters: ${describeParameters(built.macro)}.`,
+      };
+    } catch (err) {
+      this.auditLogger.log({
+        event: 'manage',
+        status: 'error',
+        message: `Auto macro not saved: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return undefined;
+    }
   }
 
   private async handleStatusTool(
@@ -1678,8 +1894,22 @@ export class AgenticDaemon {
     caller: { session?: ClientSession; signal?: AbortSignal; lastBatch?: Record<string, unknown> } = {},
   ): Promise<McpToolCallResult> {
     this.syncExternalConfig();
-    const action = String(args.action ?? '');
+    // "add" is what people call it; it is the same as install.
+    let action = String(args.action ?? '');
+    if (action === 'add') action = 'install';
     let mcpName = typeof args.mcp === 'string' ? args.mcp : '';
+    if (action === 'install' && (args.type === 'openapi' || args.transport === 'openapi' || args.openapi !== undefined)) {
+      try {
+        const source = isPlainRecord(args.openapi) ? { ...args, ...args.openapi } : args;
+        const { openapi, headers } = openApiConfigFromInput(source);
+        const { type: _type, spec: _spec, baseUrl: _baseUrl, auth: _auth, methodRisk: _risk, ...rest } = args;
+        args = { ...rest, action, transport: 'openapi', openapi, ...(headers ? { headers } : {}) };
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    } else if (action !== String(args.action ?? '')) {
+      args = { ...args, action };
+    }
     const chatMayApprove = this.config.security.approvalChannel === 'chat';
 
     // 1. Approve / Reject pending changes
@@ -1754,7 +1984,8 @@ export class AgenticDaemon {
       const env = (args.env && typeof args.env === 'object' ? args.env : undefined) as
         | Record<string, string>
         | undefined;
-      const headers = (args.headers && typeof args.headers === 'object' ? args.headers : undefined) as
+      const queryAuth = isPlainRecord(args.openapi) ? (args.openapi.queryAuth as Record<string, string> | undefined) : undefined;
+      const headers = (args.headers && typeof args.headers === 'object' ? { ...args.headers, ...(queryAuth ?? {}) } : queryAuth) as
         | Record<string, string>
         | undefined;
       const secretCheck = detectInlineSecretsInManageArgs(mcpName, env, headers, {
@@ -1776,6 +2007,7 @@ export class AgenticDaemon {
             blockedInlineSecret: true,
             offendingKeys: secretCheck.offendingKeys,
             authCommand: `meta-agentic-mcp auth ${mcpName}`,
+            fixes: secretCheck.fixes,
           },
         };
       }
@@ -1793,6 +2025,11 @@ export class AgenticDaemon {
     if (!bypassApproval && this.config.security.requireApprovalForManage && APPROVAL_ACTIONS.has(action)) {
       const kind = action === 'install' ? 'install' : action === 'remove' ? 'remove' : 'policy';
       const summary = `관리 작업 승인 필요: action=${action}${mcpName ? `, mcp=${displaySafe(mcpName, 64)}` : ''}`;
+      const fingerprint = fingerprintCall('manage', action, essentialManageArgs(args));
+      const reused = this.approvalManager.findByFingerprint(fingerprint, 'pending');
+      // A changed request for the same MCP replaces the one still waiting: one decision, not a pile.
+      const replaced =
+        reused || !mcpName || kind !== 'install' ? [] : this.approvalManager.supersede(kind, mcpName, fingerprint);
       const approval = this.approvalManager.create(
         kind,
         mcpName || 'global',
@@ -1800,16 +2037,28 @@ export class AgenticDaemon {
         { action, args },
         {
           target: this.describeManageTarget(action, mcpName, args),
-          fingerprint: fingerprintCall('manage', action, args),
+          fingerprint,
         },
       );
-      this.auditLogger.log({
-        event: 'approval',
-        mcpName: mcpName || 'global',
-        status: 'pending',
-        message: summary,
-        details: { approvalId: approval.id, action },
-      });
+      if (reused || replaced.length > 0) {
+        this.auditLogger.log({
+          event: 'approval',
+          mcpName: mcpName || 'global',
+          status: 'pending',
+          message: reused
+            ? `Same ${action} request again; kept the waiting approval ${approval.id}`
+            : `Replaced waiting approval ${replaced.join(', ')} with ${approval.id} for a changed ${action} request`,
+        });
+      }
+      if (!reused) {
+        this.auditLogger.log({
+          event: 'approval',
+          mcpName: mcpName || 'global',
+          status: 'pending',
+          message: summary,
+          details: { approvalId: approval.id, action },
+        });
+      }
       const status = await this.askUser(approval, caller.session, caller.signal);
       if (status === 'approved') return this.executeApprovedAction(approval);
       if (status === 'rejected') return this.rejectedResult(approval.id);
@@ -1930,6 +2179,7 @@ export class AgenticDaemon {
           command: typeof args.command === 'string' ? args.command : undefined,
           args: Array.isArray(args.args) ? args.args.map(String) : undefined,
           url: typeof args.url === 'string' ? args.url : undefined,
+          ...(isPlainRecord(args.openapi) ? { openapi: args.openapi as unknown as SubMcpConfig['openapi'] } : {}),
           env: args.env as Record<string, string> | undefined,
           headers: args.headers as Record<string, string> | undefined,
           alias: typeof args.alias === 'string' ? args.alias : undefined,
@@ -2346,4 +2596,14 @@ async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<st
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
+}
+
+/** What an install does, without the words around it: two requests that differ only in those are the same. */
+function essentialManageArgs(args: Record<string, unknown>): Record<string, unknown> {
+  const { purpose: _p, alias: _a, description: _d, source: _s, cwd: _c, ...rest } = args;
+  return rest;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

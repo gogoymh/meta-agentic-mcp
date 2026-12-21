@@ -1,4 +1,4 @@
-export type TransportType = 'stdio' | 'http';
+export type TransportType = 'stdio' | 'http' | 'openapi';
 export type SessionMode = 'shared' | 'per-session';
 export type RiskLevel = 'read' | 'write' | 'destructive' | 'external';
 export type RouterBackendType =
@@ -49,6 +49,8 @@ export interface SubMcpConfig {
   headers?: Record<string, string>;
   authType?: 'none' | 'bearer' | 'oauth';
   oauth?: OAuthConfig;
+  /** transport "openapi": a REST API whose operations are served as tools. */
+  openapi?: import('../mcp/openapi-client.js').OpenApiSource;
   // lifecycle & update policy
   enabled: boolean;
   autoUpdate: boolean;
@@ -64,6 +66,8 @@ export interface SubMcpConfig {
   maxCallDurationMs?: number;
   preserveRawOutput?: boolean;
   toolRiskOverrides?: Record<string, RiskLevel>;
+  /** Start even when the git worktree it runs from has another branch than at its first start. */
+  allowMovingSource?: boolean;
   // metadata
   source?: string;
   scope?: 'global' | 'project';
@@ -179,7 +183,14 @@ export interface AgenticConfig {
   memory: MemoryConfig;
   discovery: DiscoveryConfig;
   results: ResultsConfig;
+  /** Updating the hub itself from the repository recorded in installed-source.json. */
+  selfUpdate?: SelfUpdateConfig;
   mcps: Record<string, SubMcpConfig>;
+}
+
+export interface SelfUpdateConfig {
+  /** When the hub is behind its branch, run `self-update --from` by itself while no request runs. */
+  auto: boolean;
 }
 
 export interface ProjectMcpFile {
@@ -409,5 +420,7 @@ export interface AuditLogEntry {
   retries?: number;
   tokensUsed?: number;
   message?: string;
+  /** Set on failed tool calls: argument, unknown-tool, timeout, sub-mcp or blocked. */
+  errorKind?: import('../logging/failure.js').FailureKind;
   details?: Record<string, unknown>;
 }
