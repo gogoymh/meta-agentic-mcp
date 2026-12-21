@@ -55,6 +55,36 @@ test('this repository has no provider-shaped secret literal in tracked files or 
   const { code, out } = await runCheck();
   assert.equal(code, 0, out);
   assert.match(out, /\[secret-literals\] ok:/);
+  // Every commit a push would send is scanned: no commit list is exempt (MAM-35).
+  if (out.includes('unpushed commit(s)')) {
+    const unpushed = execFileSync('git', ['-C', repoRoot, 'rev-list', '--count', 'HEAD', '--not', 'origin/main']).toString().trim();
+    assert.match(out, new RegExp(` ${unpushed} unpushed commit\\(s\\)`), out);
+  }
+});
+
+test('the check reports a literal in an old commit buried behind a merge, even after it was removed', async () => {
+  // GitHub push protection reads every unpushed commit, so no commit behind origin/main may be skipped (MAM-35).
+  const dir = createTempDir('mam-secret-merge-');
+  try {
+    git(dir, 'init', '-q', '-b', 'work');
+    git(dir, 'commit', '-q', '--allow-empty', '-m', 'base');
+    git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    git(dir, 'checkout', '-q', '-b', 'mission');
+    fs.writeFileSync(path.join(dir, 'fixture.ts'), `export const hook = '${fakeSecrets.slackWebhook()}';\n`);
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-q', '-m', 'add fixture');
+    git(dir, 'checkout', '-q', 'work');
+    git(dir, 'merge', '-q', '--no-ff', '-m', 'Merge mission 1: fixture', 'mission');
+    fs.writeFileSync(path.join(dir, 'fixture.ts'), 'export const hook = process.env.HOOK;\n');
+    git(dir, 'commit', '-q', '-am', 'remove fixture literal');
+
+    const { code, out } = await runCheck(dir);
+    assert.equal(code, 1, out);
+    assert.match(out, /^ {2}[0-9a-f]{7} fixture\.ts:1 slack-webhook$/m);
+    assert.match(out, /\(0 in tracked files\)/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('the check names the file and line of a tracked literal and of one added then removed, never the value', async () => {
