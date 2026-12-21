@@ -3,8 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
-import { loadAdjusted } from '../util/load.js';
-
 const execFileAsync = promisify(execFile);
 const RECORD = 'process-groups.json';
 
@@ -161,7 +159,7 @@ async function inspect(pid: number): Promise<LiveProcess | undefined> {
     try {
       const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', script], {
         windowsHide: true,
-        timeout: loadAdjusted(8000),
+        timeout: 8000,
       });
       const [startedAt, command] = stdout.split(/\r?\n/);
       if (!startedAt?.trim() || !command?.trim()) return undefined;
@@ -172,7 +170,7 @@ async function inspect(pid: number): Promise<LiveProcess | undefined> {
   }
   try {
     const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'lstart=', '-o', 'command='], {
-      timeout: loadAdjusted(4000),
+      timeout: 4000,
     });
     const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     // lstart and command are two lines when -o is repeated; some ps prints them on one line.
@@ -186,7 +184,11 @@ async function inspect(pid: number): Promise<LiveProcess | undefined> {
   }
 }
 
-async function groupMembers(pgid: number): Promise<LiveProcess[]> {
+/** Output of a process listing can be large on a busy machine: execFile's 1 MB default is not enough. */
+const LISTING_MAX_BUFFER = 64 * 1024 * 1024;
+
+/** The processes in a group, or undefined when the listing itself failed (unknown, not empty). */
+async function groupMembers(pgid: number): Promise<LiveProcess[] | undefined> {
   if (process.platform === 'win32') {
     const script =
       `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | ` +
@@ -194,7 +196,8 @@ async function groupMembers(pgid: number): Promise<LiveProcess[]> {
     try {
       const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', script], {
         windowsHide: true,
-        timeout: loadAdjusted(8000),
+        timeout: 8000,
+        maxBuffer: LISTING_MAX_BUFFER,
       });
       return stdout
         .split(/\r?\n/)
@@ -207,20 +210,21 @@ async function groupMembers(pgid: number): Promise<LiveProcess[]> {
         })
         .filter((row): row is LiveProcess => Boolean(row));
     } catch {
-      return [];
+      return undefined;
     }
   }
   try {
-    const { stdout } = await execFileAsync('ps', ['-ax', '-o', 'pid=,pgid=,command='], { timeout: loadAdjusted(4000) });
+    // Only pid and group: full command lines of every process once overflowed the output buffer.
+    const { stdout } = await execFileAsync('ps', ['-ax', '-o', 'pid=,pgid='], { timeout: 4000, maxBuffer: LISTING_MAX_BUFFER });
     const found: LiveProcess[] = [];
     for (const line of stdout.split(/\r?\n/)) {
-      const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+      const match = line.trim().match(/^(\d+)\s+(\d+)$/);
       if (!match || Number(match[2]) !== pgid) continue;
-      found.push({ pid: Number(match[1]), pgid, startedAt: '', command: match[3] });
+      found.push({ pid: Number(match[1]), pgid, startedAt: '', command: '' });
     }
     return found;
   } catch {
-    return [];
+    return undefined;
   }
 }
 
@@ -231,6 +235,8 @@ async function groupMembers(pgid: number): Promise<LiveProcess[]> {
 export async function reapOrphans(cacheDir: string): Promise<number> {
   const records = readRecords(cacheDir);
   let killed = 0;
+  // A record whose processes could not be listed is kept for the next start, never dropped unseen.
+  const unknown: GroupRecord[] = [];
   for (const rec of records) {
     if (!rec.pid || rec.pid === process.pid || !rec.startedAt || !rec.command) continue;
     const live = await inspect(rec.pid);
@@ -245,12 +251,16 @@ export async function reapOrphans(cacheDir: string): Promise<number> {
     // The leader often exits by itself when the daemon's stdin pipe dies, and leaves its helpers
     // in the group. Membership in that group is the check: a reused pid would still be `live`.
     const members = await groupMembers(rec.pid);
+    if (!members) {
+      unknown.push(rec);
+      continue;
+    }
     if (members.length === 0 || members.some((member) => member.pid === process.pid)) continue;
     await signalGroup(rec.pid, 'TERM');
     await delay(300);
     await signalGroup(rec.pid, 'KILL');
     killed += 1;
   }
-  writeRecords(cacheDir, []);
+  writeRecords(cacheDir, unknown);
   return killed;
 }

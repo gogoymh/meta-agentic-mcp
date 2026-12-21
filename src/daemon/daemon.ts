@@ -301,7 +301,10 @@ export class AgenticDaemon {
     const lock = new InstanceLock(lockPath, pidPath, socketPath);
     await lock.acquire(this.startedAt);
     this.instanceLock = lock;
-    await reapOrphans(this.config.daemon.cacheDir);
+    const reaped = await reapOrphans(this.config.daemon.cacheDir);
+    if (reaped > 0) {
+      this.auditLogger.log({ event: 'daemon', status: 'ok', message: `Stopped ${reaped} process group(s) left by a daemon that was killed` });
+    }
     this.jobs.loadUnknown();
     this.homeInode = inodeOf(this.configStore.homeDir);
     try {
