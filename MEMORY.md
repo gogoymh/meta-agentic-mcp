@@ -15,3 +15,4 @@
 ## Tests
 - Full `npm test` runs files in parallel on a loaded machine (load avg 25+ on 18 cores happens). Never use fixed sleeps or fixed budgets: wait for an event (`daemon.installSourceSettled()`) or use `until()`, whose budget scales with load (`src/util/load.ts`).
 - Tests must never run real npm/git network steps: inject `selfUpdater` or set `selfUpdate.auto=false`; use `test/helpers/fake-bin.ts`.
+- Never put a provider-shaped secret literal in a tracked file or commit; assemble fixtures with `test/helpers/fake-secrets.ts`. GitHub push protection refuses the whole work-branch push for one hit (MAM-33); if `scripts/check-secret-literals.mjs` flags a commit, amend/rebase that commit on the mission branch before merge.

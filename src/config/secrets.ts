@@ -6,20 +6,41 @@ import { SubMcpConfig } from './types.js';
 
 const SECRET_REF_REGEX = /\$\{secret:([A-Za-z0-9_.-]+)\}/g;
 const URL_CREDENTIAL_PATTERN = /(https?:\/\/)([^:\s/@]+):([^@\s/]+)@/gi;
+/**
+ * Secrets that carry a provider prefix, the kind GitHub push protection refuses.
+ * scripts/check-secret-literals.mjs scans tracked files and unpushed commits with these.
+ */
+export const PROVIDER_SECRET_PATTERNS: ReadonlyArray<{ kind: string; re: RegExp }> = [
+  { kind: 'private-key', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g },
+  { kind: 'github-pat', re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g },
+  { kind: 'github-token', re: /\bghp_[A-Za-z0-9]{20,}\b/g },
+  { kind: 'github-oauth', re: /\bgho_[A-Za-z0-9]{20,}\b/g },
+  { kind: 'aws-access-key', re: /\bAKIA[0-9A-Z]{16}\b/g },
+  { kind: 'google-api-key', re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { kind: 'stripe-live-key', re: /\b[sr]k_live_[A-Za-z0-9]{16,}\b/g },
+  { kind: 'huggingface-token', re: /\bhf_[A-Za-z0-9]{20,}\b/g },
+  { kind: 'slack-webhook', re: /https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+/g },
+  { kind: 'anthropic-key', re: /\bsk-ant-[A-Za-z0-9_-]{12,}\b/g },
+  { kind: 'slack-token', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
+];
+
+const provider = (kind: string): RegExp => PROVIDER_SECRET_PATTERNS.find((p) => p.kind === kind)!.re;
+
+// Masking keeps its original order; the unprefixed shapes (JWT, generic sk-, Bearer) are masking-only.
 const GENERIC_SECRET_PATTERNS: RegExp[] = [
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
-  /\bghp_[A-Za-z0-9]{20,}\b/g,
-  /\bgho_[A-Za-z0-9]{20,}\b/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  provider('private-key'),
+  provider('github-pat'),
+  provider('github-token'),
+  provider('github-oauth'),
+  provider('aws-access-key'),
+  provider('google-api-key'),
   /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
-  /\b[sr]k_live_[A-Za-z0-9]{16,}\b/g,
-  /\bhf_[A-Za-z0-9]{20,}\b/g,
-  /https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+/g,
-  /\bsk-ant-[A-Za-z0-9_-]{12,}\b/g,
+  provider('stripe-live-key'),
+  provider('huggingface-token'),
+  provider('slack-webhook'),
+  provider('anthropic-key'),
   /\bsk-[A-Za-z0-9_-]{12,}\b/g,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  provider('slack-token'),
   /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/gi,
 ];
 
