@@ -41,7 +41,7 @@ import { rankTools } from '../router/shortlist.js';
 import { localNameFor, RegistryClient } from '../discovery/registry.js';
 import { ApprovalManager, detectInlineSecretsInManageArgs, fingerprintCall } from '../security/approval.js';
 import { wrapUntrustedData } from '../security/prompt-guard.js';
-import { BuildInfo, describeBuild, installedBuild, packageVersion, runningBuild } from '../util/build-info.js';
+import { BuildInfo, describeBuild, installedBuild, PACKAGE_ROOT, packageVersion, runningBuild } from '../util/build-info.js';
 import { describeLaunch, displaySafe, shellQuote } from '../util/display.js';
 import { DEFAULT_MAX_HTTP_BODY_BYTES, DEFAULT_MAX_LINE_CHARS, LineBuffer } from '../util/line-buffer.js';
 import { buildStatus, describeTool, searchTools, StatusContext, summarizeApproval } from './status.js';
@@ -56,6 +56,7 @@ import {
 } from './ipc.js';
 import { InstanceLock } from './instance-lock.js';
 import { checkInstalledSource, installedSourceSignature } from '../updater/install-source.js';
+import { rollbackInstall, UpdateOutcome, updateFromSource } from '../updater/self-update.js';
 import { clearStartClaim } from './launcher.js';
 
 /** Long enough for a person to notice, read and decide. */
@@ -129,7 +130,25 @@ export interface DaemonOptions {
   housekeepingMs?: number;
   /** How often installed-source.json is compared with its repository. */
   installSourceCheckMs?: number;
+  /** The steps of an automatic self-update; tests pass stand-ins. */
+  selfUpdater?: SelfUpdater;
 }
+
+/** `self-update --from`, the check that the installed build starts, and `--rollback`. */
+export interface SelfUpdater {
+  update(options: { homeDir: string; from: string; branch?: string }): Promise<UpdateOutcome>;
+  healthCheck(homeDir: string): Promise<{ ok: boolean; error?: string }>;
+  rollback(homeDir: string): Promise<UpdateOutcome>;
+}
+
+const defaultSelfUpdater: SelfUpdater = {
+  update: (options) => updateFromSource(options),
+  healthCheck: async (homeDir) => {
+    const { checkInstalledBuild } = await import('./runner.js');
+    return checkInstalledBuild(path.join(PACKAGE_ROOT, 'dist', 'src', 'cli', 'main.js'), homeDir);
+  },
+  rollback: (homeDir) => rollbackInstall(homeDir),
+};
 
 export class AgenticDaemon {
   public readonly configStore: ConfigStore;
@@ -178,11 +197,21 @@ export class AgenticDaemon {
   private readonly recentCalls = new RecentCalls();
   private readonly installSourceCheckMs: number;
   /** Whether the installed build is behind its update source, checked off the call path. */
-  private installSource: { at: number; signature: string; checking: boolean; warning?: string; error?: string } = {
+  private installSource: {
+    at: number;
+    signature: string;
+    checking: boolean;
+    warning?: string;
+    error?: string;
+    update?: { repo: string; branch: string; head: string; behind: number };
+  } = {
     at: 0,
     signature: '',
     checking: false,
   };
+  private readonly selfUpdater: SelfUpdater;
+  /** The automatic self-update: one try per branch head, never two at once. */
+  private selfUpdate: { running: boolean; tried?: string; done?: Promise<void> } = { running: false };
 
   constructor(options: DaemonOptions = {}) {
     this.platform = options.platform ?? process.platform;
@@ -191,6 +220,7 @@ export class AgenticDaemon {
     this.elicitationTimeoutMs = options.elicitationTimeoutMs ?? ELICITATION_TIMEOUT_MS;
     this.housekeepingMs = options.housekeepingMs ?? HOUSEKEEPING_MS;
     this.installSourceCheckMs = options.installSourceCheckMs ?? INSTALL_SOURCE_CHECK_MS;
+    this.selfUpdater = options.selfUpdater ?? defaultSelfUpdater;
     this.configStore = new ConfigStore(options.homeDir);
     this.configStore.ensureDirs();
     this.configSignature = options.config ? '' : this.configStore.signature();
@@ -419,6 +449,7 @@ export class AgenticDaemon {
    */
   private watchInstallSource(): void {
     const state = this.installSource;
+    this.maybeSelfUpdate();
     if (state.checking) return;
     const signature = installedSourceSignature(this.configStore.homeDir);
     if (signature === state.signature && Date.now() - state.at < this.installSourceCheckMs) return;
@@ -439,13 +470,106 @@ export class AgenticDaemon {
           }
           state.warning = result.warning;
           state.error = result.error;
+          state.update = result.update;
         })
         .finally(() => {
           state.at = Date.now();
           state.checking = false;
+          for (const settle of this.installSourceWaiters.splice(0)) settle();
+          this.maybeSelfUpdate();
         }),
       'comparing the installed build with its update source',
     );
+  }
+
+  private readonly installSourceWaiters: Array<() => void> = [];
+
+  /**
+   * Resolves once installed-source.json as it is now has been compared with its repository, and
+   * any automatic self-update that comparison started has ended. For tests and tools that must
+   * not guess how long git takes on a busy machine.
+   */
+  public async installSourceSettled(): Promise<void> {
+    for (;;) {
+      const state = this.installSource;
+      if (!state.checking) this.maybeSelfUpdate();
+      const current = installedSourceSignature(this.configStore.homeDir);
+      if (!state.checking && state.at > 0 && state.signature === current && !this.selfUpdate.running) return;
+      if (this.selfUpdate.running && this.selfUpdate.done) {
+        await this.selfUpdate.done;
+        continue;
+      }
+      const next = new Promise<void>((resolve) => this.installSourceWaiters.push(resolve));
+      if (!state.checking) {
+        state.at = 0;
+        this.watchInstallSource();
+      }
+      await next;
+    }
+  }
+
+  /**
+   * When the hub is behind its branch and nothing runs, installs the branch head the way
+   * `self-update --from` does, proves that the installed build starts, and rolls back when it does
+   * not. The handoff then moves the daemon to the new build once it is idle.
+   */
+  private maybeSelfUpdate(): void {
+    const target = this.installSource.update;
+    if (!target || this.config.selfUpdate?.auto === false || this.selfUpdate.running || !this.started) return;
+    const key = `${target.repo}@${target.head}`;
+    if (this.selfUpdate.tried === key) return;
+    // Retried on the next housekeeping tick: an update never starts under a running request.
+    if (this.shuttingDown || this.owedReplies() > 0 || this.pool.hasInFlight() || this.jobs.hasRunning()) return;
+    this.selfUpdate = { running: true, tried: key };
+    this.auditLogger.log({
+      event: 'update',
+      status: 'pending',
+      message: `Self-update started: ${target.behind} commit(s) behind ${target.branch} of ${target.repo}, installing ${target.head.slice(0, 7)}`,
+    });
+    const done = this.runSelfUpdate(target).finally(() => {
+      this.selfUpdate.running = false;
+      this.installSource.at = 0; // compare again: the record changed, or the warning should stay
+      for (const settle of this.installSourceWaiters.splice(0)) settle();
+    });
+    this.selfUpdate.done = done;
+    this.background(done, 'updating the hub from its source');
+  }
+
+  private async runSelfUpdate(target: { repo: string; branch: string; head: string }): Promise<void> {
+    const homeDir = this.configStore.homeDir;
+    const started = Date.now();
+    const outcome = await this.selfUpdater.update({ homeDir, from: target.repo, branch: target.branch });
+    if (!outcome.ok) {
+      this.auditLogger.log({
+        event: 'update',
+        status: 'error',
+        durationMs: Date.now() - started,
+        message: `Self-update stopped at step "${outcome.step}"; the installed hub was not changed: ${outcome.output.split('\n').slice(-3).join(' | ').slice(0, 300)}`,
+      });
+      return;
+    }
+    const health = await this.selfUpdater.healthCheck(homeDir).catch((err: unknown) => ({
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    }));
+    if (!health.ok) {
+      const back = await this.selfUpdater.rollback(homeDir);
+      this.auditLogger.log({
+        event: 'rollback',
+        status: back.ok ? 'rolled_back' : 'error',
+        durationMs: Date.now() - started,
+        message: back.ok
+          ? `Self-update to ${outcome.source.commit.slice(0, 7)} did not pass its health check (${health.error ?? 'unknown'}); reinstalled the previous build`
+          : `Self-update to ${outcome.source.commit.slice(0, 7)} did not pass its health check (${health.error ?? 'unknown'}) and the rollback failed at "${back.step}": ${back.output.slice(0, 200)}. Run: meta-agentic-mcp self-update --rollback`,
+      });
+      return;
+    }
+    this.auditLogger.log({
+      event: 'update',
+      status: 'ok',
+      durationMs: Date.now() - started,
+      message: `Self-update installed ${outcome.source.branch ?? target.branch} at ${outcome.source.commit.slice(0, 7)} from ${outcome.source.repo}; the daemon moves to it when idle`,
+    });
   }
 
   private async closeServers(): Promise<void> {

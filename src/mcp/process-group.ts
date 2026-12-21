@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
+import { loadAdjusted } from '../util/load.js';
+
 const execFileAsync = promisify(execFile);
 const RECORD = 'process-groups.json';
 
@@ -159,7 +161,7 @@ async function inspect(pid: number): Promise<LiveProcess | undefined> {
     try {
       const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', script], {
         windowsHide: true,
-        timeout: 8000,
+        timeout: loadAdjusted(8000),
       });
       const [startedAt, command] = stdout.split(/\r?\n/);
       if (!startedAt?.trim() || !command?.trim()) return undefined;
@@ -170,7 +172,7 @@ async function inspect(pid: number): Promise<LiveProcess | undefined> {
   }
   try {
     const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'lstart=', '-o', 'command='], {
-      timeout: 4000,
+      timeout: loadAdjusted(4000),
     });
     const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     // lstart and command are two lines when -o is repeated; some ps prints them on one line.
@@ -192,7 +194,7 @@ async function groupMembers(pgid: number): Promise<LiveProcess[]> {
     try {
       const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', script], {
         windowsHide: true,
-        timeout: 8000,
+        timeout: loadAdjusted(8000),
       });
       return stdout
         .split(/\r?\n/)
@@ -209,7 +211,7 @@ async function groupMembers(pgid: number): Promise<LiveProcess[]> {
     }
   }
   try {
-    const { stdout } = await execFileAsync('ps', ['-ax', '-o', 'pid=,pgid=,command='], { timeout: 4000 });
+    const { stdout } = await execFileAsync('ps', ['-ax', '-o', 'pid=,pgid=,command='], { timeout: loadAdjusted(4000) });
     const found: LiveProcess[] = [];
     for (const line of stdout.split(/\r?\n/)) {
       const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);

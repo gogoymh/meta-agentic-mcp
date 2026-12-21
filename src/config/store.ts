@@ -127,6 +127,7 @@ export function createDefaultConfig(
     },
     discovery: { registryUrl: DEFAULT_REGISTRY_URL },
     results: { maxChars: 40_000, keepHours: 24, maxStoreMb: 64 },
+    selfUpdate: { auto: true },
     mcps: {},
   };
 }
@@ -361,6 +362,7 @@ export class ConfigStore {
       },
       discovery: { ...defaults.discovery, ...(parsed.discovery ?? {}) },
       results: { ...defaults.results, ...(parsed.results ?? {}) },
+      selfUpdate: { auto: parsed.selfUpdate?.auto !== false },
       // The config key is the canonical sub-MCP name; hand-edited configs often omit the rest.
       mcps: Object.fromEntries(
         Object.entries(parsed.mcps ?? {}).map(([name, mcp]) => [

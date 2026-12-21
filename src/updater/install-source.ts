@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { loadAdjusted } from '../util/load.js';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { atomicWriteFile } from '../config/store.js';
@@ -21,6 +22,8 @@ export interface SourceState {
   fixCommand?: string;
   /** Why nothing could be told, for the log. */
   error?: string;
+  /** Set when the hub is behind its branch: what `self-update --from` would install. */
+  update?: { repo: string; branch: string; head: string; behind: number };
 }
 
 export function installedSourcePath(homeDir: string): string {
@@ -64,6 +67,8 @@ function runGit(args: string[], timeoutMs: number, extraPath?: string): Promise<
 
 const short = (sha: string) => sha.slice(0, 7);
 
+export { loadAdjusted };
+
 export function updateCommand(repo: string): string {
   return `meta-agentic-mcp self-update --from ${/\s/.test(repo) ? JSON.stringify(repo) : repo}`;
 }
@@ -76,7 +81,7 @@ export async function checkInstalledSource(
   homeDir: string,
   options: { timeoutMs?: number; extraPath?: string } = {},
 ): Promise<SourceState> {
-  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+  const timeoutMs = options.timeoutMs ?? loadAdjusted(GIT_TIMEOUT_MS);
   const git = (args: string[], ms: number) => runGit(args, ms, options.extraPath);
   const source = readInstalledSource(homeDir);
   if (!source) return {};
@@ -114,6 +119,7 @@ export async function checkInstalledSource(
     if (behind === 0) return {}; // the hub is ahead of the branch
     const fixCommand = updateCommand(repo);
     return {
+      ...(behind !== undefined && Number.isFinite(behind) && behind > 0 ? { update: { repo, branch, head, behind } } : {}),
       warning:
         behind !== undefined && Number.isFinite(behind)
           ? `This hub is ${behind} commit${behind === 1 ? '' : 's'} behind ${branch} of ${repo} (installed ${short(commit)}, latest ${short(head)}). Update: ${fixCommand}`

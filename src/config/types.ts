@@ -183,7 +183,14 @@ export interface AgenticConfig {
   memory: MemoryConfig;
   discovery: DiscoveryConfig;
   results: ResultsConfig;
+  /** Updating the hub itself from the repository recorded in installed-source.json. */
+  selfUpdate?: SelfUpdateConfig;
   mcps: Record<string, SubMcpConfig>;
+}
+
+export interface SelfUpdateConfig {
+  /** When the hub is behind its branch, run `self-update --from` by itself while no request runs. */
+  auto: boolean;
 }
 
 export interface ProjectMcpFile {
