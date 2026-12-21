@@ -9,8 +9,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const MAX_BYTES = 2 * 1024 * 1024;
-// Commits already refused by push protection that only the repository owner can allow; not rewritten (MAM-33).
-const BASELINE_COMMITS = ['e95d5ea5abe76877298efa48bacc1f727681656a'];
+// No commit is ever exempt: push protection reads every commit behind origin/main (MAM-35).
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const secretsModule = path.join(here, '..', 'dist', 'src', 'config', 'secrets.js');
@@ -64,11 +63,10 @@ for (const rel of tracked) {
 }
 const trackedHits = report.length;
 
-// (b) Every file version a push would send: commits on HEAD not yet on origin/main or the baseline.
+// (b) Every file version a push would send: every commit on HEAD not yet on origin/main.
 let commitsScanned = 0;
 if (gitOk(['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main'])) {
-  const exclude = ['origin/main', ...BASELINE_COMMITS.filter((c) => gitOk(['cat-file', '-e', `${c}^{commit}`]))];
-  const commits = git(['rev-list', 'HEAD', '--not', ...exclude]).toString('utf8').split('\n').filter(Boolean);
+  const commits = git(['rev-list', 'HEAD', '--not', 'origin/main']).toString('utf8').split('\n').filter(Boolean);
   commitsScanned = commits.length;
   const seen = new Set();
   // rev-list --objects names identical blobs under one path only, so walk each commit's own diff instead.
@@ -99,7 +97,7 @@ if (gitOk(['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main'])) {
 if (report.length) {
   console.error(`[secret-literals] FAILED: ${report.length} provider-shaped secret literal(s) (${trackedHits} in tracked files)`);
   for (const r of report) console.error(`  ${r}`);
-  console.error('[secret-literals] Assemble fixtures with test/helpers/fake-secrets.ts; fix a hit in an unpushed commit of your own branch with amend or rebase.');
+  console.error('[secret-literals] Assemble fixtures with test/helpers/fake-secrets.ts; rewrite every unpushed commit that holds a hit (amend, rebase or filter-branch); no commit is exempt.');
   process.exit(1);
 }
 console.log(`[secret-literals] ok: ${tracked.length} tracked file(s), ${commitsScanned} unpushed commit(s), no provider-shaped secret literals`);
