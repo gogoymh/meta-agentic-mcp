@@ -18,6 +18,7 @@ import {
 } from '../src/index.js';
 import { createFixtureMcp, textOf } from './helpers/fixtures.js';
 import { connectTestClient, createTempDir } from './helpers/test-utils.js';
+import { loadAdjusted } from '../src/util/load.js';
 
 test('Keychain secrets survive getAllValues/loadFromEnvFile, .env avoids redundant reads, and extended token patterns are masked', () => {
   const homeDir = createTempDir('mam-sec-kc-');
@@ -313,13 +314,16 @@ setInterval(() => {}, 10_000);
     'utf8',
   );
 
+  // The child must have started and set its SIGTERM handler before the timeout fires, and starting
+  // node takes longer than 200 ms on a loaded machine: the budget follows the load.
+  const timeoutMs = loadAdjusted(300);
   try {
     const backend = new LocalCliBackend(
       {
         type: 'cli-custom',
         cliCommand: process.execPath,
         cliArgs: [scriptPath],
-        timeoutMs: 200,
+        timeoutMs,
       },
       path.join(dir, 'cwd'),
     );
@@ -327,10 +331,10 @@ setInterval(() => {}, 10_000);
     const t0 = Date.now();
     await assert.rejects(
       () => backend.planStep({ query: 'test timeout', catalog: [], history: [] }),
-      /timed out after 200ms/i,
+      new RegExp(`timed out after ${timeoutMs}ms`, 'i'),
     );
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed >= 150 && elapsed < 2_000, `Timeout should reject promptly without waiting for SIGKILL (took ${elapsed}ms)`);
+    assert.ok(elapsed >= timeoutMs - 50 && elapsed < timeoutMs + 1_800, `Timeout should reject promptly without waiting for SIGKILL (took ${elapsed}ms)`);
 
     // Wait up to 3.2s for the 2s SIGKILL escalation timer to kill the stubborn process
     const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
