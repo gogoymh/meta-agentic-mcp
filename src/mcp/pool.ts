@@ -30,10 +30,12 @@ import { closestNames } from '../util/similar.js';
 import { classifyFailure, failureMessage } from '../logging/failure.js';
 import { McpFeature, McpRpcError, ProgressUpdate, RequestOptions, SubMcpClient } from './client-interface.js';
 import { StdioMcpClient } from './stdio-client.js';
+import type { AuditLogEntry } from '../config/types.js';
 import { HttpMcpClient } from './http-client.js';
 import { OpenApiClient } from './openapi-client.js';
 import { checkLaunch, describeLaunchProblem, LaunchCheck } from './launch-check.js';
 import { describeMovedSource, SourcePins } from './source-pin.js';
+import { isFolder } from '../util/folders.js';
 
 const FEATURE_LIST_TTL_MS = 60_000;
 const TOOLS_CHANGED_DEBOUNCE_MS = 1_000;
@@ -127,7 +129,9 @@ class BlockedBeforeResend extends Error {
   }
 }
 
-export interface PoolInstance {
+export type ToolCallAudit = Omit<AuditLogEntry, 'timestamp'>;
+
+interface PoolInstance {
   key: string;
   cacheKey: string;
   mcpName: string;
@@ -619,6 +623,14 @@ export class SubMcpPool {
     return `${scopePart}:${mcp.name}:shared`;
   }
 
+  /** The folder a running shared stdio sub-MCP works in; undefined for every other one. */
+  public sharedFolder(mcpName: string, sessionId?: string, cwd?: string): string | undefined {
+    const mcp = this.getEffectiveMcps(cwd)[mcpName];
+    if (!mcp || mcp.sessionMode === 'per-session') return undefined;
+    const client = this.instances.get(this.getInstanceKey(mcp, sessionId, cwd))?.client;
+    return client instanceof StdioMcpClient ? client.startFolder : undefined;
+  }
+
   public isRunning(mcpName: string, sessionId?: string, cwd?: string): boolean {
     const mcps = this.getEffectiveMcps(cwd);
     const mcp = mcps[mcpName];
@@ -687,7 +699,29 @@ export class SubMcpPool {
       return new HttpMcpClient(mcp, headers, { secretStore: this.secretStore });
     }
     const env = this.secretStore.buildIsolatedEnv(mcp, this.config.daemon.capturedPath);
-    return new StdioMcpClient(mcp, env, effectiveCwd ?? mcp.projectRoot, this.config.daemon.cacheDir);
+    return new StdioMcpClient(mcp, env, this.startFolder(mcp, effectiveCwd), this.config.daemon.cacheDir);
+  }
+
+  /**
+   * Where a stdio sub-MCP starts: its configured folder and no other, else the first that exists of
+   * the caller's folder, the project root and the hub home.
+   */
+  private startFolder(mcp: SubMcpConfig, callerCwd: string | undefined): string | undefined {
+    if (mcp.cwd) {
+      if (!isFolder(mcp.cwd)) throw new Error(describeLaunchProblem(mcp, `folder ${mcp.cwd} is missing`));
+      return mcp.cwd;
+    }
+    const folder = [callerCwd, mcp.projectRoot, this.config.daemon.homeDir].find((dir) => dir && isFolder(dir));
+    if (callerCwd && folder !== callerCwd) {
+      this.auditLogger.log({
+        event: 'healthcheck',
+        mcpName: mcp.name,
+        cwd: callerCwd,
+        status: 'error',
+        message: `The caller's folder ${callerCwd} does not exist; started in ${folder ?? 'the folder of the hub'}`,
+      });
+    }
+    return folder;
   }
 
   /**
@@ -968,14 +1002,18 @@ export class SubMcpPool {
       timeoutMs?: number;
       reverseHandler?: ReverseRequestHandler;
       onProgress?: (update: ProgressUpdate) => void;
-      /** Set for steps of a saved macro, which need no suggestion to save them. */
-      viaMacro?: boolean;
+      /** Goes into the audit line, such as `macro` for a step of a saved macro or `cli`. */
+      details?: Record<string, unknown>;
+      /** Takes the audit line of this call instead of the log: polls of one `until` share a line. */
+      onAudit?: (entry: ToolCallAudit) => void;
       gate?: CallGate;
       promoteOnShortTimeout?: boolean;
       onPromote?: () => AbortSignal | undefined;
     },
   ): Promise<McpToolCallResult> {
     let start = Date.now();
+    const audit = opts?.onAudit ?? ((entry: ToolCallAudit) => this.auditLogger.log(entry));
+    const details = opts?.details ? { details: opts.details } : {};
     let inst: PoolInstance;
     try {
       inst = await this.getOrStartInstance(mcpName, {
@@ -1010,7 +1048,7 @@ export class SubMcpPool {
       const gateStart = Date.now();
       const blocked = await check('call');
       if (blocked) {
-        this.auditLogger.log({
+        audit({
           event: 'tool_call',
           sessionId: opts?.sessionId,
           cwd: opts?.cwd,
@@ -1020,7 +1058,7 @@ export class SubMcpPool {
           status: 'blocked',
           errorKind: 'blocked',
           message: failureMessage(this.secretStore.maskText(joinText(blocked)), 'Blocked before it was sent'),
-          ...(opts?.viaMacro ? { details: { macro: true } } : {}),
+          ...details,
         });
         return blocked;
       }
@@ -1055,7 +1093,7 @@ export class SubMcpPool {
         transportFailure: false,
         errorMessage: errorText,
       });
-      this.auditLogger.log({
+      audit({
         event: 'tool_call',
         sessionId: opts?.sessionId,
         cwd: opts?.cwd,
@@ -1069,7 +1107,7 @@ export class SubMcpPool {
           : droppedBlocks
             ? { message: `Dropped ${droppedBlocks} malformed content block(s)` }
             : {}),
-        ...(opts?.viaMacro ? { details: { macro: true } } : {}),
+        ...details,
       });
       return result;
     } catch (err) {
@@ -1085,7 +1123,7 @@ export class SubMcpPool {
           errorMessage: message,
         });
       }
-      this.auditLogger.log({
+      audit({
         event: 'tool_call',
         sessionId: opts?.sessionId,
         cwd: opts?.cwd,
@@ -1095,6 +1133,7 @@ export class SubMcpPool {
         durationMs,
         message: failureMessage(this.secretStore.maskText(message), 'The call failed without a message'),
         ...(isCancelled ? {} : { errorKind: classifyFailure(message) }),
+        ...details,
       });
       throw err;
     } finally {

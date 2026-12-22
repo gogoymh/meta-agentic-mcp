@@ -4,6 +4,7 @@
  */
 import { McpToolCallResult } from '../config/types.js';
 import { getPath } from '../util/json-path.js';
+import { shellQuote } from '../util/display.js';
 
 export interface Redaction {
   /** JSON paths of replaced values. */
@@ -89,19 +90,27 @@ function what(r: Omit<Redaction, 'steps' | 'note'>): string {
   return parts.join(', ');
 }
 
+/** The `saveFile` argument as text that can be pasted: a path such as `["pdf.download"]` holds quotes itself. */
+const saveFileExample = (from: string): string =>
+  `"saveFile": {"from": ${JSON.stringify(from)}, "path": "<file>"}`;
+
+/** The same for the shell; a plain name needs no quotes. */
+const saveFileFlag = (from: string): string =>
+  `--save-file ${/^[\w.-]+$/.test(from) ? `${from}=<file>` : shellQuote(`${from}=<file>`)}`;
+
 /** The notice line; `saved` leaves out how to save, which is done. */
 export function redactionNote(r: Redaction, saved = false): string {
   if (r.steps && r.steps.length > 0) {
     const where = r.steps.map((s) => `step ${s.id}: ${what(s)}`).join('; ');
     const first = r.steps.find((s) => s.from);
     const how = first && !saved
-      ? ` To save the file, add "saveFile": {"from": "${first.from}", "path": "<file>"} to step ${first.id}.`
+      ? ` To save the file, add ${saveFileExample(first.from!)} to step ${first.id}.`
       : '';
     return `[Hidden: ${where} were replaced with [REDACTED].${how}]`;
   }
   const many = r.paths.length + (r.count ?? 0) > 1;
   const how = r.from && !saved
-    ? ` To save the file, call again with "saveFile": {"from": "${r.from}", "path": "<file>"} (CLI: --save-file ${r.from}=<file>).`
+    ? ` To save the file, call again with ${saveFileExample(r.from)} (CLI: ${saveFileFlag(r.from)}).`
     : '';
   return `[Hidden: ${what(r)} ${many ? 'were' : 'was'} replaced with [REDACTED].${how}]`;
 }

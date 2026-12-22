@@ -25,7 +25,7 @@ import { MemoryStore } from '../memory/memory-store.js';
 import { AutoUpdater, VersionResolver } from '../updater/updater.js';
 import { InternalRouter, RequestApproval } from '../router/router.js';
 import { BatchStep, MAX_BATCH_STEPS, parseArguments, parseBatch, runBatch } from '../router/batch.js';
-import { buildMacro, describeParameters, expandMacro, findRepeatedSequence } from '../router/macros.js';
+import { buildMacro, createCallGrouping, describeParameters, expandMacro, findRepeatedSequence } from '../router/macros.js';
 import { openApiConfigFromInput } from '../mcp/openapi-client.js';
 import {
   autoMacroToEvict,
@@ -36,6 +36,8 @@ import {
   macroSignature,
   RecentCalls,
 } from '../router/auto-macro.js';
+import { stepValues } from '../router/step-values.js';
+import { hasRelativePath, sharedCwdNote } from '../router/shared-cwd.js';
 import { fitReply, parseMaxChars, parseSelect, readKept, ResultStore, selectReply } from '../router/results.js';
 import { withRedactionNotice } from '../router/redaction.js';
 import { rankTools } from '../router/shortlist.js';
@@ -57,7 +59,7 @@ import {
 } from './ipc.js';
 import { InstanceLock } from './instance-lock.js';
 import { checkInstalledSource, installedSourceSignature } from '../updater/install-source.js';
-import { rollbackInstall, UpdateOutcome, updateFromSource } from '../updater/self-update.js';
+import { failureSummary, rollbackInstall, UpdateOutcome, updateFromSource } from '../updater/self-update.js';
 import { clearStartClaim } from './launcher.js';
 
 /** Long enough for a person to notice, read and decide. */
@@ -76,6 +78,9 @@ const MAX_WAIT_FOR_QUIET_MS = 2_000;
 const FLUSH_TIMEOUT_MS = 2_000;
 const SUGGESTION_CACHE_MS = 60_000;
 const SUGGESTION_LOG_BYTES = 512 * 1024;
+/** A self-update that failed is tried again after these pauses, then not until the branch moves. */
+const SELF_UPDATE_RETRY_MS = [10 * 60_000, 60 * 60_000, 6 * 60 * 60_000];
+const MAX_TOLD_FOLDERS = 1_000;
 /** How often the update source of the installed build is compared with it. */
 const INSTALL_SOURCE_CHECK_MS = 10 * 60 * 1000;
 const OUTCOME_UNKNOWN =
@@ -135,6 +140,8 @@ export interface DaemonOptions {
   selfUpdater?: SelfUpdater;
   /** Certificates `saveFile` downloads also trust; tests pass the one of their https server. */
   downloadCa?: string | Buffer;
+  /** The clock of the self-update retries and of the learning windows; tests move it by hand. */
+  now?: () => number;
 }
 
 /** `self-update --from`, the check that the installed build starts, and `--rollback`. */
@@ -198,6 +205,9 @@ export class AgenticDaemon {
   private suggestion: { at: number; text?: string } = { at: 0 };
   /** Successful direct calls, kept in memory only, to learn macros from. */
   private readonly recentCalls = new RecentCalls();
+  private readonly learningGroup = createCallGrouping();
+  /** Session and sub-MCP pairs that were told about the shared folder, oldest first. */
+  private readonly toldFolder = new Set<string>();
   private readonly installSourceCheckMs: number;
   /** Whether the installed build is behind its update source, checked off the call path. */
   private installSource: {
@@ -213,8 +223,12 @@ export class AgenticDaemon {
     checking: false,
   };
   private readonly selfUpdater: SelfUpdater;
-  /** The automatic self-update: one try per branch head, never two at once. */
-  private selfUpdate: { running: boolean; tried?: string; done?: Promise<void> } = { running: false };
+  /** The automatic self-update: never two at once. `retryAt` is when `tried` may run again, if ever. */
+  private selfUpdate: { running: boolean; tried?: string; failures: number; retryAt?: number; done?: Promise<void> } = {
+    running: false,
+    failures: 0,
+  };
+  private readonly now: () => number;
 
   constructor(options: DaemonOptions = {}) {
     this.platform = options.platform ?? process.platform;
@@ -224,6 +238,7 @@ export class AgenticDaemon {
     this.housekeepingMs = options.housekeepingMs ?? HOUSEKEEPING_MS;
     this.installSourceCheckMs = options.installSourceCheckMs ?? INSTALL_SOURCE_CHECK_MS;
     this.selfUpdater = options.selfUpdater ?? defaultSelfUpdater;
+    this.now = options.now ?? Date.now;
     this.configStore = new ConfigStore(options.homeDir);
     this.configStore.ensureDirs();
     this.configSignature = options.config ? '' : this.configStore.signature();
@@ -524,10 +539,11 @@ export class AgenticDaemon {
     const target = this.installSource.update;
     if (!target || this.config.selfUpdate?.auto === false || this.selfUpdate.running || !this.started) return;
     const key = `${target.repo}@${target.head}`;
-    if (this.selfUpdate.tried === key) return;
+    const again = this.selfUpdate.tried === key;
+    if (again && (this.selfUpdate.retryAt === undefined || this.now() < this.selfUpdate.retryAt)) return;
     // Retried on the next housekeeping tick: an update never starts under a running request.
     if (this.shuttingDown || this.owedReplies() > 0 || this.pool.hasInFlight() || this.jobs.hasRunning()) return;
-    this.selfUpdate = { running: true, tried: key };
+    this.selfUpdate = { running: true, tried: key, failures: again ? this.selfUpdate.failures : 0 };
     this.auditLogger.log({
       event: 'update',
       status: 'pending',
@@ -545,13 +561,19 @@ export class AgenticDaemon {
   private async runSelfUpdate(target: { repo: string; branch: string; head: string }): Promise<void> {
     const homeDir = this.configStore.homeDir;
     const started = Date.now();
-    const outcome = await this.selfUpdater.update({ homeDir, from: target.repo, branch: target.branch });
+    const outcome = await this.selfUpdater
+      .update({ homeDir, from: target.repo, branch: target.branch })
+      .catch((err: unknown): UpdateOutcome => ({ ok: false, step: 'self-update', output: err instanceof Error ? err.message : String(err) }));
     if (!outcome.ok) {
+      const pause = SELF_UPDATE_RETRY_MS[this.selfUpdate.failures];
+      this.selfUpdate.failures += 1;
+      this.selfUpdate.retryAt = pause === undefined ? undefined : this.now() + pause;
+      const next = pause === undefined ? 'This commit is not tried again.' : `Next try in ${Math.round(pause / 60_000)} min.`;
       this.auditLogger.log({
         event: 'update',
         status: 'error',
         durationMs: Date.now() - started,
-        message: `Self-update stopped at step "${outcome.step}"; the installed hub was not changed: ${outcome.output.split('\n').slice(-3).join(' | ').slice(0, 300)}`,
+        message: `Self-update stopped at step "${outcome.step}"; the installed hub was not changed: ${failureSummary(outcome.output)}. ${next}`,
       });
       return;
     }
@@ -567,7 +589,7 @@ export class AgenticDaemon {
         durationMs: Date.now() - started,
         message: back.ok
           ? `Self-update to ${outcome.source.commit.slice(0, 7)} did not pass its health check (${health.error ?? 'unknown'}); reinstalled the previous build`
-          : `Self-update to ${outcome.source.commit.slice(0, 7)} did not pass its health check (${health.error ?? 'unknown'}) and the rollback failed at "${back.step}": ${back.output.slice(0, 200)}. Run: meta-agentic-mcp self-update --rollback`,
+          : `Self-update to ${outcome.source.commit.slice(0, 7)} did not pass its health check (${health.error ?? 'unknown'}) and the rollback failed at "${back.step}": ${failureSummary(back.output)}. Run: meta-agentic-mcp self-update --rollback`,
       });
       return;
     }
@@ -1141,7 +1163,7 @@ export class AgenticDaemon {
           const params = (req.params ?? {}) as {
             name?: string;
             arguments?: Record<string, unknown>;
-            _meta?: { progressToken?: string | number };
+            _meta?: { progressToken?: string | number; client?: string };
           };
           const toolName = params.name ?? '';
           const args = params.arguments ?? {};
@@ -1153,6 +1175,7 @@ export class AgenticDaemon {
             session,
             signal,
             progressToken,
+            params._meta?.client === 'cli',
           );
           return { jsonrpc: '2.0', id, result };
         }
@@ -1280,6 +1303,7 @@ export class AgenticDaemon {
     session?: ClientSession,
     signal?: AbortSignal,
     progressToken?: string | number,
+    cli = false,
   ): Promise<McpToolCallResult> {
     const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
     const reverseHandler = this.buildReverseHandler(sessionId, session, cwd, signal);
@@ -1329,14 +1353,16 @@ export class AgenticDaemon {
             return errorResult(err instanceof Error ? err.message : String(err));
           }
         }
+        if (macro && args.until !== undefined) return errorResult('`until` works with one tool call; put it into the step of the macro that has to wait.');
         const background = args.background === true;
-        const callOne = (
-          step: Partial<Record<'mcp' | 'tool' | 'memory' | 'resource' | 'prompt' | 'arguments' | 'saveFile', unknown>>,
+        const notes: string[] = [];
+        const callOne = async (
+          step: Partial<Record<'mcp' | 'tool' | 'memory' | 'resource' | 'prompt' | 'arguments' | 'saveFile' | 'until', unknown>>,
           onToolProgress?: (update: ProgressUpdate) => void,
           stepSignal?: AbortSignal,
         ) => {
           const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
-          return this.router.callDirect({
+          const reply = await this.router.callDirect({
             mcpName: str(step.mcp),
             toolName: str(step.tool),
             memoryName: str(step.memory),
@@ -1353,7 +1379,12 @@ export class AgenticDaemon {
             background: background && batch.calls === undefined,
             noPromote: batch.calls !== undefined,
             saveFile: step.saveFile,
+            until: step.until,
+            cli,
           });
+          const note = this.sharedFolderNote(step, reply, owner);
+          if (note) notes.push(note);
+          return reply;
         };
         /** The user chose to see everything from this MCP, unless the call itself asks for less. */
         const isRaw = (step: { mcp?: unknown; memory?: unknown }): boolean => {
@@ -1368,14 +1399,16 @@ export class AgenticDaemon {
         };
 
         if (batch.calls === undefined) {
-          let full = await callOne(args, report && ((update) => report(update, false)));
+          const startedAt = this.now();
+          const full = await callOne(args, report && ((update) => report(update, false)));
           if (macro) this.memoryStore.recordFastPathHit('shortcut', memoryName!);
-          const learned = !macro && !background ? this.learnMacro(sessionId, args, full) : undefined;
-          if (learned) full = { ...full, content: [...full.content, { type: 'text', text: learned.note }], _meta: { ...(full._meta ?? {}), autoMacro: learned.name } };
+          const learned = !macro && !background ? this.learnMacro({ sessionId, cwd, cli, startedAt }, args, full) : undefined;
+          if (learned) notes.push(learned.note);
           const save = () => this.results.save(full, owner);
           const paths = parseSelect(args.select);
           const selected = paths ? selectReply(full, paths, save) : full;
-          return withRedactionNotice(isRaw(args) ? selected : fitReply(selected, limit, save), full);
+          const reply = withHubNotes(isRaw(args) ? selected : fitReply(selected, limit, save), notes);
+          return withRedactionNotice(learned ? { ...reply, _meta: { ...(reply._meta ?? {}), autoMacro: learned.name } } : reply, full);
         }
         if (!Array.isArray(batch.calls)) {
           return errorResult(`\`calls\` must be an array of up to ${MAX_BATCH_STEPS} steps.`);
@@ -1397,6 +1430,7 @@ export class AgenticDaemon {
             // Keeps the client's timeout from firing during a long batch.
             onStep: report && ((progress, total, message) => report({ progress, total, message }, Number.isInteger(progress))),
             budget: { maxChars: limit, isRaw, save: (full) => this.results.save(full, owner) },
+            ...(cli ? {} : { notes }),
           });
         if (background) {
           const launched = this.jobs.launch(
@@ -1422,7 +1456,7 @@ export class AgenticDaemon {
         // Very many steps, or long errors: cut the list itself.
         const wantsAll = (step: BatchStep) => step.maxChars === 0 || isRaw(step);
         return withRedactionNotice(
-          plan.steps.some(wantsAll) ? result : fitReply(result, limit, () => this.results.save(result, owner)),
+          withHubNotes(plan.steps.some(wantsAll) ? result : fitReply(result, limit, () => this.results.save(result, owner)), cli ? notes : []),
           result,
         );
       }
@@ -1470,6 +1504,31 @@ export class AgenticDaemon {
     };
   }
 
+  /**
+   * One line when a call passed a relative path to a shared sub-MCP that runs in another folder than
+   * the caller's. Once per session and sub-MCP.
+   */
+  private sharedFolderNote(
+    step: { mcp?: unknown; tool?: unknown; memory?: unknown; arguments?: unknown },
+    reply: McpToolCallResult,
+    owner: { sessionId: string; cwd?: string },
+  ): string | undefined {
+    const shortcut = typeof step.memory === 'string' && !step.mcp ? this.memoryStore.getShortcut(step.memory) : undefined;
+    const name = shortcut?.mcpName ?? step.mcp;
+    const toolName = reply._meta?.correctedTool ?? shortcut?.toolName ?? step.tool;
+    if (typeof name !== 'string' || typeof toolName !== 'string') return undefined;
+    const key = `${owner.sessionId}\n${name}`;
+    if (this.toldFolder.has(key)) return undefined;
+    const folder = this.pool.sharedFolder(name, owner.sessionId, owner.cwd);
+    if (!folder || (owner.cwd && sameFolder(folder, owner.cwd))) return undefined;
+    const mcp = this.pool.getEffectiveMcps(owner.cwd)[name];
+    const schema = this.pool.getCachedMetadata(mcp)?.tools.find((t) => t.name === toolName)?.inputSchema;
+    if (!hasRelativePath(schema, { ...shortcut?.arguments, ...parseArguments(step.arguments) })) return undefined;
+    this.toldFolder.add(key);
+    if (this.toldFolder.size > MAX_TOLD_FOLDERS) this.toldFolder.delete(this.toldFolder.values().next().value!);
+    return sharedCwdNote(displaySafe(name, 100), displaySafe(folder, 500), mcp.cwd !== undefined);
+  }
+
   /** One line about calls that keep repeating. Tool names only: arguments belong to other projects. */
   private suggestMacro(): string | undefined {
     if (!this.config.memory.enabled) return undefined;
@@ -1499,7 +1558,7 @@ export class AgenticDaemon {
    * so in its reply. The steps of a macro pass the same risk, approval and read-only gates.
    */
   private learnMacro(
-    sessionId: string,
+    caller: { sessionId: string; cwd?: string; cli: boolean; startedAt: number },
     args: Record<string, unknown>,
     result: McpToolCallResult,
   ): { name: string; note: string } | undefined {
@@ -1508,7 +1567,14 @@ export class AgenticDaemon {
     const mcp = typeof args.mcp === 'string' ? args.mcp : undefined;
     const tool = correctedTool ?? (typeof args.tool === 'string' ? args.tool : undefined);
     if (!mcp || !tool || args.resource !== undefined || args.prompt !== undefined) return undefined;
-    this.recentCalls.push({ sessionId, mcp, tool, arguments: parseArguments(args.arguments) });
+    this.recentCalls.push({
+      sessionId: this.learningGroup({ ...caller, endedAt: this.now() }),
+      mcp,
+      tool,
+      arguments: parseArguments(args.arguments),
+      ...(args.until === undefined ? {} : { until: args.until }),
+      values: stepValues(result),
+    });
     try {
       const shortcuts = this.memoryStore.listShortcuts();
       const found = completedSequence(this.recentCalls.list(), shortcuts, `${mcp}.${tool}`);
@@ -1540,7 +1606,10 @@ export class AgenticDaemon {
         name,
         note:
           `This sequence ran ${found.times}× (${found.tools.length} tools). It is saved as macro "${name}"; next time one call does it: ` +
-          `agentic_call(${JSON.stringify({ memory: name, arguments: example })}). Parameters: ${describeParameters(built.macro)}.`,
+          (caller.cli
+            ? `meta-agentic-mcp call --memory ${shellQuote(name)}${Object.keys(example).length > 0 ? ` --args-json ${shellQuote(JSON.stringify(example))}` : ''}`
+            : `agentic_call(${JSON.stringify({ memory: name, arguments: example })})`) +
+          `. Parameters: ${describeParameters(built.macro)}.`,
       };
     } catch (err) {
       this.auditLogger.log({
@@ -2552,6 +2621,27 @@ function describeConfigProblem(store: ConfigStore, running = false): string | un
     (problem.brokenCopy ? ` The unreadable file is kept as ${problem.brokenCopy}.` : '') +
     ' Fix config.json, or go back to the last good copy with: meta-agentic-mcp config restore'
   );
+}
+
+/** Lines of the hub about a call, after the tool's own content. The terminal prints them to stderr. */
+function withHubNotes(reply: McpToolCallResult, notes: string[]): McpToolCallResult {
+  if (notes.length === 0) return reply;
+  return {
+    ...reply,
+    content: [...reply.content, ...notes.map((text) => ({ type: 'text' as const, text }))],
+    _meta: { ...(reply._meta ?? {}), hubNotes: notes },
+  };
+}
+
+function sameFolder(a: string, b: string): boolean {
+  const real = (dir: string) => {
+    try {
+      return fs.realpathSync(dir);
+    } catch {
+      return path.resolve(dir);
+    }
+  };
+  return real(a) === real(b);
 }
 
 function errorResult(text: string): McpToolCallResult {

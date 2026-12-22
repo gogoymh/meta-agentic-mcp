@@ -41,7 +41,11 @@ export function createFixtureMcp(spec: FixtureSpec, extra: Partial<SubMcpConfig>
   const dir = createTempDir('mam-fixture-');
   const specPath = path.join(dir, 'spec.json');
   const logFile = path.join(dir, 'calls.log');
-  const set = (s: FixtureSpec) => fs.writeFileSync(specPath, JSON.stringify({ logFile, ...s }));
+  // Renamed into place: the sub-MCP reads the file on every request, also while it is replaced.
+  const set = (s: FixtureSpec) => {
+    fs.writeFileSync(`${specPath}.new`, JSON.stringify({ logFile, ...s }));
+    fs.renameSync(`${specPath}.new`, specPath);
+  };
   set(spec);
   return {
     config: {

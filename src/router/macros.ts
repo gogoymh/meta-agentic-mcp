@@ -57,6 +57,8 @@ function parameterize(calls: unknown, replace: Record<string, unknown>): unknown
   // The longest value first, so that "take-12" is not cut up by a parameter for "take".
   const entries = Object.entries(replace).sort(([, a], [, b]) => String(b).length - String(a).length);
   const result = rewrite(calls, (v) => {
+    // Already a parameter: its name is not a value to look for.
+    if (isObject(v) && (only(v, '$param') !== undefined || only(v, '$template') !== undefined)) return { value: v };
     const same = entries.find(([, value]) => isDeepStrictEqual(value, v));
     if (same) {
       found.add(same[0]);
@@ -205,13 +207,33 @@ export function expandMacro(name: string, macro: MacroDefinition, values: Record
 }
 
 const MIN_REPEATS = 3;
-const MIN_CALLS = 3;
 const MAX_PATTERN = 20;
 const MAX_CALLS_READ = 2_000;
 
-type CallRecord = Pick<AuditLogEntry, 'event' | 'sessionId' | 'mcpName' | 'toolName' | 'details'> & {
+/** Terminal calls further apart than this belong to different pieces of work. */
+const CLI_GAP_MS = 10 * 60_000;
+
+type CallRecord = Pick<AuditLogEntry, 'event' | 'sessionId' | 'cwd' | 'mcpName' | 'toolName' | 'durationMs' | 'details'> & {
   status?: AuditLogEntry['status'];
+  timestamp?: string;
 };
+
+/**
+ * Which calls belong together when looking for sequences: those of a session or, for the terminal
+ * command, which opens a session per call, those made in one folder without a long pause. For
+ * learning only; results and approvals keep their session. Ask in the order the calls were made.
+ */
+export function createCallGrouping(): (call: { sessionId?: string; cli: boolean; cwd?: string; startedAt: number; endedAt: number }) => string {
+  const folders = new Map<string, { n: number; endedAt: number }>();
+  return ({ sessionId, cli, cwd, startedAt, endedAt }) => {
+    if (!cli) return sessionId ?? '';
+    const key = `cli:${cwd ?? ''}`;
+    const last = folders.get(key);
+    const n = last === undefined ? 0 : startedAt - last.endedAt > CLI_GAP_MS ? last.n + 1 : last.n;
+    folders.set(key, { n, endedAt: Math.max(endedAt, last?.endedAt ?? 0) });
+    return `${key}#${n}`;
+  };
+}
 
 /**
  * Finds the sequence of tools that was called one by one again and again. The same tool several
@@ -221,36 +243,35 @@ export function findRepeatedSequence(
   entries: CallRecord[],
   shortcuts: FeatureShortcutMemory[] = [],
 ): { tools: string[]; times: number } | undefined {
-  const perSession = new Map<string, Array<{ tool: string; calls: number }>>();
+  const perSession = new Map<string, string[]>();
+  const groupOf = createCallGrouping();
   for (const e of entries.filter((x) => x.event === 'tool_call' && (x.status ?? 'ok') === 'ok' && x.mcpName && x.toolName && !x.details?.macro).slice(-MAX_CALLS_READ)) {
-    const list = perSession.get(e.sessionId ?? '') ?? [];
-    perSession.set(e.sessionId ?? '', list);
+    const endedAt = Date.parse(e.timestamp ?? '') || 0;
+    const group = groupOf({ sessionId: e.sessionId, cli: e.details?.cli === true, cwd: e.cwd, startedAt: endedAt - (e.durationMs ?? 0), endedAt });
+    const list = perSession.get(group) ?? [];
+    perSession.set(group, list);
     const tool = `${e.mcpName}.${e.toolName}`;
-    const last = list.at(-1);
-    if (last?.tool === tool) last.calls += 1;
-    else list.push({ tool, calls: 1 });
+    if (list.at(-1) !== tool) list.push(tool);
   }
   // Twice in a row, so that a part that runs from the end of one round into the next is known too.
   const saved = shortcuts.flatMap((s) => (s.macro ? [`\n${signature(s.macro)}\n${signature(s.macro)}\n`] : []));
   let best: { tools: string[]; times: number; score: number } | undefined;
   for (let size = 2; size <= MAX_PATTERN; size++) {
-    const counts = new Map<string, { tools: string[]; times: number; calls: number }>();
+    const counts = new Map<string, { tools: string[]; times: number }>();
     for (const list of perSession.values()) {
       const nextFree = new Map<string, number>();
       for (let i = 0; i + size <= list.length; i++) {
-        const part = list.slice(i, i + size);
-        const tools = part.map((p) => p.tool);
+        const tools = list.slice(i, i + size);
         const key = tools.join('\n');
         if ((nextFree.get(key) ?? 0) > i) continue; // overlaps the previous hit
         nextFree.set(key, i + size);
-        const entry = counts.get(key) ?? { tools, times: 0, calls: 0 };
+        const entry = counts.get(key) ?? { tools, times: 0 };
         entry.times += 1;
-        entry.calls += part.reduce((n, p) => n + p.calls, 0);
         counts.set(key, entry);
       }
     }
-    for (const [key, { tools, times, calls }] of counts) {
-      if (times < MIN_REPEATS || calls / times < MIN_CALLS || saved.some((s) => s.includes(`\n${key}\n`))) continue;
+    for (const [key, { tools, times }] of counts) {
+      if (times < MIN_REPEATS || saved.some((s) => s.includes(`\n${key}\n`))) continue;
       const score = size * times;
       if (!best || score > best.score) best = { tools, times, score };
     }

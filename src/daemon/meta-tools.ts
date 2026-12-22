@@ -60,6 +60,11 @@ export const META_TOOLS: McpToolDefinition[] = [
           },
           required: ['from', 'path'],
         },
+        until: {
+          type: 'object',
+          description:
+            'Repeat a read tool until its result matches: {path, equals | notEquals | in | exists, intervalMs (default 2000), timeoutMs (default 120000, max 600000)}.',
+        },
         resource: { type: 'string', description: 'Resource URI to read from `mcp` instead of calling a tool.' },
         prompt: { type: 'string', description: 'Prompt name to get from `mcp` instead of calling a tool.' },
         calls: {
@@ -102,6 +107,7 @@ export const META_TOOLS: McpToolDefinition[] = [
               },
               select: { type: 'array', items: { type: 'string' } },
               maxChars: { type: 'number' },
+              until: { type: 'object', description: 'As `until` of a single call.' },
               saveFile: {
                 type: 'object',
                 description: 'As `saveFile` of a single call: download the file this step\'s result describes. Not with `forEach`.',

@@ -133,6 +133,8 @@ export function checkLaunch(
     }
     local.push(value);
   }
+  // `./server` is looked up in the folder the sub-MCP starts in, which only the caller decides.
+  if (!cwd && !isAbsolute(mcp.command, platform) && /[\\/]/.test(mcp.command)) return {};
   const program = resolveCommand(mcp.command, envPath, cwd, platform);
   if (!program) {
     return {

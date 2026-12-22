@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { McpToolCallResult } from '../config/types.js';
 import { isDaemonReachable, sendSingleDaemonRpc } from '../daemon/ipc-client.js';
-import { startDaemonOnce } from '../daemon/launcher.js';
+import { startDaemonOnce, startProblemSuffix } from '../daemon/launcher.js';
 
 const START_TIMEOUT_MS = 20_000;
 
@@ -10,13 +10,15 @@ export interface HubAddress {
   socketPath: string;
   lockPath: string;
   entryScript: string;
+  /** How long to wait for a daemon that is starting. */
+  startTimeoutMs?: number;
 }
 
 export async function ensureDaemon(hub: HubAddress): Promise<void> {
-  const deadline = Date.now() + START_TIMEOUT_MS;
+  const deadline = Date.now() + (hub.startTimeoutMs ?? START_TIMEOUT_MS);
   while (!(await isDaemonReachable(hub.socketPath))) {
     if (Date.now() >= deadline) {
-      throw new Error('The daemon does not start. Diagnose with: meta-agentic-mcp doctor');
+      throw new Error(`The daemon does not start.${startProblemSuffix(hub.homeDir)} Diagnose with: meta-agentic-mcp doctor`);
     }
     startDaemonOnce(hub.entryScript, hub.homeDir, hub.lockPath);
     await new Promise((r) => setTimeout(r, 100));
@@ -29,7 +31,7 @@ async function callMetaTool(
   name: string,
   args: Record<string, unknown>,
 ): Promise<McpToolCallResult> {
-  return (await sendSingleDaemonRpc(hub.socketPath, 'tools/call', { name, arguments: args }, 0)) as McpToolCallResult;
+  return (await sendSingleDaemonRpc(hub.socketPath, 'tools/call', { name, arguments: args, _meta: { client: 'cli' } }, 0)) as McpToolCallResult;
 }
 
 const textOf = (result: McpToolCallResult) =>
@@ -68,6 +70,12 @@ export interface CallCommand {
   /** `<from>=<file>`: the hub downloads the file at `from` in the result to `file`. */
   saveFile?: string;
   overwrite?: boolean;
+  /** Batch steps as a JSON array, or `-` for stdin. */
+  callsJson?: string;
+  mode?: string;
+  concurrency?: string;
+  /** The `until` object of a single call. */
+  untilJson?: string;
   json: boolean;
   cwd: string;
 }
@@ -77,17 +85,58 @@ export async function runCallCommand(
   cmd: CallCommand,
   readStdin: () => Promise<string>,
 ): Promise<number> {
-  if (cmd.memory ? cmd.mcp : !cmd.mcp || !cmd.tool) {
+  const batch = cmd.callsJson !== undefined;
+  if (batch ? cmd.memory || cmd.mcp : cmd.memory ? cmd.mcp : !cmd.mcp || !cmd.tool) {
     console.error(
       'Usage: meta-agentic-mcp call <mcp> <tool> [--args-json \'{"k":"v"}\' | --args-json -] [--json] [--select <path>] [--max-chars <n>]\n' +
-        '         [--save-file <from>=<file> [--overwrite]]\n' +
-        '       meta-agentic-mcp call --memory <name> [--args-json ...]',
+        '         [--save-file <from>=<file> [--overwrite]] [--until-json \'{"path":"status","equals":"done"}\']\n' +
+        '       meta-agentic-mcp call --memory <name> [--args-json ...]\n' +
+        '       meta-agentic-mcp call --calls-json \'[{"mcp":"m","tool":"t","arguments":{}}]\' | - [--mode parallel|sequential] [--concurrency <n>]',
     );
+    return 1;
+  }
+  const misplaced = batch
+    ? [
+        ['--args-json', cmd.argsJson !== undefined],
+        ['--select', cmd.select.length > 0],
+        ['--save-file', cmd.saveFile !== undefined],
+        ['--until-json', cmd.untilJson !== undefined],
+      ]
+    : [
+        ['--mode', cmd.mode !== undefined],
+        ['--concurrency', cmd.concurrency !== undefined],
+      ];
+  const wrong = misplaced.find(([, given]) => given)?.[0];
+  if (wrong) {
+    console.error(batch ? `${wrong} goes into a step of --calls-json.` : `${wrong} goes with --calls-json.`);
+    return 1;
+  }
+  const concurrency = cmd.concurrency === undefined ? undefined : Number(cmd.concurrency);
+  if (concurrency !== undefined && !(Number.isInteger(concurrency) && concurrency > 0)) {
+    console.error('--concurrency must be a whole number from 1 to 16.');
+    return 1;
+  }
+  let calls: unknown;
+  let until: unknown;
+  try {
+    if (batch) {
+      calls = JSON.parse(cmd.callsJson === '-' ? await readStdin() : cmd.callsJson!);
+      if (!Array.isArray(calls)) throw new Error('it must be an array of steps.');
+    }
+  } catch (err) {
+    console.error(`--calls-json is not usable: ${(err as Error).message}`);
+    return 1;
+  }
+  try {
+    if (cmd.untilJson !== undefined) until = JSON.parse(cmd.untilJson);
+  } catch (err) {
+    console.error(`--until-json is not valid JSON: ${(err as Error).message}`);
     return 1;
   }
   let saveFile: { from: string; path: string; overwrite: boolean } | undefined;
   if (cmd.saveFile !== undefined) {
-    const at = cmd.saveFile.indexOf('=');
+    // The first "=" outside of a quoted key: `["a=b"]=file` names the key "a=b".
+    const at = /^(?:\["(?:[^"\\]|\\.)*"\]|\['[^']*'\]|[^=])*?(?==)/.exec(cmd.saveFile)?.[0].length ?? -1;
     if (at <= 0 || at === cmd.saveFile.length - 1) {
       console.error('--save-file needs <from>=<file>, e.g. --save-file pdfDownload=./cv.pdf');
       return 1;
@@ -118,18 +167,29 @@ export async function runCallCommand(
   }
   await ensureDaemon(hub);
   let result: McpToolCallResult;
+  // Lines the hub added about the call, also those of a reply that only named a job.
+  const hubNotes = new Set<string>();
+  const collect = (reply: McpToolCallResult): McpToolCallResult => {
+    const added = reply._meta?.hubNotes;
+    if (!Array.isArray(added)) return reply;
+    for (const note of added) hubNotes.add(String(note));
+    const { hubNotes: _added, ...meta } = reply._meta!;
+    return { ...reply, content: reply.content.filter((b) => !(b.type === 'text' && added.includes(b.text))), _meta: meta };
+  };
   try {
-    result = await callMetaTool(hub, 'agentic_call', {
-      ...(cmd.memory ? { memory: cmd.memory } : { mcp: cmd.mcp, tool: cmd.tool }),
-      arguments: args,
+    const target = batch
+      ? { calls, ...(cmd.mode === undefined ? {} : { mode: cmd.mode }), ...(concurrency === undefined ? {} : { concurrency }) }
+      : { ...(cmd.memory ? { memory: cmd.memory } : { mcp: cmd.mcp, tool: cmd.tool }), arguments: args, ...(until === undefined ? {} : { until }) };
+    result = collect(await callMetaTool(hub, 'agentic_call', {
+      ...target,
       ...(cmd.select.length > 0 ? { select: cmd.select } : {}),
       ...(saveFile ? { saveFile } : {}),
       maxChars,
       cwd: cmd.cwd,
-    });
+    }));
     const started = Date.now();
     while (result._meta?.jobState === 'running' && typeof result._meta.jobId === 'string' && Date.now() - started < 35 * 60 * 1000) {
-      result = await callMetaTool(hub, 'agentic_call', { job: result._meta.jobId, waitMs: 10_000, cwd: cmd.cwd });
+      result = collect(await callMetaTool(hub, 'agentic_call', { job: result._meta.jobId, waitMs: 10_000, cwd: cmd.cwd }));
     }
   } catch (err) {
     const message = (err as Error).message;
@@ -140,8 +200,8 @@ export async function runCallCommand(
     );
     return 1;
   }
-  const batch = result._meta?.batch as { ok: number; failed: number; skipped: number } | undefined;
-  const incomplete = batch !== undefined && batch.failed + batch.skipped > 0;
+  const ran = result._meta?.batch as { ok: number; failed: number; skipped: number } | undefined;
+  const incomplete = ran !== undefined && ran.failed + ran.skipped > 0;
   // Notes about the reply go to stderr, so stdout stays the tool's data.
   const notes = new Set(
     [result._meta?.savedFile, result._meta?.redacted]
@@ -151,14 +211,15 @@ export async function runCallCommand(
   const data = cmd.json ? result : { ...result, content: result.content.filter((b) => !(b.type === 'text' && b.text && notes.has(b.text))) };
   const text = textOf(data);
   if (cmd.json) console.log(JSON.stringify(result));
-  else if (!result.isError || batch) {
+  else if (!result.isError || ran) {
     if (text) console.log(text);
     else if (result.structuredContent !== undefined) console.log(JSON.stringify(result.structuredContent));
     const other = result.content.filter((b) => b.type !== 'text').length;
     if (other > 0) console.error(`${other} block(s) that are not text were left out. Use --json to get them.`);
   }
-  if (result.isError && !batch) console.error(text || 'The call failed.');
+  if (result.isError && !ran) console.error(text || 'The call failed.');
   if (!cmd.json) for (const note of notes) console.error(note);
-  if (incomplete) console.error(`${batch.ok} step(s) succeeded, ${batch.failed} failed, ${batch.skipped} skipped.`);
+  for (const note of hubNotes) console.error(note);
+  if (incomplete) console.error(`${ran.ok} step(s) succeeded, ${ran.failed} failed, ${ran.skipped} skipped.`);
   return result.isError || incomplete ? 1 : 0;
 }

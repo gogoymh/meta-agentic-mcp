@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { PACKAGE_ROOT } from '../util/build-info.js';
+import { lastingFolder } from '../util/folders.js';
 import { InstalledSource, readInstalledSource, writeInstalledSource, installedSourcePath } from './install-source.js';
 
 export const PACKAGE_NAME = 'meta-agentic-mcp';
@@ -36,8 +37,8 @@ class StepFailed extends Error {
   }
 }
 
-/** Runs a program found on PATH; `npm` is `npm.cmd` on Windows and needs a shell there. */
-function run(step: string, command: string, args: string[], cwd?: string): Promise<string> {
+/** Runs a program found on PATH, in the user's home folder unless `cwd` names another one; `npm` is `npm.cmd` on Windows and needs a shell there. */
+function run(step: string, command: string, args: string[], cwd = lastingFolder()): Promise<string> {
   return new Promise((resolve, reject) => {
     let output = '';
     const keep = (chunk: string) => {
@@ -66,8 +67,23 @@ function run(step: string, command: string, args: string[], cwd?: string): Promi
   });
 }
 
+/** Lines that name the cause of a failure: `Error: ...`, `code: 'ENOENT'`, `npm error code E404`. */
+const CAUSE = /\b\w*Error:|\bcode:|^npm (?:error|ERR!) code\b/;
+const MAX_CAUSES = 3;
+
+/** The last lines, after those further up that name the cause. */
 export function lastLines(text: string, count = OUTPUT_TAIL_LINES): string {
-  return text.trim().split(/\r?\n/).slice(-count).join('\n');
+  const lines = text.trim().split(/\r?\n/);
+  const causes = lines.slice(0, -count).filter((l) => CAUSE.test(l)).slice(-MAX_CAUSES);
+  return [...causes, ...lines.slice(-count)].join('\n');
+}
+
+/** One line for the log: the lines that name the cause first, then the last three. */
+export function failureSummary(output: string, maxChars = 500): string {
+  const lines = output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const shown = new Set([...lines.filter((l) => CAUSE.test(l)).slice(0, MAX_CAUSES), ...lines.slice(-3)]);
+  const text = [...shown].join(' | ');
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
 }
 
 function backupsDir(homeDir: string): string {

@@ -99,6 +99,7 @@ Once connected, you manage and use your entire MCP ecosystem naturally — witho
 - **Batch Calls** — `agentic_call` takes up to 50 steps at once, in parallel or in order. Steps can reference earlier results with `$from` (including fallback `default`), branch conditionally with `when` (`exists`, `nonEmpty`, `equals`, `notEquals`), and fan out over arrays up to 20 items with `forEach` (`$item`, `$index`), while every call passes the same safety gates as a single call.
 - **Parallel Plans** — One planning step can name up to 8 independent calls. Reads run together. If any call is not a read, they run in order and stop at the first failure. Every call passes the same gates as a single call.
 - **Background Jobs** — `agentic_call` with `background: true` (one call, a batch, or a macro) returns a job id at once. A single call that reaches its normal timeout while the sub-MCP is still alive becomes a job too: the reply says `still running, do not repeat it` and gives the id. Poll with `agentic_call(job)`, or `cancel: true` to stop it. The same gates run before the job starts. After a restart, a job that was still running is `outcome unknown` and is not repeated. `agentic_status` lists running and recent jobs, one line each. The terminal `call` command waits for the result.
+- **Wait Until** — `until` repeats a read tool until its result matches, in one call instead of a polling loop. [How](#wait-until)
 - **Macros** — Save a batch with parameters and run all its steps with one call. [How](#macros)
 - **Result Budget** — A reply over the limit comes back as a useful beginning plus an id to read the rest by path, words or position. [How](#long-results)
 - **Small Context Footprint** — The default `agentic_status` reply stays under 10,000 characters however many tools are connected. The internal router describes only the best matching tools to its model and lists the rest by name. Word search works in Korean too; English words match best. A query with no good match lists tool names per MCP.
@@ -268,7 +269,9 @@ Running and installed build are compared in `status` and `doctor`. Turn the auto
 
 The source of the installed build is kept in `installed-source.json` (`commit`, `branch`, `repo`). The daemon compares it with the repository at start and every 10 minutes, off the call path. A missing folder or a hub that is behind shows as one `WARNING:` line in `status` and as yellow in `doctor`, with the `self-update --from` command to run.
 
-**Self-updating.** A hub that is behind its branch runs that same `self-update --from` pipeline by itself as soon as no request, job or sub-MCP call is running, checks that the installed build starts, and rolls back to the saved package when it does not. The handoff above then moves the daemon to the new build. One try per branch head; every step is in the audit log. Turn it off with `"selfUpdate": { "auto": false }`.
+**Self-updating.** A hub that is behind its branch runs that same `self-update --from` pipeline by itself as soon as no request, job or sub-MCP call is running, checks that the installed build starts, and rolls back to the saved package when it does not. The handoff above then moves the daemon to the new build. An update that fails is tried again after 10 minutes, 1 hour and 6 hours; a build that was rolled back is not tried again. Every step is in the audit log. Turn it off with `"selfUpdate": { "auto": false }`.
+
+**Folders and Node.js that go away.** The daemon runs in the hub home, so deleting the project it was started from breaks neither updates nor sub-MCPs. When the Node.js that ran the hub is gone (`brew upgrade node`), the next daemon starts with another Node.js 20+ from PATH; when there is none, the CLI and the client say so.
 
 **Sub-MCPs in a worktree.** A sub-MCP whose command or folder lies in a git worktree is pinned to the branch it first started on (`source-pins.json`). When that worktree is on another branch before a restart, the sub-MCP is `broken` with the path, both branches and the fix, and is not started. A new commit on the same branch is only logged. Set `"allowMovingSource": true` on the sub-MCP to follow the worktree.
 
@@ -306,6 +309,17 @@ No matter how many sub-MCPs you register (5 or 50), your external AI session onl
 
 Steps run in parallel (8 at a time, up to 16 with `concurrency`) unless they refer to each other. `"mode": "sequential"` keeps the order and stops at the first error (`"stopOnError": false` continues). `$from` accepts an optional `default` when a path resolves to `null` or `undefined` (without `path` it inserts the whole text). `when` skips a step with `status: "skipped"` (`reason: "Condition not met."`) without triggering `stopOnError`. `forEach` fans out up to 20 items within `concurrency`, substituting `{"$item": "sub.path"}` (`""` for the whole item) and `{"$index": true}` and aggregating results for later `$from` steps. Macros preserve and expand `when`, `forEach`, and `$from.default` as well. The reply lists status, duration and result per step.
 
+### Wait until
+
+`until` repeats a call to a `read` tool until its result matches, alone or as a batch step:
+
+```json
+{ "mcp": "ci", "tool": "get_build", "arguments": { "id": 7 },
+  "until": { "path": "status", "in": ["passed", "failed"], "intervalMs": 5000, "timeoutMs": 300000 } }
+```
+
+Conditions are `equals`, `notEquals`, `in` and `exists`. The interval is 2 seconds by default and 500 ms at least, the limit 2 minutes by default and 10 minutes at most. An error of the tool ends the wait at once. When time runs out, the reply is an error with the last result and the number of attempts. Add `background: true` to get a job id instead of waiting. Tools that change anything are refused.
+
 ### Macros
 
 Run the steps once as a batch, then save them. Values become parameters, and nothing is typed twice:
@@ -320,7 +334,7 @@ Run the steps once as a batch, then save them. Values become parameters, and not
 
 The first is `agentic_manage`, the second `agentic_call`. You can also pass `calls` yourself with `{"$param": "pr"}` for a value and `{"$template": "notes-{pr}.md"}` inside text, and set defaults in `parameters`. Wrong parameters stop the macro before its first step. Every step passes the same checks as a single call, including your approval for destructive ones. `agentic_status` points out sequences that keep coming back, by tool name only.
 
-**Auto macros.** When the same sequence of direct calls comes back a third time, the hub saves it as `auto:<mcp>-<last tool>` by itself. Arguments that changed between the runs become required parameters, and the reply to the call that completed the third run says how to run it in one call. Auto macros are listed in `agentic_status` and in the hub instructions; at most 20 are kept, the least recently used one goes first. Arguments stay in memory only.
+**Auto macros.** When the same sequence of direct calls comes back a third time, the hub saves it as `auto:<mcp>-<last tool>` by itself. An argument that came from the result of an earlier step in every run is taken from that step again (`$from`); every other argument that changed becomes a required parameter. The reply to the call that completed the third run says how to run it in one call. Calls from the terminal count per folder, as long as no more than 10 minutes pass between them. Auto macros are listed in `agentic_status` and in the hub instructions; at most 20 are kept, the least recently used one goes first. Arguments and results of past calls stay in memory only; a macro holds paths, not result values.
 
 **Typos in tool names.** A tool name the sub-MCP does not have gets the closest names back, with the arguments of the closest one. Only when one name is clearly meant and that tool only reads does the hub run it, and the reply says which tool ran. A tool that changes anything is never picked for you.
 
@@ -370,7 +384,7 @@ meta-agentic-mcp auth pets --key PETS_TOKEN        # store the token first, in t
 meta-agentic-mcp add pets --type openapi --spec ./openapi.json --base-url https://api.example.com/v1 --auth bearer --key PETS_TOKEN
 ```
 
-Each operation is a tool named by its `operationId` (or `method_path`), with arguments from its parameters and a `body` for the request body. GET and HEAD are `read`, POST, PUT and PATCH `write`, DELETE `destructive`; change that per method with `openapi.methodRisk` or per tool with a risk override. Calls go through the same pool as any sub-MCP: batches, macros, result limits, approvals, read-only mode, secret references (`bearer`, `header` or `query` auth) and the circuit breaker all apply. Specs above 2 MB are refused and only the first 200 operations are served.
+Each operation is a tool named by its `operationId` (or `method_path`), with arguments from its parameters and a `body` for the request body. GET and HEAD are `read`, POST, PUT and PATCH `write`, DELETE `destructive`; change that per method with `openapi.methodRisk` or per tool with a risk override. Calls go through the same pool as any sub-MCP: batches, macros, result limits, approvals, read-only mode, secret references (`bearer`, `header` or `query` auth) and the circuit breaker all apply. A string body is sent as a JSON string when the operation takes JSON, and as it is for other content types. Specs above 2 MB are refused and only the first 200 operations are served.
 
 ### Discover
 
@@ -452,6 +466,8 @@ A refused install names the exact command for each value (`meta-agentic-mcp auth
 | `meta-agentic-mcp tools [words]` | List or search every connected tool. `tools <mcp> <tool>` prints its schema. |
 | `meta-agentic-mcp call <mcp> <tool> [--args-json <json>\|-]` | Run a tool from a shell, see [Terminal Use](#terminal-use). |
 | `meta-agentic-mcp call <mcp> <tool> --save-file <from>=<file> [--overwrite]` | Let the hub download the file the result describes, see [Saving files](#saving-files-behind-redacted-credentials). |
+| `meta-agentic-mcp call <mcp> <tool> --until-json <json>` | Repeat a read tool until its result matches, see [Wait until](#wait-until). |
+| `meta-agentic-mcp call --calls-json <json>\|- [--mode parallel\|sequential] [--concurrency <n>]` | Send a whole [batch](#batch). |
 | `meta-agentic-mcp daemon <start\|stop\|status\|run\|check>` | Control or inspect the background shared daemon process. |
 | `meta-agentic-mcp status` | Show live daemon state, read-only mode, and sub-MCP summary (works offline too). |
 | `meta-agentic-mcp add <name> --command <cmd> [--args "a,b"]` | Register and hot-attach a local stdio sub-MCP (supports `--alias`, `--purpose`). |
@@ -483,6 +499,9 @@ meta-agentic-mcp tools "pull request"
 meta-agentic-mcp call github get_pull_request --args-json '{"number": 42}' --select title
 echo '{"pr": 43}' | meta-agentic-mcp call --memory release-note --args-json -
 meta-agentic-mcp call scholar-monster download_pdf --args-json '{"project_id":"…","job_id":"…"}' --save-file pdfDownload=./cv.pdf
+meta-agentic-mcp call ci get_build --args-json '{"id": 7}' --until-json '{"path":"status","equals":"passed"}'
+meta-agentic-mcp call --calls-json '[{"mcp":"fs","tool":"read_file","arguments":{"path":"/a"}},{"mcp":"fs","tool":"read_file","arguments":{"path":"/b"}}]'
+meta-agentic-mcp call --calls-json - --mode sequential < steps.json
 ```
 
 The result goes to stdout and messages to stderr. The exit status is 0 only when everything succeeded. These calls pass the same checks as calls from chat. Output is complete unless you give `--max-chars`; `--json` prints the raw result.
@@ -548,6 +567,8 @@ Global config lives at `~/.meta-agentic-mcp/config.json` (override via `--home` 
   }
 }
 ```
+
+A `shared` sub-MCP is one process for everybody and runs in the folder of whoever called it first. When a call from another folder passes a relative path, the reply names the folder it was resolved in. Use absolute paths, or `"sessionMode": "per-session"` for one process per session in the caller's own folder.
 
 The daemon picks up valid edits of this file within seconds. The CLI, chat and the updater change only their own entry, so your edits are kept.
 

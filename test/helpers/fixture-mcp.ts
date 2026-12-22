@@ -102,6 +102,8 @@ async function callTool(
       }
       return text('finished');
     }
+    case 'where':
+      return text(process.cwd());
     case 'malformed':
       return { content: [null, { type: 'text', text: 'good part' }, 7, { type: 'text' }] };
     case 'malformed_error':

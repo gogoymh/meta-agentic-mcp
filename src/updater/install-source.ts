@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { loadAdjusted } from '../util/load.js';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { lastingFolder } from '../util/folders.js';
 import { atomicWriteFile } from '../config/store.js';
 
 export const INSTALLED_SOURCE_FILE = 'installed-source.json';
@@ -58,7 +59,7 @@ function runGit(args: string[], timeoutMs: number, extraPath?: string): Promise<
   // A daemon started by a desktop app has a short PATH; the one captured at `init` finds git.
   const env = extraPath ? { ...process.env, PATH: [process.env.PATH, extraPath].filter(Boolean).join(path.delimiter) } : process.env;
   return new Promise((resolve, reject) => {
-    execFile('git', args, { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', env }, (err, stdout) => {
+    execFile('git', args, { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', env, cwd: lastingFolder() }, (err, stdout) => {
       if (err) reject(err);
       else resolve(stdout.trim());
     });
