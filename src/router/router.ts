@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   AgenticConfig,
   CachedToolMetadata,
@@ -13,7 +14,7 @@ import { isCredentialKey, SecretStore } from '../config/secrets.js';
 import { AuditLogger } from '../logging/audit.js';
 import { classifyFailure, failureMessage } from '../logging/failure.js';
 import { configuredModel } from '../config/store.js';
-import { CallGate, FeatureItem, featureItemKey, FeatureListing, SubMcpPool } from '../mcp/pool.js';
+import { CallGate, FeatureItem, featureItemKey, FeatureListing, SubMcpPool, ToolCallAudit } from '../mcp/pool.js';
 import type { ProgressUpdate } from '../mcp/client-interface.js';
 import { MemoryStore } from '../memory/memory-store.js';
 import { JobRegistry, runningJobReply } from '../daemon/jobs.js';
@@ -23,10 +24,12 @@ import { displaySafe } from '../util/display.js';
 import { argSignature, schemaMismatches } from '../util/schema.js';
 import { closestNames, nameSimilarity } from '../util/similar.js';
 import { checkArguments, isStepRef, redactedPaths, redactedRefusal } from './arg-check.js';
+import { evaluateBatchCondition, extractStepValue } from './batch.js';
 import { describeCallFailure } from './call-hints.js';
 import { joinText, jsonOf, tryParse } from './results.js';
 import { changedLeaves, downloadAround, Redaction } from './redaction.js';
 import { parseSaveFile, resolveTarget, saveDownload, SaveFileRequest, SavedFile } from './save-file.js';
+import { parseUntil, UntilSpec } from './until.js';
 import { buildShortlist, toolKey } from './shortlist.js';
 import {
   builtInModel,
@@ -84,6 +87,8 @@ interface GuardedCall {
     requestApproval?: RequestApproval;
     onToolProgress?: (update: ProgressUpdate) => void;
     viaMacro?: boolean;
+    cli?: boolean;
+    onAudit?: (entry: ToolCallAudit) => void;
     promoteOnShortTimeout?: boolean;
     onPromote?: () => AbortSignal | undefined;
     timeoutMs?: number;
@@ -92,6 +97,8 @@ interface GuardedCall {
   preapproved?: boolean;
   readOnlyReply: (risk: RiskLevel) => McpToolCallResult;
   logNote?: string;
+  /** Repeat the call until its result meets this. Read tools only. */
+  until?: UntilSpec;
 }
 
 export interface AskOptions {
@@ -125,6 +132,10 @@ export interface DirectCallOptions {
   onToolProgress?: (update: ProgressUpdate) => void;
   /** This call is a step of a saved macro. */
   viaMacro?: boolean;
+  /** The request came from the terminal command, which opens a session per call. */
+  cli?: boolean;
+  /** {path, equals | notEquals | in | exists, intervalMs, timeoutMs}: repeat a read tool until its result meets it. */
+  until?: unknown;
   /** Return a job id once the gates have passed, and keep the call running. */
   background?: boolean;
   /** A step inside a foreground batch. A short timeout stays an error. */
@@ -305,7 +316,7 @@ export class InternalRouter {
     let blocked = false;
     let approved = call.preapproved === true;
     const gate: CallGate = async (meta) => {
-      let reply = this.checkStatic(call, meta);
+      let reply = this.checkStatic(call, meta) ?? this.checkUntil(call, meta);
       if (!reply && !approved && this.riskOf(mcp, toolName, meta) === 'destructive') {
         reply = await this.checkDestructive(call);
         approved = reply === null;
@@ -319,13 +330,90 @@ export class InternalRouter {
       signal: opts.signal,
       reverseHandler: opts.reverseHandler,
       onProgress: opts.onToolProgress,
-      viaMacro: opts.viaMacro,
+      ...(opts.viaMacro || opts.cli
+        ? { details: { ...(opts.viaMacro ? { macro: true } : {}), ...(opts.cli ? { cli: true } : {}) } }
+        : {}),
+      onAudit: opts.onAudit,
       gate,
       promoteOnShortTimeout: opts.promoteOnShortTimeout,
       onPromote: opts.onPromote,
       timeoutMs: opts.timeoutMs,
     });
     return { result, blocked };
+  }
+
+  /** Repeating a call is only safe when it changes nothing. */
+  private checkUntil(call: GuardedCall, meta: CachedToolMetadata): McpToolCallResult | null {
+    if (!call.until) return null;
+    const risk = this.riskOf(call.mcp, call.toolName, meta);
+    return risk === 'read' ? null : untilRefusal(`${call.mcp.name}.${call.toolName}`, risk);
+  }
+
+  /** One call, or for `until` the same call again and again. Either way it is one line in the audit log. */
+  private runCall(call: GuardedCall): Promise<{ result: McpToolCallResult; blocked: boolean }> {
+    return call.until ? this.pollUntil(call, call.until) : this.executeGuarded(call);
+  }
+
+  private async pollUntil(call: GuardedCall, until: UntilSpec): Promise<{ result: McpToolCallResult; blocked: boolean }> {
+    const started = Date.now();
+    const cancelled = call.opts.signal;
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), until.timeoutMs);
+    const signal = cancelled ? AbortSignal.any([cancelled, deadline.signal]) : deadline.signal;
+    let attempts = 0;
+    let line: ToolCallAudit | undefined;
+    let last: McpToolCallResult | undefined;
+    const log = (change: Partial<ToolCallAudit> = {}) => {
+      if (!line) return;
+      this.auditLogger.log({ ...line, ...change, durationMs: Date.now() - started, details: { ...line.details, attempts } });
+    };
+    try {
+      for (;;) {
+        attempts += 1;
+        call.opts.onToolProgress?.({ progress: attempts, message: `until: attempt ${attempts}` });
+        const out = await this.executeGuarded({
+          ...call,
+          opts: { ...call.opts, signal, onToolProgress: undefined, promoteOnShortTimeout: false, onAudit: (entry) => (line = entry) },
+        });
+        if (out.blocked || out.result.isError) {
+          log();
+          return out;
+        }
+        last = out.result;
+        const value = extractStepValue(this.maskResult(last), until.path);
+        // A path that finds nothing is no answer yet: "not running" must not hold because of a typo.
+        const answered = value !== undefined || until.rules.exists === false;
+        if (answered && evaluateBatchCondition(until.rules, value)) {
+          log();
+          return { result: { ...last, _meta: { ...(last._meta ?? {}), until: { attempts } } }, blocked: false };
+        }
+        await sleep(until.intervalMs, undefined, { signal });
+      }
+    } catch (err) {
+      if (cancelled?.aborted) {
+        log({ status: 'cancelled', message: 'Cancelled while waiting for the condition', errorKind: undefined });
+        throw new Error('Request cancelled');
+      }
+      if (!deadline.signal.aborted) {
+        log();
+        throw err;
+      }
+      const text =
+        `The condition${until.path ? ` on "${displaySafe(until.path, 200)}"` : ''} was not met after ${attempts} attempt(s) in ` +
+        `${Math.round((Date.now() - started) / 100) / 10}s. ${last ? 'The last result follows.' : 'No attempt finished in time.'}`;
+      log({ status: 'error', message: text, errorKind: 'timeout' });
+      return {
+        result: {
+          ...(last ?? {}),
+          isError: true,
+          content: [{ type: 'text', text }, ...(last?.content ?? [])],
+          _meta: { ...(last?._meta ?? {}), until: { attempts, timedOut: true } },
+        },
+        blocked: false,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private riskOf(mcp: SubMcpConfig, toolName: string, meta: CachedToolMetadata): RiskLevel {
@@ -453,10 +541,11 @@ export class InternalRouter {
       resource?: string;
       prompt?: string;
       arguments: Record<string, unknown>;
+      until?: unknown;
     },
     opts: { cwd?: string; sessionId?: string; signal?: AbortSignal },
   ): Promise<McpToolCallResult | null> {
-    if (step.resource !== undefined || step.prompt !== undefined) return null;
+    if (step.resource !== undefined || step.prompt !== undefined) return step.until === undefined ? null : untilRefusal('A resource or prompt');
     let mcpName = step.mcp;
     let toolName = step.tool;
     let args = { ...step.arguments };
@@ -484,6 +573,8 @@ export class InternalRouter {
     }
     const tool = meta.tools.find((item) => item.name === toolName);
     if (!tool) return null;
+    const risk = this.riskOf(mcp, toolName, meta);
+    if (step.until !== undefined && risk !== 'read') return untilRefusal(`${mcpName}.${toolName}`, risk);
     if (isStepRef(args)) return null;
     const checked = checkArguments(tool.inputSchema, args);
     if (checked.refusal) return checked.refusal;
@@ -513,7 +604,7 @@ export class InternalRouter {
     const launched = this.jobs.launch(
       { mcpName: call.mcp.name, toolName: call.toolName, sessionId: opts.sessionId, cwd: opts.cwd },
       async (signal, onProgress) => {
-        const { result } = await this.executeGuarded({
+        const { result } = await this.runCall({
           ...call,
           preapproved: true,
           opts: {
@@ -550,9 +641,10 @@ export class InternalRouter {
     noPromote: boolean,
   ): Promise<{ result: McpToolCallResult; blocked: boolean; promoted: boolean }> {
     const timeoutMs = this.callTimeout(call.mcp);
-    const canPromote = !noPromote && this.jobs !== undefined && this.maxDuration() > timeoutMs;
+    // `until` has a limit of its own, and one call is meant to wait for it.
+    const canPromote = !noPromote && !call.until && this.jobs !== undefined && this.maxDuration() > timeoutMs;
     if (!canPromote) {
-      const out = await this.executeGuarded(call);
+      const out = await this.runCall(call);
       return { ...out, promoted: false };
     }
     const abort = new AbortController();
@@ -1020,6 +1112,16 @@ export class InternalRouter {
       usedShortcut = sc.name;
     }
 
+    let until: UntilSpec | undefined;
+    if (opts.until !== undefined) {
+      if (opts.resourceUri !== undefined || opts.promptName !== undefined) return untilRefusal('A resource or prompt');
+      try {
+        until = parseUntil(opts.until);
+      } catch (err) {
+        return { isError: true, content: [{ type: 'text', text: `Not called: ${(err as Error).message}` }] };
+      }
+    }
+
     let save: SaveFileRequest | undefined;
     if (opts.saveFile !== undefined) {
       const refuse = (text: string): McpToolCallResult => ({
@@ -1099,7 +1201,7 @@ export class InternalRouter {
             errorKind: 'unknown-tool',
             durationMs: Date.now() - start,
             message: failureMessage(joinText(fix.reply), 'Unknown tool'),
-            ...(opts.viaMacro ? { details: { macro: true } } : {}),
+            ...(opts.viaMacro ? { details: { macro: true } } : opts.cli ? { details: { cli: true } } : {}),
           });
           return fix.reply;
         }
@@ -1122,6 +1224,7 @@ export class InternalRouter {
       toolName,
       arguments: effectiveArgs,
       opts,
+      until,
       readOnlyReply: (risk) => ({
         isError: true,
         content: [
@@ -1132,7 +1235,7 @@ export class InternalRouter {
         ],
       }),
     };
-    const early = this.checkStatic(call, meta);
+    const early = this.checkStatic(call, meta) ?? this.checkUntil(call, meta);
     if (early) return early;
     const toolDef = meta.tools.find((item) => item.name === toolName);
     const checked = checkArguments(toolDef?.inputSchema, effectiveArgs);
@@ -1174,7 +1277,7 @@ export class InternalRouter {
         ],
       });
     }
-    if (rawResult.isError) {
+    if (rawResult.isError && !(rawResult._meta?.until as { timedOut?: boolean } | undefined)?.timedOut) {
       const hint = explain(rawResult.content.map((b) => b.text ?? '').join('\n'));
       if (hint) rawResult = { ...rawResult, content: [...rawResult.content, { type: 'text', text: hint }] };
     }
@@ -2174,6 +2277,16 @@ export class InternalRouter {
     };
   }
 }
+
+const untilRefusal = (target: string, risk?: RiskLevel): McpToolCallResult => ({
+  isError: true,
+  content: [
+    {
+      type: 'text',
+      text: `Not called: \`until\` repeats a call, so it works with read tools only. ${displaySafe(target, 200)} is ${risk ? `a ${risk} tool` : 'not a tool'}.`,
+    },
+  ],
+});
 
 /** True when the listed resource, or a URI template, describes this URI. */
 function coversUri(item: FeatureItem, uri: string): boolean {

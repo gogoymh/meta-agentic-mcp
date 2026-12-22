@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { McpContentBlock, McpToolCallResult } from '../config/types.js';
 import type { ProgressUpdate } from '../mcp/client-interface.js';
 import { getPath } from '../util/json-path.js';
+import { parseUntil } from './until.js';
 import { beginning, joinText, parseMaxChars, parseSelect, readHint, selectReply, tryParse } from './results.js';
 
 export const MAX_BATCH_STEPS = 50;
@@ -13,13 +14,19 @@ const REF_KEY = '$from';
 const ITEM_KEY = '$item';
 const INDEX_KEY = '$index';
 
-export interface BatchCondition {
-  $from: string;
-  path?: string;
+/** What a value of a result is compared with, in `when` and `until`. All given rules must hold. */
+export interface StepRules {
   exists?: boolean;
   nonEmpty?: boolean;
   equals?: unknown;
   notEquals?: unknown;
+  /** Only `until` takes it. */
+  in?: unknown[];
+}
+
+export interface BatchCondition extends StepRules {
+  $from: string;
+  path?: string;
 }
 
 export interface BatchForEach {
@@ -43,6 +50,8 @@ export interface BatchStep {
   maxChars?: number;
   /** Passed to the call: download the file its result describes. */
   saveFile?: unknown;
+  /** Passed to the call: repeat it until its result meets this condition. */
+  until?: unknown;
 }
 
 export interface BatchPlan {
@@ -189,6 +198,7 @@ export function parseBatch(args: Record<string, unknown>): BatchPlan {
   if (args.mcp !== undefined || args.tool !== undefined || args.memory !== undefined) {
     throw new Error('Pass either `calls` or a single `mcp` + `tool`, not both.');
   }
+  if (args.until !== undefined) throw new Error('`until` belongs to a single step of `calls`.');
   if (calls.length === 0) throw new Error('`calls` is empty.');
   if (calls.length > MAX_BATCH_STEPS) {
     throw new Error(`\`calls\` has ${calls.length} steps; the limit is ${MAX_BATCH_STEPS}.`);
@@ -206,6 +216,13 @@ export function parseBatch(args: Record<string, unknown>): BatchPlan {
     const when = c.when !== undefined ? parseCondition(c.when, id, seen) : undefined;
     const forEach = c.forEach !== undefined ? parseForEach(c.forEach, id, seen) : undefined;
     if (c.saveFile !== undefined && forEach) throw new Error(`Step "${id}" has both \`forEach\` and \`saveFile\`; save one file per step.`);
+    if (c.until !== undefined) {
+      try {
+        parseUntil(c.until);
+      } catch (err) {
+        throw new Error(`Step "${id}": ${(err as Error).message}`);
+      }
+    }
     const parsedArgs = parseArguments(c.arguments);
     validateValuePlaceholders(parsedArgs, id, forEach !== undefined);
     const step: BatchStep = {
@@ -221,6 +238,7 @@ export function parseBatch(args: Record<string, unknown>): BatchPlan {
       ...(c.select === undefined ? {} : { select: parseSelect(c.select) }),
       ...(c.maxChars === undefined ? {} : { maxChars: parseMaxChars(c.maxChars) }),
       ...(c.saveFile === undefined ? {} : { saveFile: c.saveFile }),
+      ...(c.until === undefined ? {} : { until: c.until }),
     };
     for (const ref of collectRefs(step.arguments)) {
       if (!seen.has(ref)) {
@@ -259,7 +277,8 @@ function stepDependencies(step: BatchStep): string[] {
   return [...deps];
 }
 
-function extractStepValue(result: McpToolCallResult, path?: string): unknown {
+/** What `when`, `until` and `forEach` look at: the value at `path`, or the whole result. */
+export function extractStepValue(result: McpToolCallResult, path?: string): unknown {
   const text = joinText(result);
   if (!path) {
     if (result.structuredContent !== undefined) return result.structuredContent;
@@ -283,7 +302,7 @@ function isNonEmptyValue(val: unknown): boolean {
   return Boolean(val);
 }
 
-export function evaluateBatchCondition(cond: BatchCondition, val: unknown): boolean {
+export function evaluateBatchCondition(cond: StepRules, val: unknown): boolean {
   let hasRule = false;
   if (cond.exists !== undefined) {
     hasRule = true;
@@ -302,6 +321,10 @@ export function evaluateBatchCondition(cond: BatchCondition, val: unknown): bool
     hasRule = true;
     if (isDeepStrictEqual(val, cond.notEquals)) return false;
   }
+  if (cond.in !== undefined) {
+    hasRule = true;
+    if (!cond.in.some((item) => isDeepStrictEqual(val, item))) return false;
+  }
   return hasRule ? true : Boolean(val);
 }
 
@@ -317,6 +340,8 @@ export async function runBatch(
     /** `done` counts finished steps and fractions of running ones, and never goes back. */
     onStep?: (done: number, total: number, label: string) => void;
     budget?: BatchBudget;
+    /** Lines about the calls, read once they are done. They go into the JSON, which has to stay readable as such. */
+    notes?: string[];
   } = {},
 ): Promise<McpToolCallResult> {
   const started = Date.now();
@@ -659,7 +684,7 @@ export async function runBatch(
   return {
     // Partial success is not an error: repeating the whole batch would repeat its side effects.
     ...(summary.ok === 0 ? { isError: true } : {}),
-    content: [{ type: 'text', text: JSON.stringify({ ...summary, ...note, steps: shown }) }, ...media],
+    content: [{ type: 'text', text: JSON.stringify({ ...summary, ...note, ...(options.notes?.length ? { notes: options.notes } : {}), steps: shown }) }, ...media],
     _meta: { batch: summary, ...(hidden.length > 0 ? { redacted: { paths: [], steps: hidden } satisfies Redaction } : {}) },
   };
 }

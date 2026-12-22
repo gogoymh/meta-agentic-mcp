@@ -55,6 +55,13 @@ Use
   call <mcp> <tool> [--args-json '{...}'] [--select <path>]
        [--save-file <from>=<file> [--overwrite]]
                                    Hub downloads the file the result describes
+  call <mcp> <tool> --until-json '{"path":"status","equals":"done"}'
+                                   Repeat a read tool until its result matches
+  call --calls-json '[{"mcp":"m","tool":"t","arguments":{}}]' | -
+       [--mode parallel|sequential] [--concurrency <n>]
+                                   Many calls in one batch, - reads them from stdin
+  call --memory <name> [--args-json '{...}']
+                                   Run a saved macro or shortcut
   approvals | approve <id> | reject <id>
   memory list|save|forget|pin|unpin|clear
   logs [--mcp <name>] [--limit <n>]
@@ -558,6 +565,10 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
           maxChars: flags.maxChars,
           saveFile: flags.saveFile,
           overwrite: flags.overwrite,
+          callsJson: flags.callsJson,
+          mode: flags.mode,
+          concurrency: flags.concurrency,
+          untilJson: flags.untilJson,
           json: flags.json,
           cwd: path.resolve(flags.cwd ?? process.cwd()),
         },
@@ -912,6 +923,10 @@ interface ParsedFlags {
   select: string[];
   maxChars?: string;
   saveFile?: string;
+  callsJson?: string;
+  untilJson?: string;
+  mode?: string;
+  concurrency?: string;
   overwrite: boolean;
   from?: string;
   branch?: string;
@@ -981,6 +996,10 @@ function parseFlags(argv: string[]): ParsedFlags {
     else if (a === '--select') out.select.push(argv[++i]);
     else if (a === '--max-chars') out.maxChars = argv[++i];
     else if (a === '--save-file') out.saveFile = argv[++i];
+    else if (a === '--calls-json') out.callsJson = argv[++i];
+    else if (a === '--until-json') out.untilJson = argv[++i];
+    else if (a === '--mode') out.mode = argv[++i];
+    else if (a === '--concurrency') out.concurrency = argv[++i];
     else if (a === '--overwrite') out.overwrite = true;
     else if (a === '--timeout') out.timeout = argv[++i];
     else if (a === '--from') out.from = argv[++i];

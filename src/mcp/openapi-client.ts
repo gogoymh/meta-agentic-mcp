@@ -39,6 +39,9 @@ interface Operation {
   path: string;
   params: Array<{ name: string; in: 'path' | 'query' | 'header'; key: string }>;
   bodyKey?: string;
+  /** The media type the body is sent as, and the schema type of its JSON. */
+  bodyType?: string;
+  bodySchemaType?: unknown;
   tool: McpToolDefinition;
 }
 
@@ -117,6 +120,8 @@ export function operationsFromSpec(spec: unknown): { operations: Operation[]; sk
         params.push({ name: p.name, in: where, key });
       }
       let bodyKey: string | undefined;
+      let bodyType: string | undefined;
+      let bodySchemaType: unknown;
       if (isObject(op.requestBody)) {
         const content = isObject(op.requestBody.content) ? op.requestBody.content : {};
         const json = Object.entries(content).find(([type]) => /json/i.test(type)) ?? Object.entries(content)[0];
@@ -125,6 +130,8 @@ export function operationsFromSpec(spec: unknown): { operations: Operation[]; sk
           ...(json && isObject(json[1]) && isObject(json[1].schema) ? json[1].schema : {}),
           description: `Request body${json ? ` (${json[0]})` : ''}`,
         };
+        bodyType = json?.[0];
+        bodySchemaType = json && isObject(json[1]) && isObject(json[1].schema) ? json[1].schema.type : undefined;
         if (op.requestBody.required === true) required.push(bodyKey);
       }
       const summary = [op.summary, op.description].filter((t): t is string => typeof t === 'string' && Boolean(t.trim()));
@@ -135,6 +142,8 @@ export function operationsFromSpec(spec: unknown): { operations: Operation[]; sk
         path,
         params,
         bodyKey,
+        bodyType,
+        bodySchemaType,
         tool: {
           name,
           description: `${method.toUpperCase()} ${path}${summary.length > 0 ? `: ${summary.join(' — ')}` : ''}`.slice(0, 1_000),
@@ -155,6 +164,17 @@ export function operationsFromSpec(spec: unknown): { operations: Operation[]; sk
     title: typeof info.title === 'string' ? info.title : undefined,
     description: typeof info.description === 'string' ? info.description : undefined,
   };
+}
+
+/** Some models send an object body as its JSON text; where the spec wants no string, that text is the body. */
+function isJsonTextOf(schemaType: unknown, text: string): boolean {
+  if (schemaType !== 'object' && schemaType !== 'array') return false;
+  try {
+    const value: unknown = JSON.parse(text);
+    return schemaType === 'array' ? Array.isArray(value) : isObject(value);
+  } catch {
+    return false;
+  }
 }
 
 async function readLimited(res: Response, limit: number): Promise<{ text: string; cut: boolean }> {
@@ -296,8 +316,12 @@ export class OpenApiClient implements SubMcpClient {
     let body: string | undefined;
     if (op.bodyKey && args[op.bodyKey] !== undefined) {
       const value = args[op.bodyKey];
-      body = typeof value === 'string' ? value : JSON.stringify(value);
-      headers['content-type'] ??= 'application/json';
+      const given = Object.keys(headers).find((name) => name.toLowerCase() === 'content-type');
+      const declared = op.bodyType && !op.bodyType.includes('*') ? op.bodyType : 'application/json';
+      const type = given ? headers[given] : typeof value === 'string' ? declared : 'application/json';
+      const plain = typeof value === 'string' && (!/[/+]json\b/i.test(type) || isJsonTextOf(op.bodySchemaType, value));
+      body = plain ? (value as string) : JSON.stringify(value);
+      if (!given) headers['content-type'] = type;
     }
     const signals = [AbortSignal.timeout(options.timeoutMs ?? this.config.callTimeoutMs ?? 60_000)];
     if (options.signal) signals.push(options.signal);
