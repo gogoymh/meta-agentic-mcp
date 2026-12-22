@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { McpToolCallResult } from '../config/types.js';
 import { isDaemonReachable, sendSingleDaemonRpc } from '../daemon/ipc-client.js';
-import { startDaemonOnce } from '../daemon/launcher.js';
+import { startDaemonOnce, startProblemSuffix } from '../daemon/launcher.js';
 
 const START_TIMEOUT_MS = 20_000;
 
@@ -10,13 +10,15 @@ export interface HubAddress {
   socketPath: string;
   lockPath: string;
   entryScript: string;
+  /** How long to wait for a daemon that is starting. */
+  startTimeoutMs?: number;
 }
 
 export async function ensureDaemon(hub: HubAddress): Promise<void> {
-  const deadline = Date.now() + START_TIMEOUT_MS;
+  const deadline = Date.now() + (hub.startTimeoutMs ?? START_TIMEOUT_MS);
   while (!(await isDaemonReachable(hub.socketPath))) {
     if (Date.now() >= deadline) {
-      throw new Error('The daemon does not start. Diagnose with: meta-agentic-mcp doctor');
+      throw new Error(`The daemon does not start.${startProblemSuffix(hub.homeDir)} Diagnose with: meta-agentic-mcp doctor`);
     }
     startDaemonOnce(hub.entryScript, hub.homeDir, hub.lockPath);
     await new Promise((r) => setTimeout(r, 100));

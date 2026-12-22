@@ -34,6 +34,7 @@ import { HttpMcpClient } from './http-client.js';
 import { OpenApiClient } from './openapi-client.js';
 import { checkLaunch, describeLaunchProblem, LaunchCheck } from './launch-check.js';
 import { describeMovedSource, SourcePins } from './source-pin.js';
+import { isFolder } from '../util/folders.js';
 
 const FEATURE_LIST_TTL_MS = 60_000;
 const TOOLS_CHANGED_DEBOUNCE_MS = 1_000;
@@ -687,7 +688,29 @@ export class SubMcpPool {
       return new HttpMcpClient(mcp, headers, { secretStore: this.secretStore });
     }
     const env = this.secretStore.buildIsolatedEnv(mcp, this.config.daemon.capturedPath);
-    return new StdioMcpClient(mcp, env, effectiveCwd ?? mcp.projectRoot, this.config.daemon.cacheDir);
+    return new StdioMcpClient(mcp, env, this.startFolder(mcp, effectiveCwd), this.config.daemon.cacheDir);
+  }
+
+  /**
+   * Where a stdio sub-MCP starts: its configured folder and no other, else the first that exists of
+   * the caller's folder, the project root and the hub home.
+   */
+  private startFolder(mcp: SubMcpConfig, callerCwd: string | undefined): string | undefined {
+    if (mcp.cwd) {
+      if (!isFolder(mcp.cwd)) throw new Error(describeLaunchProblem(mcp, `folder ${mcp.cwd} is missing`));
+      return mcp.cwd;
+    }
+    const folder = [callerCwd, mcp.projectRoot, this.config.daemon.homeDir].find((dir) => dir && isFolder(dir));
+    if (callerCwd && folder !== callerCwd) {
+      this.auditLogger.log({
+        event: 'healthcheck',
+        mcpName: mcp.name,
+        cwd: callerCwd,
+        status: 'error',
+        message: `The caller's folder ${callerCwd} does not exist; started in ${folder ?? 'the folder of the hub'}`,
+      });
+    }
+    return folder;
   }
 
   /**

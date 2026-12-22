@@ -7,6 +7,7 @@ import {
   ReverseRequestHandler,
   SubMcpConfig,
 } from '../config/types.js';
+import { isFolder } from '../util/folders.js';
 import { packageVersion } from '../util/build-info.js';
 import { LineBuffer, LineTooLongError } from '../util/line-buffer.js';
 import { forgetGroup, rememberGroup, spawnInGroup, stopGroup } from './process-group.js';
@@ -74,6 +75,11 @@ export class StdioMcpClient implements SubMcpClient {
     this.groupCacheDir = groupCacheDir;
   }
 
+  /** The folder the sub-MCP runs in; undefined when it takes over the hub's own. */
+  public get startFolder(): string | undefined {
+    return this.effectiveCwd;
+  }
+
   public getInstructions(): string {
     return this.serverInstructions;
   }
@@ -112,6 +118,10 @@ export class StdioMcpClient implements SubMcpClient {
       throw new Error(`Sub-MCP "${this.mcpName}" has no command configured`);
     }
 
+    // spawn blames the program when it is the folder that is missing.
+    if (this.effectiveCwd !== undefined && !isFolder(this.effectiveCwd)) {
+      throw new Error(`Sub-MCP "${this.mcpName}" cannot start: folder ${this.effectiveCwd} is missing`);
+    }
     const argv = [this.config.command, ...(this.config.args ?? [])];
     this.child = spawnInGroup(this.config.command, this.config.args ?? [], {
       cwd: this.effectiveCwd,

@@ -57,7 +57,7 @@ import {
 } from './ipc.js';
 import { InstanceLock } from './instance-lock.js';
 import { checkInstalledSource, installedSourceSignature } from '../updater/install-source.js';
-import { rollbackInstall, UpdateOutcome, updateFromSource } from '../updater/self-update.js';
+import { failureSummary, rollbackInstall, UpdateOutcome, updateFromSource } from '../updater/self-update.js';
 import { clearStartClaim } from './launcher.js';
 
 /** Long enough for a person to notice, read and decide. */
@@ -76,6 +76,8 @@ const MAX_WAIT_FOR_QUIET_MS = 2_000;
 const FLUSH_TIMEOUT_MS = 2_000;
 const SUGGESTION_CACHE_MS = 60_000;
 const SUGGESTION_LOG_BYTES = 512 * 1024;
+/** A self-update that failed is tried again after these pauses, then not until the branch moves. */
+const SELF_UPDATE_RETRY_MS = [10 * 60_000, 60 * 60_000, 6 * 60 * 60_000];
 /** How often the update source of the installed build is compared with it. */
 const INSTALL_SOURCE_CHECK_MS = 10 * 60 * 1000;
 const OUTCOME_UNKNOWN =
@@ -135,6 +137,8 @@ export interface DaemonOptions {
   selfUpdater?: SelfUpdater;
   /** Certificates `saveFile` downloads also trust; tests pass the one of their https server. */
   downloadCa?: string | Buffer;
+  /** The clock of the self-update retries and of the learning windows; tests move it by hand. */
+  now?: () => number;
 }
 
 /** `self-update --from`, the check that the installed build starts, and `--rollback`. */
@@ -213,8 +217,12 @@ export class AgenticDaemon {
     checking: false,
   };
   private readonly selfUpdater: SelfUpdater;
-  /** The automatic self-update: one try per branch head, never two at once. */
-  private selfUpdate: { running: boolean; tried?: string; done?: Promise<void> } = { running: false };
+  /** The automatic self-update: never two at once. `retryAt` is when `tried` may run again, if ever. */
+  private selfUpdate: { running: boolean; tried?: string; failures: number; retryAt?: number; done?: Promise<void> } = {
+    running: false,
+    failures: 0,
+  };
+  private readonly now: () => number;
 
   constructor(options: DaemonOptions = {}) {
     this.platform = options.platform ?? process.platform;
@@ -224,6 +232,7 @@ export class AgenticDaemon {
     this.housekeepingMs = options.housekeepingMs ?? HOUSEKEEPING_MS;
     this.installSourceCheckMs = options.installSourceCheckMs ?? INSTALL_SOURCE_CHECK_MS;
     this.selfUpdater = options.selfUpdater ?? defaultSelfUpdater;
+    this.now = options.now ?? Date.now;
     this.configStore = new ConfigStore(options.homeDir);
     this.configStore.ensureDirs();
     this.configSignature = options.config ? '' : this.configStore.signature();
@@ -524,10 +533,11 @@ export class AgenticDaemon {
     const target = this.installSource.update;
     if (!target || this.config.selfUpdate?.auto === false || this.selfUpdate.running || !this.started) return;
     const key = `${target.repo}@${target.head}`;
-    if (this.selfUpdate.tried === key) return;
+    const again = this.selfUpdate.tried === key;
+    if (again && (this.selfUpdate.retryAt === undefined || this.now() < this.selfUpdate.retryAt)) return;
     // Retried on the next housekeeping tick: an update never starts under a running request.
     if (this.shuttingDown || this.owedReplies() > 0 || this.pool.hasInFlight() || this.jobs.hasRunning()) return;
-    this.selfUpdate = { running: true, tried: key };
+    this.selfUpdate = { running: true, tried: key, failures: again ? this.selfUpdate.failures : 0 };
     this.auditLogger.log({
       event: 'update',
       status: 'pending',
@@ -545,13 +555,19 @@ export class AgenticDaemon {
   private async runSelfUpdate(target: { repo: string; branch: string; head: string }): Promise<void> {
     const homeDir = this.configStore.homeDir;
     const started = Date.now();
-    const outcome = await this.selfUpdater.update({ homeDir, from: target.repo, branch: target.branch });
+    const outcome = await this.selfUpdater
+      .update({ homeDir, from: target.repo, branch: target.branch })
+      .catch((err: unknown): UpdateOutcome => ({ ok: false, step: 'self-update', output: err instanceof Error ? err.message : String(err) }));
     if (!outcome.ok) {
+      const pause = SELF_UPDATE_RETRY_MS[this.selfUpdate.failures];
+      this.selfUpdate.failures += 1;
+      this.selfUpdate.retryAt = pause === undefined ? undefined : this.now() + pause;
+      const next = pause === undefined ? 'This commit is not tried again.' : `Next try in ${Math.round(pause / 60_000)} min.`;
       this.auditLogger.log({
         event: 'update',
         status: 'error',
         durationMs: Date.now() - started,
-        message: `Self-update stopped at step "${outcome.step}"; the installed hub was not changed: ${outcome.output.split('\n').slice(-3).join(' | ').slice(0, 300)}`,
+        message: `Self-update stopped at step "${outcome.step}"; the installed hub was not changed: ${failureSummary(outcome.output)}. ${next}`,
       });
       return;
     }
@@ -567,7 +583,7 @@ export class AgenticDaemon {
         durationMs: Date.now() - started,
         message: back.ok
           ? `Self-update to ${outcome.source.commit.slice(0, 7)} did not pass its health check (${health.error ?? 'unknown'}); reinstalled the previous build`
-          : `Self-update to ${outcome.source.commit.slice(0, 7)} did not pass its health check (${health.error ?? 'unknown'}) and the rollback failed at "${back.step}": ${back.output.slice(0, 200)}. Run: meta-agentic-mcp self-update --rollback`,
+          : `Self-update to ${outcome.source.commit.slice(0, 7)} did not pass its health check (${health.error ?? 'unknown'}) and the rollback failed at "${back.step}": ${failureSummary(back.output)}. Run: meta-agentic-mcp self-update --rollback`,
       });
       return;
     }

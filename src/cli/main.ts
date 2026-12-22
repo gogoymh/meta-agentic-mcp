@@ -13,7 +13,7 @@ import { OAuthClient } from '../mcp/oauth.js';
 import { StdioBridge } from '../daemon/bridge.js';
 import { readLockRecord } from '../daemon/instance-lock.js';
 import { getDaemonHealth, sendSingleDaemonRpc } from '../daemon/ipc-client.js';
-import { spawnDaemon } from '../daemon/launcher.js';
+import { spawnDaemon, startProblemSuffix } from '../daemon/launcher.js';
 import { checkBuild, checkInstalledBuild, DaemonRunner, waitForDaemon } from '../daemon/runner.js';
 import { canProbeIpcPath } from '../daemon/ipc.js';
 import { ClientMigrator } from '../migration/migrator.js';
@@ -98,7 +98,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
   }
   const args = [...argv];
   const flags = parseFlags(args);
-  const homeDir = flags.home ?? getDefaultHomeDir();
+  const homeDir = path.resolve(flags.home ?? getDefaultHomeDir());
   const cmd = flags.positional[0] ?? 'serve';
 
   const configStore = new ConfigStore(homeDir);
@@ -171,6 +171,10 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
           return 0;
         }
         const child = spawnDaemon(CLI_ENTRY_PATH, homeDir);
+        if (child.pid === undefined) {
+          console.error(`The daemon does not start.${startProblemSuffix(homeDir)}`);
+          return 1;
+        }
         console.log(`Started meta-agentic-mcp daemon (pid=${child.pid})`);
         return 0;
       }
@@ -261,7 +265,8 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
         let source;
         try {
           source = openApiConfigFromInput({
-            spec: flags.spec,
+            // The daemon runs in the hub home, so a file is named by its full path.
+            spec: flags.spec && !/^https?:\/\/|^\s*\{/i.test(flags.spec) ? path.resolve(flags.spec) : flags.spec,
             baseUrl: flags.baseUrl,
             ...(flags.key ? { auth: { type: flags.auth ?? 'bearer', name: flags.authName, secret: flags.key } } : {}),
           });
@@ -302,7 +307,7 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
             }
           : undefined;
       const mcp = normalizeSubMcpConfig(name, {
-        command: flags.command,
+        command: flags.command && /^\.{1,2}[\\/]/.test(flags.command) ? path.resolve(flags.command) : flags.command,
         args: flags.args ? flags.args.split(',') : undefined,
         url: flags.url,
         alias: flags.alias,
@@ -784,7 +789,7 @@ async function restartDaemon(daemon: DaemonConfig, homeDir: string): Promise<num
   spawnDaemon(CLI_ENTRY_PATH, homeDir);
   const started = await waitForDaemon(daemon.socketPath, oldPid);
   if (!started) {
-    console.error('The new daemon does not answer. Diagnose with: meta-agentic-mcp doctor');
+    console.error(`The new daemon does not answer.${startProblemSuffix(homeDir)} Diagnose with: meta-agentic-mcp doctor`);
     return 1;
   }
   const build = readBuildInfo();

@@ -3,7 +3,7 @@ import { Readable, Writable } from 'node:stream';
 import { ConfigStore } from '../config/store.js';
 import { LineBuffer } from '../util/line-buffer.js';
 import { canProbeIpcPath, resolveIpcPath } from './ipc.js';
-import { startDaemonOnce } from './launcher.js';
+import { startDaemonOnce, startProblemSuffix } from './launcher.js';
 
 export { sendSingleDaemonRpc } from './ipc-client.js';
 
@@ -33,6 +33,8 @@ export interface BridgeOptions {
   respawnAfterMs?: number;
   /** How long a request waits for a daemon before it is answered with an error. */
   queueTimeoutMs?: number;
+  /** How long `start` waits for a daemon before it gives up. */
+  startTimeoutMs?: number;
 }
 
 type RpcId = string | number;
@@ -66,6 +68,7 @@ export class StdioBridge {
   private readonly reconnectIntervalMs: number;
   private readonly respawnAfterMs: number;
   private readonly queueTimeoutMs: number;
+  private readonly startTimeoutMs: number;
 
   private socket: net.Socket | null = null;
   private closed = false;
@@ -94,6 +97,7 @@ export class StdioBridge {
     this.reconnectIntervalMs = options.reconnectIntervalMs ?? 150;
     this.respawnAfterMs = options.respawnAfterMs ?? RESPAWN_AFTER_MS;
     this.queueTimeoutMs = options.queueTimeoutMs ?? QUEUE_TIMEOUT_MS;
+    this.startTimeoutMs = options.startTimeoutMs ?? START_TIMEOUT_MS;
   }
 
   public getSocketPath(): string {
@@ -185,7 +189,7 @@ export class StdioBridge {
     this.answerWithError(
       message.id,
       -32001,
-      `The meta-agentic-mcp daemon is not available (${reason}). ${message.label} was not run, so it is safe to try again. Diagnose with: meta-agentic-mcp doctor`,
+      `The meta-agentic-mcp daemon is not available (${reason}). ${message.label} was not run, so it is safe to try again.${startProblemSuffix(this.homeDir)} Diagnose with: meta-agentic-mcp doctor`,
       { notRun: true },
     );
   }
@@ -200,7 +204,7 @@ export class StdioBridge {
       }
     }
 
-    const deadline = Date.now() + START_TIMEOUT_MS;
+    const deadline = Date.now() + this.startTimeoutMs;
     const respawn = this.respawner(0);
     while (Date.now() < deadline && !this.closed) {
       respawn();
@@ -212,7 +216,7 @@ export class StdioBridge {
         // retry until daemon socket is ready
       }
     }
-    throw new Error(`Timed out waiting for meta-agentic-mcp daemon socket at ${this.socketPath}`);
+    throw new Error(`Timed out waiting for meta-agentic-mcp daemon socket at ${this.socketPath}.${startProblemSuffix(this.homeDir)}`);
   }
 
   /** Starts a daemon after `firstDelayMs`, then again with growing pauses while none answers. */

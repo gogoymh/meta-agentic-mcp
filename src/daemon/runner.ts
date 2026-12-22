@@ -6,7 +6,8 @@ import { ConfigStore } from '../config/store.js';
 import { BuildInfo, buildSignature, describeBuild, installedBuild, runningBuild } from '../util/build-info.js';
 import { AgenticDaemon } from './daemon.js';
 import { sendSingleDaemonRpc } from './ipc-client.js';
-import { spawnDaemon } from './launcher.js';
+import { lastingFolder } from '../util/folders.js';
+import { nodeForHub, spawnDaemon, startProblemSuffix } from './launcher.js';
 
 const CHECK_TIMEOUT_MS = 30_000;
 const HANDOVER_TIMEOUT_MS = 30_000;
@@ -43,8 +44,11 @@ export async function checkBuild(homeDir: string): Promise<CheckResult> {
 
 /** Runs `daemon check` of the installed build in a process of its own. */
 export async function checkInstalledBuild(entryScript: string, homeDir: string): Promise<CheckResult> {
+  const node = nodeForHub(homeDir);
+  if ('error' in node) return { ok: false, error: node.error };
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [entryScript, 'daemon', 'check', '--home', homeDir], {
+    const child = spawn(node.path, [path.resolve(entryScript), 'daemon', 'check', '--home', path.resolve(homeDir)], {
+      cwd: lastingFolder(),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -102,17 +106,22 @@ export class DaemonRunner {
   private handingOver = false;
   private finish: () => void = () => {};
   private faults = { minute: 0, count: 0 };
+  private readonly homeDir: string;
+  private readonly entryScript: string;
 
-  constructor(
-    private readonly homeDir: string,
-    private readonly entryScript: string,
-  ) {
+  constructor(homeDir: string, entryScript: string) {
+    // Before `run` leaves the folder that relative paths belong to.
+    this.homeDir = path.resolve(homeDir);
+    this.entryScript = path.resolve(entryScript);
     this.seen = { signature: buildSignature(), since: Date.now() };
-    this.daemon = new AgenticDaemon({ homeDir });
+    this.daemon = new AgenticDaemon({ homeDir: this.homeDir });
   }
 
   /** Serves until the daemon has stopped for good. */
   public async run(): Promise<void> {
+    // The folder of the session that started the daemon may be deleted while the daemon lives on;
+    // every program started without a folder of its own would then fail. A deleted home ends the daemon.
+    process.chdir(this.homeDir);
     await this.startDaemon();
     const done = new Promise<void>((resolve) => (this.finish = resolve));
     const onSignal = (signal: NodeJS.Signals) => {
@@ -224,6 +233,6 @@ export class DaemonRunner {
       this.finish(); // it came up after all
       return;
     }
-    this.reject(next, 'it did not start');
+    this.reject(next, `it did not start.${startProblemSuffix(this.homeDir)}`);
   }
 }
