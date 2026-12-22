@@ -230,8 +230,15 @@ function readDownload(source: unknown, from: string): DownloadInfo {
       headers[name] = value;
     }
   }
-  const sizeBytes = typeof d.sizeBytes === 'number' && Number.isInteger(d.sizeBytes) && d.sizeBytes >= 0 ? d.sizeBytes : undefined;
-  const sha256 = typeof d.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(d.sha256) ? d.sha256.toLowerCase() : undefined;
+  // A value that cannot be checked must not pass for a file that was checked.
+  if (given(d.sizeBytes) && !(Number.isSafeInteger(d.sizeBytes) && (d.sizeBytes as number) >= 0)) {
+    throw new Error(`${from}.sizeBytes is not a valid size (a whole number of bytes); nothing was downloaded.`);
+  }
+  if (given(d.sha256) && !(typeof d.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(d.sha256))) {
+    throw new Error(`${from}.sha256 is not a valid SHA-256 (64 hex digits); nothing was downloaded.`);
+  }
+  const sizeBytes = given(d.sizeBytes) ? (d.sizeBytes as number) : undefined;
+  const sha256 = given(d.sha256) ? (d.sha256 as string).toLowerCase() : undefined;
   return {
     url: d.url,
     headers,
@@ -241,6 +248,8 @@ function readDownload(source: unknown, from: string): DownloadInfo {
     fileName: typeof d.fileName === 'string' ? d.fileName : undefined,
   };
 }
+
+const given = (value: unknown): boolean => value !== undefined && value !== null;
 
 /** ISO text, or epoch seconds or milliseconds. */
 function parseTime(value: unknown): number | undefined {

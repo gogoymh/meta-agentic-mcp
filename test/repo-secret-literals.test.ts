@@ -56,10 +56,8 @@ test('this repository has no provider-shaped secret literal in tracked files or 
   assert.equal(code, 0, out);
   assert.match(out, /\[secret-literals\] ok:/);
   // Every commit a push would send is scanned: no commit list is exempt (MAM-35).
-  if (out.includes('unpushed commit(s)')) {
-    const unpushed = execFileSync('git', ['-C', repoRoot, 'rev-list', '--count', 'HEAD', '--not', 'origin/main']).toString().trim();
-    assert.match(out, new RegExp(` ${unpushed} unpushed commit\\(s\\)`), out);
-  }
+  const unpushed = execFileSync('git', ['-C', repoRoot, 'rev-list', '--count', 'HEAD', '--not', 'refs/remotes/origin/main']).toString().trim();
+  assert.match(out, new RegExp(` ${unpushed} unpushed commit\\(s\\)`), out);
 });
 
 test('the check reports a literal in an old commit buried behind a merge, even after it was removed', async () => {
@@ -125,4 +123,66 @@ test('the check names the file and line of a tracked literal and of one added th
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/** A repository whose origin/main is its first, empty commit. */
+function createRepo(prefix: string): string {
+  const dir = createTempDir(prefix);
+  git(dir, 'init', '-q', '-b', 'work');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'base');
+  git(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  return dir;
+}
+
+test('MAM-37: a local tag named origin/main hides no unpushed commit', async () => {
+  const dir = createRepo('mam-secret-tag-');
+  fs.writeFileSync(path.join(dir, 'fixture.ts'), `const hook = '${fakeSecrets.slackWebhook()}';\n`);
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-q', '-m', 'add');
+  git(dir, 'rm', '-q', 'fixture.ts');
+  git(dir, 'commit', '-q', '-m', 'remove');
+  git(dir, 'tag', 'origin/main', 'HEAD');
+  const { code, out } = await runCheck(dir);
+  assert.equal(code, 1, out);
+  assert.match(out, /^ {2}[0-9a-f]{7} fixture\.ts:1 slack-webhook$/m);
+});
+
+test('MAM-37: without refs/remotes/origin/main the check fails and says what to fetch', async () => {
+  const dir = createRepo('mam-secret-noref-');
+  git(dir, 'update-ref', '-d', 'refs/remotes/origin/main');
+  git(dir, 'tag', 'origin/main', 'HEAD');
+  const { code, out } = await runCheck(dir);
+  assert.notEqual(code, 0, out);
+  assert.match(out, /refs\/remotes\/origin\/main/);
+  assert.match(out, /git fetch origin main/);
+  assert.doesNotMatch(out, /\bok:/);
+});
+
+test('MAM-36: text over 2 MiB is scanned to its end, in the work tree and in commits', async () => {
+  const dir = createRepo('mam-secret-big-');
+  const MIB = 1024 * 1024;
+  const token = fakeSecrets.githubClassic();
+  const line = `${'x'.repeat(63)}\n`;
+  // A multi-byte character keeps byte and character positions apart.
+  const lines = (bytes: number) => line.repeat(Math.ceil(bytes / line.length));
+  fs.writeFileSync(path.join(dir, 'late.txt'), `한글\n${lines(2.5 * MIB)}${fakeSecrets.slackWebhook()}\n`);
+  const lateLine = 2 + Math.ceil((2.5 * MIB) / line.length);
+  // One value at every offset around each multiple of 1 MiB, so that some straddle any chunk border.
+  const straddle = Array.from({ length: 5 * MIB }, () => ' ');
+  const starts = [1, 2, 3, 4].flatMap((m) => [-90, -45, m % 2 ? -12 : 0, 33].map((d) => m * MIB + d));
+  for (const at of starts) [...token].forEach((ch, i) => (straddle[at + i] = ch));
+  fs.writeFileSync(path.join(dir, 'straddle.txt'), straddle.join(''));
+  // Not a secret: the word only looks like one when it is cut in front of the token.
+  fs.writeFileSync(path.join(dir, 'word.txt'), `x${token}`.repeat(Math.ceil((3 * MIB) / (token.length + 1))));
+  fs.writeFileSync(path.join(dir, 'big.bin'), Buffer.concat([Buffer.from(`${token}\n${lines(3 * MIB)}`), Buffer.from([0])]));
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-q', '-m', 'big files');
+
+  const { code, out } = await runCheck(dir);
+  assert.equal(code, 1, out.slice(0, 2_000));
+  assert.match(out, new RegExp(`^ {2}late\\.txt:${lateLine} slack-webhook$`, 'm'));
+  assert.match(out, new RegExp(`^ {2}[0-9a-f]{7} late\\.txt:${lateLine} slack-webhook$`, 'm'));
+  assert.equal(out.match(/^ {2}straddle\.txt:1 github-token$/gm)?.length, starts.length, 'each value once');
+  assert.doesNotMatch(out, /big\.bin|word\.txt/);
+  assert.ok(!out.includes(token));
 });

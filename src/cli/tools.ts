@@ -87,7 +87,8 @@ export async function runCallCommand(
   }
   let saveFile: { from: string; path: string; overwrite: boolean } | undefined;
   if (cmd.saveFile !== undefined) {
-    const at = cmd.saveFile.indexOf('=');
+    // The first "=" outside of a quoted key: `["a=b"]=file` names the key "a=b".
+    const at = /^(?:\["(?:[^"\\]|\\.)*"\]|\['[^']*'\]|[^=])*?(?==)/.exec(cmd.saveFile)?.[0].length ?? -1;
     if (at <= 0 || at === cmd.saveFile.length - 1) {
       console.error('--save-file needs <from>=<file>, e.g. --save-file pdfDownload=./cv.pdf');
       return 1;
